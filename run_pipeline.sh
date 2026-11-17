@@ -93,6 +93,8 @@ SRC_SCENE="${EB_SPACE_UNWRAP:-$EB_INPUT_BLEND}"
 K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py)")
 FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4)
 ALPHA_MODE="${EB_ALPHA_SHEET:-auto}"
+# Cycles light paths for both bakes: scene (the blend's own values) or a preset of combined_setup.py (lp2)
+export LM_LIGHT_PATHS="${EB_LIGHT_PATHS:-scene}"
 
 # ---------------------------------------------------------------- space
 if want space_unwrap && fresh space_unwrap "$K_SU" "$SW/space_unwrap.blend"; then
@@ -196,7 +198,7 @@ bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]  
   env LM_SAMPLES="$spp" LM_NO_SOLVER=1 "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
     --python "$EB_PIPE/combined_setup.py" -- "$in" "$out" "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
   kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
-  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|ALPHA_SHEET|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
+  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|ALPHA_SHEET|LIGHT_PATHS|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
   if [ $rc -ne 0 ]; then tail -30 "$blog"; return $rc; fi
   python3 "$EB_QA/bake_timing.py" "$blog" "$mlog" "$QAD/bake_timing_$tag.json"
 }
@@ -223,8 +225,8 @@ bake_pages() {
   for p in "${pids[@]}"; do wait "$p" || rc=$?; done
   return $rc
 }
-K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX")
-K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}")
+K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$LM_LIGHT_PATHS")
+K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS")
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1
@@ -281,7 +283,7 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   step post par "${CMDS[@]}"
   done_stage post "$K_PO"
 fi
-K_DN=$(key "$K_PO" "$(code gpu_dn_win.py exr_to_agx_png.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER")
+K_DN=$(key "$K_PO" "$(code gpu_dn_win.py exr_to_agx_png.py island_smooth.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" "${EB_ISLAND_SMOOTH:-0}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
   rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
@@ -293,6 +295,10 @@ if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"
   else
     step denoise "$EB_DENOISE_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/gpu_dn_win.py" -- \
       "$EB_DENOISE_DEVICE" "@$DN/list.txt"
+  fi
+  # EB_ISLAND_SMOOTH=space: smooth the noise OIDN leaves on narrow wall islands (pipeline/island_smooth.py)
+  if [ "${EB_ISLAND_SMOOTH:-0}" = space ]; then
+    step island_smooth blender "$P/space_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- Space_Lightmap SimpleBake "$DN/Space_Lightmap_combined.1001.exr"
   fi
   CMDS=()
   while read -r f; do

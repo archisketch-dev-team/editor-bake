@@ -136,6 +136,22 @@ scene.cycles.use_denoising = False
 # scene and cut the 4096 bake short: 40 % of the faces read 0 (salt-and-pepper texels).
 scene.cycles.time_limit = 0
 scene.cycles.use_adaptive_sampling = False
+# Light paths: LM_LIGHT_PATHS=scene (default) keeps what the input blend has; 'lp1' is the
+# preset chosen by hand in Blender (2026-11-17), applied whatever the blend holds.
+# Caustics on/off stay as in the blend.
+LIGHT_PATHS = {
+    'lp1': {'max_bounces': 1, 'diffuse_bounces': 1, 'glossy_bounces': 0, 'transmission_bounces': 1,
+            'volume_bounces': 0, 'transparent_max_bounces': 8,
+            'sample_clamp_direct': 0.0, 'sample_clamp_indirect': 10.0, 'blur_glossy': 0.05},
+}
+LP_KEYS = list(LIGHT_PATHS['lp1']) + ['caustics_reflective', 'caustics_refractive']
+lp_name = os.environ.get('LM_LIGHT_PATHS', 'scene')
+if lp_name != 'scene':
+    if lp_name not in LIGHT_PATHS:
+        raise SystemExit(f'LM_LIGHT_PATHS={lp_name}: unknown preset ({", ".join(LIGHT_PATHS)}, scene)')
+    for k, v in LIGHT_PATHS[lp_name].items():
+        setattr(scene.cycles, k, v)
+print('LIGHT_PATHS', lp_name, json.dumps({k: getattr(scene.cycles, k) for k in LP_KEYS}), flush=True)
 b = scene.render.bake
 b.target = 'IMAGE_TEXTURES'
 b.use_selected_to_active = False

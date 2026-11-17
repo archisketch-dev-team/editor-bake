@@ -2,7 +2,7 @@
 Run: blender.exe -b --python gpu_dn_win.py -- <device CPU|GPU> <exr> [<exr> ...]
      or  -- <device> @<listfile>   (one path per line)
 """
-import os, sys, time
+import json, os, sys, time
 import bpy
 
 args = sys.argv[sys.argv.index('--') + 1:]
@@ -76,6 +76,8 @@ if NORMAL_DIR:
     alb = tree.nodes.new('CompositorNodeRGB')          # OIDN uses the normal only with an albedo
     alb.outputs[0].default_value = (1, 1, 1, 1)
     tree.links.new(alb.outputs[0], dn.inputs['Albedo'])
+print('GPUDN_GUIDE', json.dumps({'normal_dir': NORMAL_DIR, 'cover': COVER is not None,
+                                 'inputs': [i.name for i in dn.inputs if i.is_linked]}), flush=True)
 for p in paths:
     im = bpy.data.images.load(p)
     if COVER is not None:
