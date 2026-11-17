@@ -7,13 +7,30 @@ no normal / bump / displacement. Per material only:
   Emission Color    <- engine 'EM' / Principled 'Emission Color' (link or value)
   Emission Strength <- engine / Principled 'Emission Strength' (link or value)
 The old nodes stay in the tree, disconnected.
-Run: blender -b --python white_materials.py -- <in.blend> <out.blend>
+Run: blender -b --python white_materials.py -- <in.blend> <out.blend> [group_library.blend]
+With a group library the 'BAKE_WHITE' group (and the groups it uses) is appended from it
+instead of built here; other inputs of that group (e.g. 'RO') keep the group defaults.
+assets/bake_white_space.blend is the group the reference space bake used (11-16): base colour
+from an AO node (distance 7), roughness RO, holes / glass through the engine Transmission_IOR.
 """
 import sys
 import bpy
 
-src, dst = sys.argv[sys.argv.index('--') + 1:]
+args = sys.argv[sys.argv.index('--') + 1:]
+src, dst = args[:2]
+lib = args[2] if len(args) > 2 else None
 bpy.ops.wm.open_mainfile(filepath=src)
+
+
+def load_group(path):
+    old = bpy.data.node_groups.get('BAKE_WHITE')
+    if old is not None:
+        old.name = 'BAKE_WHITE_replaced'
+    with bpy.data.libraries.load(path, link=False) as (a, b):
+        b.node_groups = ['BAKE_WHITE']
+    g = b.node_groups[0]
+    g.name = 'BAKE_WHITE'
+    return g
 
 
 def make_group():
@@ -52,8 +69,8 @@ def feed(tree, dst_sock, src_sock):
     return False
 
 
-G = make_group()
-st = {'materials': 0, 'alpha_linked': 0, 'emission_linked_or_on': 0, 'skipped': 0}
+G = load_group(lib) if lib else make_group()
+st = {'materials': 0, 'alpha_linked': 0, 'emission_linked_or_on': 0, 'skipped': 0, 'group': lib or 'built'}
 for mat in bpy.data.materials:
     if not mat.use_nodes or mat.node_tree is None:
         st['skipped'] += 1

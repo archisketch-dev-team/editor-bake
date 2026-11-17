@@ -31,7 +31,10 @@ for d in (LM, TEX):
     d.mkdir(parents=True, exist_ok=True)
 UNIT = 0.1
 TEX_MAX = 1024
-ref = json.loads((space_out / 'report_post.json').read_text())['median_irradiance']
+# space median irradiance: only the old per-pass maps (light / shadow EXRs) use it; the
+# Combined path has none of them in <furn_out>, so the space report is optional
+_rp = space_out / 'report_post.json'
+ref = json.loads(_rp.read_text())['median_irradiance'] if _rp.exists() else None
 OBJECTS = {'Furniture_High': 'furnhi'} if HIGH else {'Furniture_Lightmap': 'furn', 'Furniture_Special': 'furnsp'}
 for prefix in OBJECTS.values():
     for old in LM.glob(f'{prefix}_*'):
@@ -89,7 +92,7 @@ def fill(values, covered, size, iterations=64):
     return v.reshape(values.shape)
 
 
-sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lm_clean  # noqa: E402  (coverage raster, despeckle, seam-safe blur)
 
 # Post-denoise clean-up passes (masked 3x3 mean, covered texels of the same island only).

@@ -22,14 +22,19 @@ from pathlib import Path
 
 from PIL import Image
 
-WEB = Path(sys.argv[1]) if len(sys.argv) > 1 else Path('/mnt/d/bake-20261110/web')
-T = Path('/home/archi/.local/webopt')
+if len(sys.argv) < 2:
+    raise SystemExit('usage: web_opt.py <web_dir>  (env EB_WEBOPT_TOOLS, WEB_ASSET_STORE)')
+WEB = Path(sys.argv[1])
+# gltfpack + KTX-Software (toktx) install dir: <T>/gltfpack, <T>/ktx/bin/toktx, <T>/ktx/lib
+T = Path(os.environ.get('EB_WEBOPT_TOOLS', str(Path.home() / '.local/webopt')))
 GLTFPACK = str(T / 'gltfpack')
 TOKTX = str(T / 'ktx/bin/toktx')
 ENV = {**os.environ, 'LD_LIBRARY_PATH': str(T / 'ktx/lib')}
 MOBILE_RATIO = float(os.environ.get('WEB_MOBILE_RATIO', 0.25))
 JOBS = int(os.environ.get('WEB_JOBS', 8))
-STORE = Path(os.environ.get('WEB_ASSET_STORE', '/home/archi/bake-20261110/asset_store/tex'))
+if not os.environ.get('WEB_ASSET_STORE'):
+    raise SystemExit('web_opt: set WEB_ASSET_STORE (content-addressed KTX2 store for material textures)')
+STORE = Path(os.environ['WEB_ASSET_STORE'])
 ENC_VERSION = 'etc1s-q160|uastc2-z18|m512|v1'
 STATS = {'store_hit': 0, 'store_miss': 0}
 t0 = time.perf_counter()

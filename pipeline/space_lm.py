@@ -275,7 +275,7 @@ EDGE_RADIUS = float(os.environ.get('LM_EDGE_RADIUS', 0.15))  # 1.5 cm bevel
 MERGE_AO_EDGE = os.environ.get('LM_MERGE_AO_EDGE', '1') == '1'
 # LM_NATIVE=1: Blender's own bake instead of SimpleBake (native_bake.py), same files
 NATIVE = os.environ.get('LM_NATIVE', '0') == '1'
-sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import native_bake  # noqa: E402
 
 
@@ -543,6 +543,9 @@ def bake():
     space.select_set(True)
     bpy.context.view_layer.objects.active = space
     bpy.ops.wm.save_as_mainfile(filepath=str(WORK / 'space_bake_working.blend'))
+    if os.environ.get('LM_PREBAKE_ONLY') == '1':
+        tick('prebake_saved', path=str(WORK / 'space_bake_working.blend'))
+        return                     # the Combined path bakes from this file (combined_setup.py)
     from SimpleBake.bake_operators.common_bake_support import common_prestart
     # name: (bake type, flags, samples, denoise, override)
     passes = {'light': ('DIFFUSE', {'use_pass_direct': True, 'use_pass_indirect': True, 'use_pass_color': False},

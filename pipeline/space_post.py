@@ -69,7 +69,7 @@ ref = float(np.median(all_light))
 # Wall noise left after the denoiser: despeckle + masked blur on the texels the faces
 # really cover (bake margin excluded, so nothing crosses into another UV island), then
 # the margin is re-filled from the cleaned values.
-sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lm_clean  # noqa: E402
 import os  # noqa: E402
 BLUR_LIGHT = int(os.environ.get('LM_SPACE_BLUR_LIGHT', 3))

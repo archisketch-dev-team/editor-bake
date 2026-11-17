@@ -20,7 +20,6 @@ Run: blender -b --python furn_lm.py -- <stage> <space_work_dir> <work_dir> <out_
 import json
 import math
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -313,30 +312,50 @@ def render_uv_check(piece, render_name):
 # texel centre of its own in most cases; furn_web fills the rest from written neighbours.
 MIN_TEXELS_PER_FACE = float(os.environ.get('LM_MIN_TEXELS_PER_FACE', 3.0))
 STORED_UV2 = 'UV2_Lightmap'   # the per-model UV2 the upload will write (unused by editor/render)
-UV2_CACHE = Path(os.environ.get('LM_UV2_CACHE', '/home/archi/bake-20261110/furn/uv2_cache'))
+# Legacy per-piece UV2 .npy cache, only for runs WITHOUT the model cache (LM_MODEL_CACHE=0).
+# It used to be keyed by the mesh datablock name (+ loop count check): two different models
+# with the same name and loop count could get each other's UV2, and a "cold" mc3 run took 134
+# of 136 UV2s from it. Now: off unless LM_UV2_CACHE is set, keyed by a geometry + UV1 hash,
+# and never used next to the model cache (mc4 holds UV2 itself).
+UV2_CACHE = Path(os.environ['LM_UV2_CACHE']) if os.environ.get('LM_UV2_CACHE') else None
+HERE = os.path.dirname(os.path.abspath(__file__))
+UV2_KEY_VER = 'uv2k2'
 
 
-def _uv2_key(src):
-    # _ac1: UV2 made by auto_chart (older Smart UV shards are not reused)
-    return re.sub(r'[^A-Za-z0-9_-]', '_', src.data.name)[:76] + ('_ac1' if AUTO_CHART else '')
+def _uv2_key(me):
+    """Content key of a piece mesh: vertex positions, topology and every UV layer except the
+    lightmap layer being made (so UV1 is part of it)."""
+    import hashlib
+    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
+    lv = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', lv)
+    lt = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', lt)
+    h = hashlib.sha1(np.round(co, 5).tobytes() + lv.tobytes() + lt.tobytes())
+    for layer in me.uv_layers:
+        if layer.name in (UV, STORED_UV2):
+            continue
+        uv = np.empty(len(me.loops) * 2, np.float32); layer.data.foreach_get('uv', uv)
+        h.update(layer.name.encode() + np.round(uv, 6).tobytes())
+    h.update(f'{UV2_KEY_VER}|{AUTO_CHART}'.encode())
+    return h.hexdigest()
 
 
 AUTO_CHART = os.environ.get('LM_AUTO_CHART', '1') == '1'
-sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
+sys.path.insert(0, HERE)
 import auto_chart  # noqa: E402
 
 
-def stored_uv2(src, piece):
+def stored_uv2(src, piece, use_npy=True):
     """UV2 already made for this model: its own STORED_UV2 layer (upload-time channel),
-    else the local cache (stand-in for the S3 copy until the upload writes it).
-    Same source mesh = same UV2, so duplicated placements unwrap once."""
+    else (use_npy, legacy runs only) the content-keyed .npy cache."""
     me = piece.data
     n = len(me.loops) * 2
     if STORED_UV2 in me.uv_layers:
         buf = np.empty(n, np.float32)
         me.uv_layers[STORED_UV2].data.foreach_get('uv', buf)
         return buf
-    p = UV2_CACHE / f'{_uv2_key(src)}.npy'
+    if not use_npy or UV2_CACHE is None:
+        return None
+    p = UV2_CACHE / f'{_uv2_key(me)}.npy'
     if p.exists():
         buf = np.load(p)
         if buf.size == n:
@@ -345,10 +364,13 @@ def stored_uv2(src, piece):
 
 
 def save_uv2(src, piece):
+    """Same key as the lookup: the lightmap layer itself is not part of it."""
+    if UV2_CACHE is None:
+        return
     UV2_CACHE.mkdir(parents=True, exist_ok=True)
     buf = np.empty(len(piece.data.loops) * 2, np.float32)
     piece.data.uv_layers[UV].data.foreach_get('uv', buf)
-    np.save(UV2_CACHE / f'{_uv2_key(src)}.npy', buf)
+    np.save(UV2_CACHE / f'{_uv2_key(piece.data)}.npy', buf)
 
 
 # ---- per-model bake prep cache -------------------------------------------------
@@ -361,8 +383,12 @@ def save_uv2(src, piece):
 # into the scene's atlas is per scene. On the farm this maps onto the prepared-product
 # cache of the CPU furniture-snapshot job (render-cache/prepared-products, S3).
 MODEL_CACHE = os.environ.get('LM_MODEL_CACHE', '1') == '1'
-MODEL_CACHE_DIR = Path(os.environ.get('LM_MODEL_CACHE_DIR', '/home/archi/bake-20261110/model_cache'))
-MODEL_CACHE_VER = 'mc3'   # bump when the clean-up or unwrap rules change
+MODEL_CACHE_DIR = Path(os.environ['LM_MODEL_CACHE_DIR']) if os.environ.get('LM_MODEL_CACHE_DIR') else None
+if MODEL_CACHE and MODEL_CACHE_DIR is None:
+    raise SystemExit('FURN_LM error: LM_MODEL_CACHE=1 needs LM_MODEL_CACHE_DIR')
+# mc4: UV2 no longer taken from the name-keyed .npy cache on a model-cache miss (mc3 entries
+# could hold such a UV2), so every mc3 entry is a miss.
+MODEL_CACHE_VER = 'mc4'   # bump when the clean-up or unwrap rules change
 # UV2 checks at the model stage (moved from lm_repack.py): a reused UV that squeezes part of
 # the surface far below the model's own texel density (wardrobe doors: 1.2 m2 triangles on a
 # few texels) is re-unwrapped once here; the scene atlas never edits UV2 again.
@@ -430,7 +456,7 @@ def prepare_model(o, src, key):
     bpy.ops.mesh.remove_doubles(threshold=1e-4)
     bpy.ops.object.mode_set(mode='OBJECT')
     t_weld = time.perf_counter()
-    stored = stored_uv2(src, o)
+    stored = stored_uv2(src, o, use_npy=False)   # the model cache is the only UV2 cache here
     fill, how, check = lightmap_uv(o, stored)
     t_uv = time.perf_counter()
     st = uv_stretch_share(o.data, UV)
@@ -442,8 +468,6 @@ def prepare_model(o, src, key):
         check['stretch_after'] = round(uv_stretch_share(o.data, UV), 3)
         how = 'reunwrap_stretch'
     t_re = time.perf_counter()
-    if how != 'stored':
-        save_uv2(src, o)
     check['uv2_method'] = {'own': 'COPY', 'stored': 'STORED'}.get(how, 'REUNWRAP')
     check['cleaned_faces'] = remove_duplicate_faces(o)
     t_clean = time.perf_counter()
@@ -627,8 +651,10 @@ def lightmap_uv(piece, stored=None, force=False):
 
 
 def unwrap():
-    sys.path.insert(0, bake_dir)
-    from policy import target_polygons
+    if not HIGH:
+        # face budget of the low mode only (render-package-fast modeling/bake/policy.py)
+        sys.path.insert(0, bake_dir)
+        from policy import target_polygons
     bpy.ops.wm.open_mainfile(filepath=str(Path(space_work) / 'space_unwrap.blend'))
     scene = bpy.data.scenes['Scene']
     tick('open')
@@ -685,8 +711,8 @@ def unwrap():
             bpy.ops.mesh.select_all(action='SELECT')
             bpy.ops.mesh.remove_doubles(threshold=1e-4)
             bpy.ops.object.mode_set(mode='OBJECT')
-        target = target_polygons(before, light=True)
-        if not HIGH and len(me.polygons) > target:
+        if not HIGH and len(me.polygons) > target_polygons(before, light=True):
+            target = target_polygons(before, light=True)
             dec = o.modifiers.new('decimate', 'DECIMATE')
             dec.ratio = target / len(me.polygons)
             bpy.ops.object.modifier_apply(modifier=dec.name)
@@ -1316,7 +1342,7 @@ def remove_coplanar_overlaps(obj):
         # (a flat triangulated top is one connected sheet; a second skin is separate).
         # Faces are bucketed by (normal, plane offset) on two shifted grids; only faces
         # whose bucket holds 2+ connected components go through the exact test.
-        sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
+        sys.path.insert(0, HERE)
         from orient_parts import _components
         ls_ = np.empty(n, np.int64); me.polygons.foreach_get('loop_start', ls_)
         lt_ = np.empty(n, np.int64); me.polygons.foreach_get('loop_total', lt_)

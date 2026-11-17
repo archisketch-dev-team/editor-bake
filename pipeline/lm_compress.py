@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-WEB = Path(sys.argv[1]) if len(sys.argv) > 1 else Path('/mnt/d/bake-20261110/web')
+WEB = Path(sys.argv[1])
 LM = WEB / 'lm'
 GREY = ('shadow', 'ao', 'alpha', 'edge')
 before = after = n = 0
@@ -39,5 +39,5 @@ j = json.loads(m.read_text())
 j['lm_ext'] = 'webp'
 j['shade'] = any(LM.glob('*shade.*.webp'))
 import json as _j2
-j['shade_params'] = _j2.loads(Path('/mnt/c/Users/archi/.kiro/crew/scratch/shade_params.json').read_text())
+j['shade_params'] = _j2.loads((Path(__file__).resolve().parent / 'shade_params.json').read_text())
 m.write_text(json.dumps(j))

@@ -15,17 +15,16 @@ import sys
 import time
 
 MAX_RUNNING = int(os.environ.get('LM_DENOISE_WORKERS', 2))
-SB = '/home/archi/bake-20261110/blend_a4299cd16fdd461a88d1d49b20a875a0/simplebake/SimpleBake'
+SB = os.environ.get('EB_SIMPLEBAKE_DIR', '')   # SimpleBake add-on folder (its denoise.blend); legacy per-pass bake only
 _running = []
 # LM_DENOISE_BACKEND: wingpu (Windows Blender, GPU compositor) | cpu (WSL Blender, CPU)
 BACKEND = os.environ.get('LM_DENOISE_BACKEND', 'wingpu')
-WIN_BLENDER = '/mnt/c/Program Files/Blender Foundation/Blender 5.2/blender.exe'
-GPU_SCRIPT = '/mnt/c/Users/archi/.kiro/crew/scratch/gpu_dn_win.py'
+WIN_BLENDER = os.environ.get('EB_DENOISE_BLENDER', '/mnt/c/Program Files/Blender Foundation/Blender 5.2/blender.exe')
+GPU_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_dn_win.py')
 # UV coverage per bake object (lm_clean.coverage cache) for the optional gap pre-fill before
 # OIDN (gpu_dn_win.py DN_COVER). Measured on the space, c32: light nRMSE 0.0525 -> 0.0611
 # with the pre-fill and 9x slower, so it is OFF (empty map); LM_DN_PREFILL=1 turns it on.
-COVER_FILES = {'space': '/home/archi/bake-20261110/space/space_unwrap.cov_Space_Lightmap_1024.npz',
-               'furnhi': '/home/archi/bake-20261110/furn/furn_unwrap_high.cov_Furniture_High_1024.npz'} \
+COVER_FILES = {'space': os.environ.get('LM_DN_COVER_SPACE', ''), 'furnhi': os.environ.get('LM_DN_COVER_FURNHI', '')} \
     if os.environ.get('LM_DN_PREFILL') == '1' else {}
 if BACKEND == 'wingpu' and not os.path.exists(WIN_BLENDER):
     BACKEND = 'cpu'

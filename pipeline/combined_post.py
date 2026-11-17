@@ -2,8 +2,9 @@
 
 For every base tile t: a = <prefix>.t.exr (front), b = <prefix>.(t + 10*B_ROWS).exr (flipped
 copy, if baked). The side with the brighter 3x3 mean (written texels only) is kept, as in
-furn_web.py (a per-texel max flips between neighbours: salt and pepper). Texels still 0
-(sub-texel faces the bake never wrote, faces buried with both sides closed, UV gaps) are
+furn_web.py (a per-texel max flips between neighbours: salt and pepper). Texels never written
+(alpha 0 in the bake; older bakes without coverage alpha: RGB 0) and written texels at exactly
+0 (sample point buried in other geometry; sub-texel faces, faces closed on both sides, UV gaps) are
 filled from their written neighbours (furn_web.fill, 4-neighbour average, repeated).
 Run: blender -b --factory-startup --python combined_post.py -- <in_dir> <out_dir> <prefix> [b_rows]
 """
@@ -77,10 +78,15 @@ def _fill_flood(values, known, w, h, iterations=64, return_mask=False):
 
 
 def load(p):
+    """RGB and the written mask. Bakes from combined_setup.py carry coverage in alpha
+    (0 = never written); older bakes have alpha 1 everywhere and fall back to RGB > 0."""
     im = bpy.data.images.load(p); w, h = im.size
     a = np.empty(w * h * 4, np.float32); im.pixels.foreach_get(a)
     bpy.data.images.remove(im)
-    return a.reshape(-1, 4)[:, :3], w, h
+    a = a.reshape(-1, 4)
+    alpha_cov = bool((a[:, 3] <= 0).any())
+    written = a[:, 3] > 0 if alpha_cov else a[:, :3].max(1) > 0
+    return a[:, :3], written, alpha_cov, w, h
 
 
 def save(p, rgb, w, h):
@@ -97,13 +103,20 @@ tiles = sorted(int(m.group(1)) for f in os.listdir(src)
 base = [t for t in tiles if t < 1001 + 10 * b_rows]
 stats = {}
 for t in base:
-    a, w, h = load(os.path.join(src, f'{prefix}.{t}.exr'))
-    wa = a.max(1) > 0
+    a, wa, cov_a, w, h = load(os.path.join(src, f'{prefix}.{t}.exr'))
     tb = t + 10 * b_rows
-    st = {'front_zero': round(float((~wa).mean()), 4)}
+    # Written texels at exactly 0 are not shadows: at 64-128 spp with indirect light a lit
+    # surface never sums to 0 (11-17 run: 1.51 M space texels at 0 against 85 k in (0, 1e-3)).
+    # They are texels whose sample point lies inside / under other geometry, so they are
+    # filled like unwritten ones; both counts are kept in the stats.
+    st = {'coverage': 'alpha' if cov_a else 'rgb>0 (legacy bake)', 'unwritten': round(float((~wa).mean()), 4),
+          'written_zero': round(float((wa & (a.max(1) <= 0)).mean()), 4),
+          'written_below_1e-3': round(float((wa & (a.max(1) > 0) & (a.max(1) < 1e-3)).mean()), 4)}
+    wa &= a.max(1) > 0
+    st['front_zero'] = round(float((~wa).mean()), 4)
     if tb in tiles:
-        b, _, _ = load(os.path.join(src, f'{prefix}.{tb}.exr'))
-        wb = b.max(1) > 0
+        b, wb, _, _, _ = load(os.path.join(src, f'{prefix}.{tb}.exr'))
+        wb &= b.max(1) > 0
         known = wa | wb
         pick_b = box3(b.mean(1)[:, None], wb, w, h)[:, 0] > box3(a.mean(1)[:, None], wa, w, h)[:, 0]
         pick_b &= wb                                   # never pick an unwritten back texel
@@ -115,7 +128,7 @@ for t in base:
     else:
         v, written = a, wa
     out = fill(v, written, w, h)
-    st['still_zero_after_fill'] = round(float((out.max(1) <= 0).mean()), 4)
+    st['zero_after_fill'] = round(float((out.max(1) <= 0).mean()), 6)
     save(os.path.join(dst, f'{prefix}.{t}.exr'), out, w, h)
     stats[t] = st
 json.dump(stats, open(os.path.join(dst, f'{prefix}_post_stats.json'), 'w'), indent=1)

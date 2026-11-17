@@ -1,14 +1,21 @@
 <!doctype html><html><body><canvas id=c width=64 height=64></canvas>
+<!-- Planner GLTFLoader compatibility page. qa/planner_compat.sh copies three (Planner's
+     node_modules) and the loader of each git ref next to this file:
+     GLTFLoader_old.js = origin/develop, GLTFLoader_new.js = the PR branch (#6252). -->
 <script type="importmap">{"imports": {"three": "./three.module.js", "@sentry/react": "./sentry_stub.js"}}</script>
 <script type="module">
 import * as THREE from 'three';
 import { MeshoptDecoder } from './meshopt_decoder.module.js';
-window.runTest = async (which, meshoptUrl) => {
+const loader = async (which, meshopt) => {
   const { GLTFLoader } = await import(`./GLTFLoader_${which}.js`);
+  const l = new GLTFLoader();
+  if (meshopt) l.setMeshoptDecoder(MeshoptDecoder);
+  return l;
+};
+window.runTest = async (which, meshoptUrl) => {
   const res = { which, three: THREE.REVISION };
   // 1) AO map on TEXCOORD_1
-  const l = new GLTFLoader();
-  const g = await l.loadAsync('ao_uv1.gltf');
+  const g = await (await loader(which, false)).loadAsync('ao_uv1.gltf');
   const mesh = g.scene.getObjectByProperty('type', 'Mesh');
   res.attrs = Object.keys(mesh.geometry.attributes).sort();
   res.aoChannel = mesh.material.aoMap && mesh.material.aoMap.channel;
@@ -18,10 +25,10 @@ window.runTest = async (which, meshoptUrl) => {
   r.render(sc, cam);
   const px = new Uint8Array(4); const gl = r.getContext(); gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
   res.centerPixel = Array.from(px.slice(0, 3));
-  // 2) meshopt compressed GLB
+  r.dispose();
+  // 2) meshopt compressed GLB (the old loader is given the decoder only if it has the setter)
   if (meshoptUrl) {
-    const l2 = new GLTFLoader();
-    if (which === 'new') l2.setMeshoptDecoder(MeshoptDecoder);
+    const l2 = await loader(which, which === 'new');
     try {
       const t0 = performance.now();
       const g2 = await l2.loadAsync(meshoptUrl);
@@ -31,5 +38,39 @@ window.runTest = async (which, meshoptUrl) => {
     } catch (e) { res.meshopt = { ok: false, error: String(e.message || e).slice(0, 160) }; }
   }
   return res;
+};
+// 3) the atlas UV survives gltfpack: per mesh name, the multiset of uv1 values over all
+// triangle corners (count, sums) of the plain GLB vs the meshopt GLB, both through `which`.
+const uvSig = (g) => {
+  const out = {};
+  g.scene.traverse(o => {
+    if (!o.isMesh) return;
+    // gltfpack keeps the node name and puts the mesh under it as 'mesh_<n>'
+    const key = /^mesh_\d+$/.test(o.name) && o.parent ? o.parent.name : o.name;
+    const a = o.geometry.attributes.uv1, ix = o.geometry.index;
+    const s = out[key] || (out[key] = { n: 0, su: 0, sv: 0, suv: 0, missing: 0 });
+    if (!a) { s.missing++; return; }
+    const n = ix ? ix.count : a.count;
+    for (let k = 0; k < n; k++) {
+      const i = ix ? ix.getX(k) : k;
+      const u = Math.round(a.getX(i) * 1e5), v = Math.round(a.getY(i) * 1e5);
+      s.n++; s.su += u; s.sv += v; s.suv += (u % 9973) * (v % 9967);
+    }
+  });
+  return out;
+};
+window.runUvCompare = async (which, plainUrl, optUrl) => {
+  const a = uvSig(await (await loader(which, false)).loadAsync(plainUrl));
+  const b = uvSig(await (await loader(which, true)).loadAsync(optUrl));
+  const names = new Set([...Object.keys(a), ...Object.keys(b)]);
+  const bad = [];
+  let corners = 0;
+  for (const nm of names) {
+    const x = a[nm], y = b[nm];
+    if (!x || !y || x.n !== y.n || x.su !== y.su || x.sv !== y.sv || x.suv !== y.suv || x.missing || y.missing) bad.push(nm);
+    else corners += x.n;
+  }
+  return { which, meshes_plain: Object.keys(a).length, meshes_opt: Object.keys(b).length, equal_corners: corners,
+           mismatched: bad.length, examples: bad.slice(0, 5) };
 };
 </script></body></html>

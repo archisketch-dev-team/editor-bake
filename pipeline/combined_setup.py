@@ -7,9 +7,23 @@ Run: blender -b --python combined_setup.py -- <in.blend> <out.blend> <object> <t
 With bake_dir the bake also runs and the image is saved there as <object>_combined.<UDIM>.exr
 (the saved blend stays unbaked).
 """
-import os, sys, time
+import json, os, sys, time
 import bpy
 import numpy as np
+
+T_START = time.perf_counter()
+
+
+def phase_begin(name):
+    """Markers for qa/bake_timing.py: the Cycles log lines (--debug-cycles) and the GPU
+    monitor samples between BEGIN and END belong to this phase."""
+    print('PHASE_BEGIN', name, f'{time.time():.3f}', flush=True)
+    return time.perf_counter()
+
+
+def phase_end(name, t0, **info):
+    print('PHASE_END', name, f'{time.perf_counter() - t0:.2f}', f'{time.time():.3f}', json.dumps(info), flush=True)
+
 
 args = sys.argv[sys.argv.index('--') + 1:]
 src, dst, obj_name, tile_px = args[:4]
@@ -17,7 +31,10 @@ tile_px = int(tile_px)
 bake_dir = args[4] if len(args) > 4 else None
 UV = 'SimpleBake'
 
+_t = phase_begin('open_blend')
 bpy.ops.wm.open_mainfile(filepath=src)
+phase_end('open_blend', _t)
+_t_setup = phase_begin('setup')
 scene = bpy.data.scenes['Scene']
 bpy.context.window.scene = scene
 obj = scene.objects[obj_name]
@@ -42,14 +59,17 @@ img_name = f'{obj_name}_combined'
 old = bpy.data.images.get(img_name)
 if old:
     bpy.data.images.remove(old)
-img = bpy.data.images.new(img_name, tile_px, tile_px, alpha=False, float_buffer=True, tiled=True)
+# Coverage: the bake image has an alpha channel cleared to 0. Cycles writes alpha 1 on every
+# texel it bakes (margin included), so combined_post can tell an unwritten texel (alpha 0)
+# from a written black one (alpha 1, RGB 0: a real deep shadow). RGB > 0 used to be the test.
+img = bpy.data.images.new(img_name, tile_px, tile_px, alpha=True, float_buffer=True, tiled=True)
 img.tiles[0].number = tiles[0]
 for t in tiles[1:]:
     img.tiles.new(tile_number=t)
 for t in img.tiles:  # new UDIM tiles have no pixel buffer until filled
     img.tiles.active = t
     with bpy.context.temp_override(edit_image=img):
-        bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=tile_px, height=tile_px, float=True, alpha=False)
+        bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
 img.file_format = 'OPEN_EXR'
 # The file has auto-pack on and a UDIM image packs only from files: write the blank
 # tiles next to the output blend first, then pack them.
@@ -126,22 +146,72 @@ obj.hide_select = False
 obj.select_set(True)
 vl.objects.active = obj
 
+_DEVICE = {}
+
 
 def use_gpu():
+    """Cycles device from LM_DEVICE: AUTO (OptiX if Cycles lists an OptiX device, else
+    CUDA), OPTIX, CUDA or CPU. LM_GPU_IDS='0,1' picks devices of that type by index.
+    A requested type with no device is an error, not a silent CPU bake."""
+    if _DEVICE:
+        return _DEVICE
     prefs = bpy.context.preferences.addons['cycles'].preferences
-    prefs.compute_device_type = 'CUDA'  # local OptiX fails on this driver (error 7804)
-    prefs.get_devices()
-    for d in prefs.devices:
-        d.use = d.type == 'CUDA'
-    scene.cycles.device = 'GPU'
+    want = os.environ.get('LM_DEVICE', 'AUTO').upper()
+    avail = {}
+    for kind in ('OPTIX', 'CUDA'):
+        try:
+            prefs.compute_device_type = kind
+        except TypeError:
+            avail[kind] = []
+            continue
+        prefs.get_devices()
+        avail[kind] = [d.name for d in prefs.devices if d.type == kind]
+    kind = ('OPTIX' if avail.get('OPTIX') else 'CUDA') if want == 'AUTO' else want
+    if kind == 'CPU':
+        scene.cycles.device = 'CPU'
+        used = ['CPU']
+    else:
+        if not avail.get(kind):
+            raise SystemExit(f'DEVICE error: {kind} requested, available {avail}')
+        prefs.compute_device_type = kind
+        prefs.get_devices()
+        devs = [d for d in prefs.devices if d.type == kind]
+        ids = os.environ.get('LM_GPU_IDS')
+        sel = {int(i) for i in ids.split(',')} if ids else set(range(len(devs)))
+        for d in prefs.devices:
+            d.use = False
+        for i, d in enumerate(devs):
+            d.use = i in sel
+        used = [d.name for d in devs if d.use]
+        if not used:
+            raise SystemExit(f'DEVICE error: LM_GPU_IDS={ids} selects none of {[d.name for d in devs]}')
+        scene.cycles.device = 'GPU'
+    _DEVICE.update(requested=want, available=avail, type=kind, used=used)
+    print('DEVICE', json.dumps(_DEVICE), flush=True)
+    return _DEVICE
 
 
+def bake_device_line(label):
+    """The device state Cycles will read, right before a bake call."""
+    prefs = bpy.context.preferences.addons['cycles'].preferences
+    print('BAKE_DEVICE', label, json.dumps({
+        'scene_device': scene.cycles.device, 'compute_device_type': prefs.compute_device_type,
+        'enabled': [d.name + ' (' + d.type + ')' for d in prefs.devices if d.use],
+        'samples': scene.cycles.samples, 'bake_type': scene.cycles.bake_type,
+        'adaptive': scene.cycles.use_adaptive_sampling, 'time_limit': scene.cycles.time_limit,
+        'denoise': scene.cycles.use_denoising}), flush=True)
+
+
+phase_end('setup', _t_setup, materials=len(mats), tiles=tiles)
 if os.environ.get('LM_ORIENT') == '1':
     # root fix: reverse inside-out regions (cheap two-sided probe), then bake one side only
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import orient_probe
     use_gpu()
+    bake_device_line('orient_probe')
+    _t = phase_begin('orient_probe')
     _, oinfo = orient_probe.probe_and_orient(obj, scene, UV, mats, tiles)
+    phase_end('orient_probe', _t)
     print('ORIENT', oinfo, flush=True)
     for o in scene.objects:
         o.select_set(False)
@@ -150,7 +220,9 @@ if os.environ.get('LM_ORIENT') == '1':
     me = obj.data
     me.uv_layers.active = me.uv_layers[UV]
 
+_t = phase_begin('save_setup_blend')
 bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
+phase_end('save_setup_blend', _t)
 print('SETUP', dst, obj_name, 'materials', len(mats), 'tiles', tiles, 'tile_px', tile_px,
       'samples', scene.cycles.samples, flush=True)
 
@@ -160,7 +232,7 @@ if bake_dir:
         # Opacity on the lightmap UV for the web viewer (the old pipeline's mask pass, R):
         # the engine's AP alpha that BAKE_WHITE receives, emitted and baked (EMIT, 1 sample).
         # Unwritten texels stay 1 (opaque) so bilinear edges never punch holes.
-        ta = time.perf_counter()
+        ta = phase_begin('alpha_bake')
         aimg = bpy.data.images.new(f'{obj_name}_alpha', tile_px, tile_px, alpha=False, float_buffer=False, tiled=True)
         aimg.colorspace_settings.name = 'Non-Color'       # store the opacity value as is
         aimg.tiles[0].number = tiles[0]
@@ -190,6 +262,7 @@ if bake_dir:
         scene.cycles.bake_type = 'EMIT'
         spp_keep = scene.cycles.samples
         scene.cycles.samples = 1
+        bake_device_line('alpha')
         bpy.ops.object.bake(type='EMIT')
         scene.cycles.samples = spp_keep
         scene.cycles.bake_type = 'COMBINED'
@@ -202,7 +275,7 @@ if bake_dir:
         aimg.filepath_raw = os.path.join(bake_dir, f'{obj_name}_alpha.<UDIM>.png')
         aimg.file_format = 'PNG'
         aimg.save()
-        print('ALPHA_SHEET', obj_name, f'{time.perf_counter() - ta:.1f}s', flush=True)
+        phase_end('alpha_bake', ta)
     if os.environ.get('LM_TWO_SIDED') in ('1', 'sheet'):
         # Both sides in ONE bake: a flipped copy of the mesh, FLIP_GAP behind the surface,
         # its UV moved B_ROWS UDIM rows up (furn_lm.add_flipped_copy). The post step keeps
@@ -242,22 +315,32 @@ if bake_dir:
             nt = img.tiles.new(tile_number=t + 10 * B_ROWS)
             img.tiles.active = nt
             with bpy.context.temp_override(edit_image=img):
-                bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=tile_px, height=tile_px, float=True, alpha=False)
+                bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
         print('TWO_SIDED faces', len(me.polygons), 'tiles', len(img.tiles), flush=True)
-    t0 = time.perf_counter()
+    bake_device_line('combined')
+    t0 = phase_begin('combined_bake')
     bpy.ops.object.bake(type='COMBINED')
     sec = time.perf_counter() - t0
+    phase_end('combined_bake', t0)
+    t1 = phase_begin('exr_save')
     os.makedirs(bake_dir, exist_ok=True)
     img.filepath_raw = os.path.join(bake_dir, f'{img_name}.<UDIM>.exr')
     img.save()
+    phase_end('exr_save', t1)
+    t2 = phase_begin('readback_stats')
     stats = []
-    for t in img.tiles:  # read every saved tile back: share of baked pixels and their mean
+    for t in img.tiles:  # read every saved tile back: share of baked texels (alpha) and their mean
         p = img.filepath_raw.replace('<UDIM>', str(t.number))
         chk = bpy.data.images.load(p)
         px = np.empty(len(chk.pixels), dtype=np.float32)
         chk.pixels.foreach_get(px)
-        rgb = px.reshape(-1, 4)[:, :3]
-        lit = rgb.max(axis=1) > 0
-        stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4)))
+        px = px.reshape(-1, 4)
+        rgb = px[:, :3]
+        lit = px[:, 3] > 0
+        black = lit & (rgb.max(axis=1) <= 0)
+        stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4),
+                      int(black.sum())))
         bpy.data.images.remove(chk)
-    print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, filled, mean)', stats, flush=True)
+    phase_end('readback_stats', t2)
+    print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, written, mean, written_black_texels)', stats, flush=True)
+print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)

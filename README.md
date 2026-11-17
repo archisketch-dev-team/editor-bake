@@ -23,41 +23,76 @@
 
 로컬 테스트 단계. bake 코드는 render-package-fast `feat/bake-high-low` 브랜치에서 작업 중이다.
 
-## 공간·가구 라이트맵 bake (로컬 작업본, 2026-11-17)
+## 공간·가구 라이트맵 bake
 
-공간과 가구 전체를 흰 재질로 바꿔 Cycles Combined bake 한 번으로 조명·그림자를 굽고, three.js 뷰어에서 확인하는 파이프라인이다. 로컬 테스트 코드 그대로 올린 것이라 경로가 작업 PC 기준으로 고정돼 있다.
+공간과 가구를 흰 재질로 바꿔 Cycles Combined bake 한 번으로 조명·그림자를 굽고, three.js 뷰어용 GLB·Lightmap을 만든다. 모든 단계는 이 저장소의 `pipeline/`, `qa/`만 쓴다.
 
-### 폴더
+### 실행
 
-- `pipeline/`: bake 단계 스크립트와 실행용 셸 스크립트
-- `qa/`: 결과 비교·검증 스크립트 (이전 결과 대비 이미지 차이, GLB 삼각형 비교, 침대 하부 probe)
-- `web/index.html`: 확인용 뷰어 (`?lm=2k`, `?glb=<file>`, `?ktx=0`)
-- `web/plannertest/`: Planner GLTFLoader의 `uv1`·Meshopt 확인 페이지
+```bash
+cp config/example.env config/local.env     # 경로를 이 PC / 서버에 맞게 수정 (git 무시 파일)
+./run_pipeline.sh                           # 전체
+./run_pipeline.sh --from bake_space --to qa # 일부 단계만
+./run_pipeline.sh --fresh-cache --verify-warm --config other.env
+```
 
-### 단계
+- 단계: `space_unwrap space_prebake furn_unwrap repack furn_prebake bake_space bake_furniture post denoise web qa`
+- 결과: `$EB_RUN_ROOT/` 아래 `prebake/`, `bake/{raw,post,dn,png}/`, `web/`, `qa/`, `logs/`
+- `logs/pipeline.log`(설정·커밋·단계 결과), `logs/<단계>.log`, `logs/steps.tsv`(단계, 초, 종료코드). 단계가 실패하면 바로 멈추고 로그 끝부분을 남긴다.
+- 경로는 Linux 경로 또는 WSL에서 Windows 경로(`C:\...`)를 쓸 수 있다. Windows `blender.exe`로 denoise 하면 인자를 `wslpath -w`로 바꿔 넘긴다.
+- `--fresh-cache`: 실행 폴더 아래 `model_cache_test/`만 비운다. `.eb_test_cache` 표시 파일이 없거나, 실행 폴더 밖이거나, `EB_MODEL_CACHE_PROTECTED`와 겹치면 지우지 않고 멈춘다.
+- `--verify-warm`: 채운 캐시로 가구 unwrap을 한 번 더 돌려 형상·재질 번호·UV2·Atlas 해시가 같아야 통과한다.
 
-| 단계 | 스크립트 | 비고 |
+### 단계별 내용과 시간 (2026-11-17, RTX 5080, CUDA, 가구 128spp / 공간 64spp)
+
+| 단계 | 스크립트 | 시간(초) |
 |---|---|---|
-| 공간 unwrap/prebake | `space_all.sh` → `space_lm.py`, `space_post.py` | |
-| 가구 unwrap (모델별 캐시 `mc3`) | `mc_test.sh` → `furn_lm.py unwrap` | 형상+UV1 키로 모델 단위 UV2 캐시, cold 428초 / warm 71초 |
-| 아틀라스 재배치 | `lm_repack.py` | UV2 섬을 다시 펴지 않고 4096 타일에 배치, 16초 |
-| bake 준비 | `furn_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py`, `normals_fix.py`, `space_repack.py` | 101초 |
-| Combined bake | `combined_run.sh` → `combined_setup.py`, `orient_probe.py`, `orient_parts.py` | 방향 probe + bake 128spp + alpha, 566초 (bake 427초) |
-| 빈 texel 채우기 | `combined_post.py` | push-pull, 59초 |
-| denoise·PNG | `dn_png.ps1` → `gpu_dn_win.py`, `exr_to_agx_png.py` | Windows Blender |
-| 웹 GLB | `furn_web.py` | numpy 재질 분리, 44초 |
-| 웹 압축 | `web_opt.py`, `lm_compress.py` | meshopt + KTX2, 56초 |
+| 공간 unwrap | `space_lm.py unwrap` 또는 `EB_SPACE_UNWRAP` 복사 + `space_drop_flat.py` | 0.4 + 7 |
+| 공간 prebake | `space_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py` (공간은 `assets/bake_white_space.blend` 그룹), `space_repack.py` | 22 |
+| 가구 unwrap | `furn_lm.py unwrap` (모델 캐시 `mc4`) | cold 736 / warm 75 |
+| Atlas 배치 | `lm_repack.py` (UV2는 그대로, 가구별 scale/offset만) | 31 |
+| 가구 prebake | `furn_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py`, `normals_fix.py`, `space_repack.py` | 41 |
+| 공간 bake | `combined_setup.py` | 83~92 |
+| 가구 bake | `combined_setup.py` + `orient_probe.py` (방향 probe, alpha, 양면 sheet) | 554 |
+| 채우기 | `combined_post.py` | 56 + 14 |
+| denoise / PNG | `gpu_dn_win.py`, `exr_to_agx_png.py` | 23 / 46 |
+| 웹 GLB | `furn_web.py` (numpy 분할) | 41~44 |
+| 웹 압축 | `web_opt.py` (gltfpack + toktx) | 50~57 |
+| QA | `glb_atlas_check.py`, `combined_result.py`, `qa_render.py`, `qa_compare.py` | 100 |
 
-`chain_mc.sh`가 재배치부터 채우기까지, `web4k2.sh`가 GLB와 압축을 이어서 실행한다.
+### 의존성과 버전
 
-### 외부 의존 (이 저장소에 없음)
+| 항목 | 버전 | 설정 |
+|---|---|---|
+| Blender | 5.2.1 (다른 버전이면 실행 거부) | `EB_BLENDER` |
+| SimpleBake 애드온 | 2.8.4 (`bake` 단계에서 설정만 사용, bake 자체는 Cycles 직접 호출) | `EB_SIMPLEBAKE_PARENT` |
+| UVPackmaster 4 | 4.1.3 (Blender 사용자 애드온 폴더에 설치, `auto_chart.py`·`space_lm.py`) | Blender 설정 |
+| gltfpack | 1.3 | `EB_WEBOPT_TOOLS` |
+| KTX-Software (toktx) | 4.4.2 | `EB_WEBOPT_TOOLS` |
+| Python (web_opt) | 3.10, Pillow 12.2, numpy 2.2 | 시스템 `python3` |
+| policy 모듈 | render-package-fast `feat/bake-high-low` 104c87d + 로컬 미커밋 변경 | `EB_POLICY_DIR`, `FURN_MODE=low`일 때만 필요 |
+| GPU | `EB_DEVICE=AUTO`(OptiX 장치가 있으면 OptiX, 없으면 CUDA), `EB_GPU_IDS` | 이 PC는 OptiX 초기화 실패(오류 7804)로 CUDA |
 
-- Blender 5.2.1 (WSL `/home/archi/blender/blender-5.2.1-linux-x64`, Windows `Blender 5.2`)
-- SimpleBake, UVPackmaster 4 애드온
-- `furn_lm.py`의 `policy` 모듈: render-package-fast `feat/bake-high-low` 브랜치의 `modeling/bake`
-- 입력 장면(`test.blend`)과 결과물(blend, EXR, GLB, KTX2)은 용량 때문에 올리지 않았다.
+### 캐시
+
+- 모델 캐시(`mc4`): 형상 + 모든 UV 층 + corner normal + 재질 번호 + |scale| + 규칙 값으로 키를 만든다. `.blend` 다음 `.json`을 써서 json이 완료 표시다.
+- 예전 `UV2_CACHE`(.npy)는 메시 이름이 키라 다른 모델이 같은 이름·loop 수면 잘못 재사용될 수 있었다. 모델 캐시를 쓰는 실행에서는 더 이상 읽지 않는다. `LM_MODEL_CACHE=0`일 때만 `LM_UV2_CACHE`를 설정하면 쓰고, 키는 형상 + UV1 해시다. `qa/key_test.py`가 확인한다.
+- `lm_repack.py`는 `LM_REPACK_REUNWRAP`가 켜져 있으면 실패하고, 결과 Atlas가 `UV2_Model`의 scale/offset인지 확인한다.
+
+### texel 유효성
+
+- bake 이미지에 alpha를 두고 0으로 지운다. Cycles가 쓴 texel은 alpha 1이 된다 (`combined_setup.py`).
+- `combined_post.py`는 alpha 0(미기록)과, 기록됐지만 RGB가 정확히 0인 texel을 채운다. 후자는 다른 형상 안이나 아래에 묻힌 면이다. 128spp 간접광에서 실제 그림자는 0이 되지 않는다 (아래 보고서 수치).
+
+### 기타 파일
+
+- `qa/bake_timing.py`: `--debug-cycles` 로그 + `lib/gpu_monitor.sh` 기록으로 단계별 시간, VRAM 최대치, GPU/CPU 사용률
+- `qa/glb_atlas_check.py`: GLB의 `TEXCOORD_1`이 bake에 쓴 Atlas UV와 같은지 (`baked_ready` 조건)
+- `qa/planner_compat.sh` + `web/plannertest/`: Planner loader를 git ref(develop, PR 브랜치) 그대로 꺼내 비교
+- `docs/async_web_export.md`: 비동기 웹 출력 상태·API·파일 계약 설계
 
 ### 알려진 제약
 
-- 스크립트 안의 경로(`/mnt/c/Users/archi/.kiro/crew/scratch`, `/mnt/d/bake-20261110` 등)가 작업 PC 기준이다.
-- 운영 서버·큐 연동은 없다. 비동기 GLB(`preview_ready` / `baked_ready` / `optimized_ready`)와 GPU 병렬 bake는 아직 설계 전이다.
+- 원래 입력 `test.blend`가 없어 공간 unwrap은 기존 `space_unwrap.blend`(`EB_SPACE_UNWRAP`)로 시작한다. `space_lm.py unwrap` 경로는 이번에 다시 돌리지 않았다.
+- `web` 단계는 `EB_WEB_BASE`의 뷰어 폴더(`index.html`, `space.glb`, `lut/`, `tex/`)에서 시작한다. 공간 web export 스크립트는 아직 저장소에 없다.
+- `async_denoise.py`, `space_post.py`, `lm_compress.py`는 예전 패스별 bake 경로용이며 `run_pipeline.sh`에서 쓰지 않는다.

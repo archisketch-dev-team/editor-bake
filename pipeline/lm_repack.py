@@ -70,34 +70,14 @@ STRETCH_MAX = float(os.environ.get('LM_STRETCH_MAX', 0.15))
 order_f = np.argsort(pid, kind='stable')
 bounds = np.r_[0, np.cumsum(faces)]
 stretch = np.array([stretch_share(order_f[bounds[p]:bounds[p + 1]]) for p in range(npc)])
-redo = np.flatnonzero(stretch > STRETCH_MAX) if os.environ.get('LM_REPACK_REUNWRAP') == '1' else np.array([], int)
 stretched_report = {int(p): round(float(stretch[p]), 3) for p in np.flatnonzero(stretch > STRETCH_MAX)}
-# Re-unwrapping here is off: it now happens once per model in furn_lm.prepare_model
-# (model cache); the atlas only scales / offsets each placement's UV2.
-if len(redo):
-    import bmesh
-    sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
-    import auto_chart
-    uvl = me.uv_layers['SimpleBake']
-    for p in redo:
-        sel = np.sort(order_f[bounds[p]:bounds[p + 1]])
-        bm = bmesh.new(); bm.from_mesh(me); bm.faces.ensure_lookup_table()
-        keep = np.zeros(nf, bool); keep[sel] = True
-        bmesh.ops.delete(bm, geom=[f for f in bm.faces if not keep[f.index]], context='FACES')
-        m2 = bpy.data.meshes.new('redo'); bm.to_mesh(m2); bm.free()
-        o2 = bpy.data.objects.new('redo', m2); bpy.context.scene.collection.objects.link(o2)
-        m2.uv_layers.active = m2.uv_layers['SimpleBake']
-        side_est = float(np.sqrt(max(surf[p], faces[p] * MIN_TEXELS / PX_PER_CM ** 2)) * PX_PER_CM)
-        auto_chart.unwrap(o2, 'SimpleBake', min(TILE - 16, side_est), margin_px=2)
-        nu = np.empty(len(m2.loops) * 2, np.float32); m2.uv_layers['SimpleBake'].data.foreach_get('uv', nu)
-        loops = np.concatenate([np.arange(ls[f], ls[f] + lt[f]) for f in sel])
-        un[loops] = np.clip(nu.reshape(-1, 2), 0, 1)
-        bpy.data.objects.remove(o2); bpy.data.meshes.remove(m2)
-    # refresh the per-face UV areas / fills of the re-unwrapped pieces
-    cr = (un[li, 0] - un[first, 0]) * (un[nxt, 1] - un[first, 1]) - (un[nxt, 0] - un[first, 0]) * (un[li, 1] - un[first, 1])
-    fuv = np.abs(np.add.reduceat(cr, ls)) * 0.5
-    fill = np.bincount(pid, fuv, npc)
-stretch_after = {int(p): round(stretch_share(order_f[bounds[p]:bounds[p + 1]]), 3) for p in redo}
+# UV2 is never re-unwrapped here: that happens once per model in furn_lm.prepare_model
+# (model cache); the atlas only scales / offsets each placement's UV2. The old
+# LM_REPACK_REUNWRAP=1 path was removed so it cannot be switched on by an inherited env.
+if os.environ.get('LM_REPACK_REUNWRAP', '0') != '0':
+    raise SystemExit('REPACK error: LM_REPACK_REUNWRAP is no longer supported (UV2 is fixed per model)')
+if 'UV2_Model' not in me.uv_layers:
+    raise SystemExit('REPACK error: no UV2_Model layer (unwrap blend without the model cache)')
 need = faces * MIN_TEXELS / PX_PER_CM ** 2
 side0 = np.sqrt(np.maximum(surf / np.maximum(fill, .02), need)) * PX_PER_CM
 # UV islands: faces joined across an edge whose two UV ends match (rounded)
@@ -169,12 +149,20 @@ new[:, 0] = un[:, 0] * s_ / TILE + t_ % 10 + x_ / TILE
 new[:, 1] = un[:, 1] * s_ / TILE + t_ // 10 + y_ / TILE
 me.uv_layers['SimpleBake'].data.foreach_set('uv', new.astype(np.float32).ravel())
 me.update()
+# guard: the atlas UV read back is UV2_Model x (side / TILE) + offset per piece, and
+# UV2_Model itself is unchanged (no island moved, scaled on its own or re-unwrapped)
+chk = np.empty(len(me.loops) * 2, np.float32); me.uv_layers['SimpleBake'].data.foreach_get('uv', chk)
+mu2 = np.empty(len(me.loops) * 2, np.float32); me.uv_layers['UV2_Model'].data.foreach_get('uv', mu2)
+back = (chk.reshape(-1, 2) - np.stack([t_ % 10 + x_ / TILE, t_ // 10 + y_ / TILE], 1)) / (s_ / TILE)[:, None]
+affine_err = float(np.abs(back - mu2.reshape(-1, 2)).max()) if len(back) else 0.0
+uv2_changed = bool((mu2 != mu.astype(np.float32)).any())
+if uv2_changed or affine_err > 1e-3:
+    raise SystemExit(f'REPACK error: atlas is not a scale/offset of UV2_Model (max err {affine_err}, uv2 changed {uv2_changed})')
 bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
 used = float((sides.astype(float) ** 2).sum())
 print('REPACK', json.dumps({'pieces': npc, 'islands': ni, 'tiles': int(ntile), 'tile_px': TILE, 'density_scale': round(density, 3),
       'boosted_pieces': int((boost > 1.01).sum()), 'boost_max': round(float(boost.max()), 2),
       'thin_px_p10_before': round(float(np.percentile(thin_px, 10)), 2),
       'block_fill_of_tiles': round(used / (ntile * TILE * TILE), 3), 'sec': round(time.perf_counter() - t0, 1),
-      'stretched_reunwrapped': {int(p): [round(float(stretch[p]), 3), stretch_after[int(p)], int(faces[p])] for p in redo},
-      'stretched_left_as_is': stretched_report,
+      'stretched_left_as_is': stretched_report, 'atlas_affine_max_err_uv2': round(affine_err, 7),
       'stretch_p154': round(float(stretch[154]), 3) if npc > 154 else None}), flush=True)

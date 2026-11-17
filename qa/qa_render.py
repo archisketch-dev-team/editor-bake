@@ -1,6 +1,6 @@
 """Fixed cameras (viewer positions, metres, y up) -> Cycles renders of a result blend
 (materials = bake map only, emission). Run: blender -b --python qa_render.py -- <result.blend> <out_prefix>"""
-import sys
+import os, sys
 import bpy
 from mathutils import Vector
 
@@ -18,9 +18,10 @@ cam = bpy.data.objects.new('QA_CAM', bpy.data.cameras.new('QA_CAM')); sc.collect
 cam.data.lens = 24; cam.data.clip_start = 0.05
 sc.render.engine = 'CYCLES'
 pr = bpy.context.preferences.addons['cycles'].preferences
-pr.compute_device_type = 'CUDA'; pr.get_devices()
+kind = os.environ.get('QA_DEVICE', 'CUDA')      # the reference renders were made on CUDA
+pr.compute_device_type = kind; pr.get_devices()
 for d in pr.devices:
-    d.use = d.type == 'CUDA'
+    d.use = d.type == kind
 sc.cycles.device = 'GPU'; sc.cycles.samples = 16; sc.cycles.use_denoising = False
 sc.render.use_compositing = False
 sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 800, 450, 100
