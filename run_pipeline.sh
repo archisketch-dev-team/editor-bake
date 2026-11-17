@@ -45,6 +45,38 @@ export LM_MODEL_CACHE=1 LM_MODEL_CACHE_DIR="$EB_MODEL_CACHE" LM_DEVICE="$EB_DEVI
 POLICY="${EB_POLICY_DIR:--}"
 want() { local i; i=$(idx "$1"); [ "$i" -ge "$I0" ] && [ "$i" -le "$I1" ]; }
 
+# atlas_hash: geometry + material index + UV2_Model + atlas UV of the repacked furniture mesh.
+# Same hash = an earlier web GLB + lightmap of that hash still fit this scene (preview_ready).
+atlas_hash() {
+  local b="$FW/furn_unwrap_high.blend" f="$FW/atlas_hash.txt"
+  if [ ! -s "$f" ] || [ "$b" -nt "$f" ]; then
+    blender --python "$EB_QA/unwrap_hash.py" -- "$b" "$FW/atlas_hash.json" >> "$EB_LOG_DIR/atlas_hash.log" 2>&1 \
+      || die "atlas hash failed (logs/atlas_hash.log)"
+    python3 -c "import hashlib,json,sys;d=json.load(open(sys.argv[1]));print(hashlib.sha1(json.dumps(d,sort_keys=True).encode()).hexdigest()[:16])" \
+      "$FW/atlas_hash.json" > "$f"
+  fi
+  cat "$f"
+}
+# safety net: any failed step leaves state 'failed' with the step name (no endless loading)
+on_exit() {
+  local rc=$?
+  if [ $rc -ne 0 ] && [ -f "$WEB/bake_status.json" ]; then
+    python3 "$EB_PIPE/bake_status.py" "$WEB" failed --error "$(cat "$EB_LOG_DIR/last_failed" 2>/dev/null || echo "exit $rc")" || true
+  fi
+}
+trap on_exit EXIT
+if want bake_space || want bake_furniture; then
+  python3 "$EB_PIPE/bake_status.py" "$WEB" baking --atlas-hash "$(atlas_hash)"
+  if [ -n "${EB_PREVIEW_WEB:-}" ] && [ -f "$EB_PREVIEW_WEB/bake_status.json" ]; then
+    prev=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('atlas_hash',''))" "$EB_PREVIEW_WEB/bake_status.json")
+    if [ "$prev" = "$(atlas_hash)" ]; then
+      python3 "$EB_PIPE/bake_status.py" "$WEB" preview_ready --atlas-hash "$prev" --source "$EB_PREVIEW_WEB"
+    else
+      echo "$(date -Is) no preview: atlas_hash $(atlas_hash) != $prev ($EB_PREVIEW_WEB)" | tee -a "$EB_LOG_DIR/pipeline.log"
+    fi
+  fi
+fi
+
 # ---------------------------------------------------------------- space
 if want space_unwrap; then
   if [ -n "${EB_SPACE_UNWRAP:-}" ]; then
@@ -101,26 +133,53 @@ if want furn_prebake; then
 fi
 
 # ---------------------------------------------------------------- Combined bake (GPU monitor + Cycles debug log)
-bake_obj() {  # <stem> <object> <samples> [extra env...]   (runs inside step: check every exit code)
-  local stem="$1" obj="$2" spp="$3"; shift 3
-  local mlog="$EB_LOG_DIR/bake_$stem.gpu.csv" blog="$EB_LOG_DIR/bake_$stem.blender.log" rc=0
+bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]   (runs inside step: check every exit code)
+  local tag="$1" in="$2" out="$3" obj="$4" spp="$5"; shift 5
+  local mlog="$EB_LOG_DIR/bake_$tag.gpu.csv" blog="$EB_LOG_DIR/bake_$tag.blender.log" rc=0
   "$EB_REPO/lib/gpu_monitor.sh" "$mlog" &
   local mp=$!
   env LM_SAMPLES="$spp" LM_NO_SOLVER=1 "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
-    --python "$EB_PIPE/combined_setup.py" -- "$P/${stem}_prebake_in.blend" "$P/${stem}_prebake_combined.blend" \
-    "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
+    --python "$EB_PIPE/combined_setup.py" -- "$in" "$out" "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
   kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
   grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
   if [ $rc -ne 0 ]; then tail -30 "$blog"; return $rc; fi
-  python3 "$EB_QA/bake_timing.py" "$blog" "$mlog" "$QAD/bake_timing_$stem.json"
+  python3 "$EB_QA/bake_timing.py" "$blog" "$mlog" "$QAD/bake_timing_$tag.json"
+}
+# Page split (EB_PAGE_GROUPS="1001,1004 1002,1003"): one setup run (orient probe, setup blend,
+# alpha sheet), then one worker per page group on the saved setup blend. Each worker loads the
+# whole scene (shadows from all space and furniture) and bakes only its pages. Worker k gets GPU
+# EB_GPU_IDS[k mod n]; EB_PAGE_PARALLEL=1 starts them together (one GPU each), else in turn.
+bake_pages() {
+  local spp="$1" in="$P/furniture_prebake_in.blend" setup="$P/furniture_prebake_combined.blend" k=0 pids=() rc=0
+  bake_obj furniture_setup "$in" "$setup" Furniture_High "$spp" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET=1 || return $?
+  IFS=',' read -ra gpus <<< "${EB_GPU_IDS:-0}"
+  for grp in $EB_PAGE_GROUPS; do
+    local gid="${gpus[$((k % ${#gpus[@]}))]}"
+    mkdir -p "$P/pages/w$k"
+    if [ "${EB_PAGE_PARALLEL:-0}" = 1 ]; then
+      bake_obj "furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp" \
+        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_GPU_IDS="$gid" & pids+=($!)
+    else
+      bake_obj "furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp" \
+        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_GPU_IDS="$gid" || return $?
+    fi
+    k=$((k + 1))
+  done
+  for p in "${pids[@]}"; do wait "$p" || rc=$?; done
+  return $rc
 }
 if want bake_space; then
   ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
-  step bake_space bake_obj space Space_Lightmap "$EB_SPACE_SAMPLES"
+  step bake_space bake_obj space "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap "$EB_SPACE_SAMPLES"
 fi
 if want bake_furniture; then
   ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
-  step bake_furniture bake_obj furniture Furniture_High "$EB_FURN_SAMPLES" LM_ORIENT=1 LM_PROBE_PX=512 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=1
+  if [ -n "${EB_PAGE_GROUPS:-}" ]; then
+    step bake_furniture bake_pages "$EB_FURN_SAMPLES"
+  else
+    step bake_furniture bake_obj furniture "$P/furniture_prebake_in.blend" "$P/furniture_prebake_combined.blend" Furniture_High \
+      "$EB_FURN_SAMPLES" LM_ORIENT=1 LM_PROBE_PX=512 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=1
+  fi
 fi
 
 # ---------------------------------------------------------------- fill, denoise, PNG
@@ -144,22 +203,36 @@ if want denoise; then
   rm -f "$DN/list.txt" "$DN/list_win.txt"
 fi
 
-# ---------------------------------------------------------------- web (GLB 44 s path + meshopt / KTX2)
+# ---------------------------------------------------------------- web: baked_ready first, optimized_ready after
+# (docs/async_web_export.md). EB_WEB_ASYNC=1 runs web_opt in the background while QA goes on.
+web_opt_job() {
+  step web_opt env EB_WEBOPT_TOOLS="$EB_WEBOPT_TOOLS" WEB_ASSET_STORE="$EB_WEB_ASSET_STORE" python3 "$EB_PIPE/web_opt.py" "$WEB"
+  python3 "$EB_PIPE/bake_status.py" "$WEB" optimized_ready --atlas-hash "$(atlas_hash)"
+}
+WEBOPT_PID=""
 if want web; then
   require_file "$EB_WEB_BASE/manifest.json" "web base (EB_WEB_BASE)"
   rsync -a --delete --exclude glbtest --exclude plannertest --exclude lm_fast --exclude lmc --exclude 'furniture*.glb' \
-    --exclude '*_before*' --exclude 'debug_*' "$EB_WEB_BASE/" "$WEB/"
+    --exclude '*_before*' --exclude 'debug_*' --exclude bake_status.json "$EB_WEB_BASE/" "$WEB/"
   step web_glb env FURN_MODE=high "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
   step web_manifest python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" "$EB_FURN_SAMPLES" "$EB_SPACE_SAMPLES"
   mkdir -p "$WEB/lmc"
+  rm -f "$WEB"/lmc/*.ktx2 "$WEB"/lmc/*_p.png
   cp "$PNG"/Furniture_High_combined.*.png "$PNG"/Space_Lightmap_combined.*.png "$RAW"/Furniture_High_alpha.*.png "$WEB/lmc/"
-  step web_opt env EB_WEBOPT_TOOLS="$EB_WEBOPT_TOOLS" WEB_ASSET_STORE="$EB_WEB_ASSET_STORE" python3 "$EB_PIPE/web_opt.py" "$WEB"
+  # baked_ready gate: the GLB's TEXCOORD_1 must be the atlas UV the bake used
+  step atlas_check blender --python "$EB_QA/glb_atlas_check.py" -- "$P/furniture_prebake_combined.blend" \
+    "$WEB/furniture_high.glb" "$WEB/manifest.json" "$QAD/atlas_check.json"
+  step status_baked python3 "$EB_PIPE/bake_status.py" "$WEB" baked_ready --atlas-hash "$(atlas_hash)"
+  if [ "${EB_WEB_ASYNC:-0}" = 1 ]; then
+    web_opt_job & WEBOPT_PID=$!
+    echo "$(date -Is) web_opt started in the background (pid $WEBOPT_PID)" | tee -a "$EB_LOG_DIR/pipeline.log"
+  else
+    web_opt_job
+  fi
 fi
 
 # ---------------------------------------------------------------- QA
 if want qa; then
-  step atlas_check blender --python "$EB_QA/glb_atlas_check.py" -- "$P/furniture_prebake_combined.blend" \
-    "$WEB/furniture_high.glb" "$WEB/manifest.json" "$QAD/atlas_check.json"
   if [ -n "${EB_QA_REF:-}" ]; then
     step qa_result blender --python "$EB_PIPE/combined_result.py" -- "$P/furniture_prebake_combined.blend" "$QAD/qa_result.blend" \
       "Furniture_High=$DN/Furniture_High_combined.<UDIM>.exr" "Space_Lightmap=$DN/Space_Lightmap_combined.<UDIM>.exr"
@@ -167,6 +240,9 @@ if want qa; then
     rm -f "$QAD/qa_result.blend" "$QAD/qa_result.blend1"
     step qa_compare python3 "$EB_QA/qa_compare.py" "$(to_linux "$EB_QA_REF")" "$QAD/new" "$QAD"
   fi
+fi
+if [ -n "$WEBOPT_PID" ]; then
+  wait "$WEBOPT_PID" || die "background web_opt failed (logs/web_opt.log)"
 fi
 echo "$(date -Is) PIPELINE DONE $FROM..$TO" | tee -a "$EB_LOG_DIR/pipeline.log"
 column -t "$EB_LOG_DIR/steps.tsv" | tail -40

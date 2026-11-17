@@ -54,6 +54,14 @@ uv = np.empty(len(me.loops) * 2, dtype=np.float32)
 me.uv_layers[UV].data.foreach_get('uv', uv)
 uv = uv.reshape(-1, 2)
 tiles = sorted(set((1001 + np.floor(uv[:, 0]).astype(int) + 10 * np.floor(uv[:, 1]).astype(int)).tolist()))
+# LM_TILES=1001,1004: bake only these atlas pages (one worker / GPU per page group). The whole
+# scene stays loaded, so every page still gets the shadows of all space and furniture; faces
+# whose UV lies on another page have no image tile here and are not baked by this worker.
+if os.environ.get('LM_TILES'):
+    want_tiles = {int(t) for t in os.environ['LM_TILES'].split(',')}
+    if not want_tiles <= set(tiles):
+        raise SystemExit(f'LM_TILES {sorted(want_tiles)} not all in the atlas pages {tiles}')
+    tiles = [t for t in tiles if t in want_tiles]
 
 img_name = f'{obj_name}_combined'
 old = bpy.data.images.get(img_name)
@@ -221,7 +229,8 @@ if os.environ.get('LM_ORIENT') == '1':
     me.uv_layers.active = me.uv_layers[UV]
 
 _t = phase_begin('save_setup_blend')
-bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
+if os.environ.get('LM_NO_SAVE') != '1':      # page workers re-bake an already saved setup blend
+    bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
 phase_end('save_setup_blend', _t)
 print('SETUP', dst, obj_name, 'materials', len(mats), 'tiles', tiles, 'tile_px', tile_px,
       'samples', scene.cycles.samples, flush=True)
@@ -276,6 +285,11 @@ if bake_dir:
         aimg.file_format = 'PNG'
         aimg.save()
         phase_end('alpha_bake', ta)
+    if os.environ.get('LM_SKIP_COMBINED') == '1':
+        # page split: this run only orients, saves the setup blend and bakes the alpha sheet;
+        # the page workers (LM_TILES, LM_NO_SAVE) bake the Combined pages from that blend
+        print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)
+        raise SystemExit(0)
     if os.environ.get('LM_TWO_SIDED') in ('1', 'sheet'):
         # Both sides in ONE bake: a flipped copy of the mesh, FLIP_GAP behind the surface,
         # its UV moved B_ROWS UDIM rows up (furn_lm.add_flipped_copy). The post step keeps

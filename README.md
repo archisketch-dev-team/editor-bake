@@ -48,7 +48,7 @@ cp config/example.env config/local.env     # 경로를 이 PC / 서버에 맞게
 | 단계 | 스크립트 | 시간(초) |
 |---|---|---|
 | 공간 unwrap | `space_lm.py unwrap` 또는 `EB_SPACE_UNWRAP` 복사 + `space_drop_flat.py` | 0.4 + 7 |
-| 공간 prebake | `space_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py` (공간은 `assets/bake_white_space.blend` 그룹), `space_repack.py` | 22 |
+| 공간 prebake | `space_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py` (공간 기준 그룹 `assets/bake_white_space.blend`), `space_repack.py` | 22 |
 | 가구 unwrap | `furn_lm.py unwrap` (모델 캐시 `mc4`) | cold 736 / warm 75 |
 | Atlas 배치 | `lm_repack.py` (UV2는 그대로, 가구별 scale/offset만) | 31 |
 | 가구 prebake | `furn_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py`, `normals_fix.py`, `space_repack.py` | 41 |
@@ -79,6 +79,23 @@ cp config/example.env config/local.env     # 경로를 이 PC / 서버에 맞게
 - 예전 `UV2_CACHE`(.npy)는 메시 이름이 키라 다른 모델이 같은 이름·loop 수면 잘못 재사용될 수 있었다. 모델 캐시를 쓰는 실행에서는 더 이상 읽지 않는다. `LM_MODEL_CACHE=0`일 때만 `LM_UV2_CACHE`를 설정하면 쓰고, 키는 형상 + UV1 해시다. `qa/key_test.py`가 확인한다.
 - `lm_repack.py`는 `LM_REPACK_REUNWRAP`가 켜져 있으면 실패하고, 결과 Atlas가 `UV2_Model`의 scale/offset인지 확인한다.
 
+### 흰 재질 기준
+
+- 공간: `assets/bake_white_space.blend`의 `BAKE_WHITE` (AO Distance 7 바탕색, 창·구멍 Transmission). 사용자가 의도해 정한 공간 bake 기준이다.
+- 가구: `white_materials.py`가 만드는 단순 흰색 그룹.
+- 두 그룹을 하나로 합치지 않는다. AO 거리·조명 값을 바꿀 때는 지금 결과와 이미지 A/B 비교를 먼저 한다.
+
+### GPU 페이지 분할 (`EB_PAGE_GROUPS`)
+
+- 설정 실행 1회(방향 probe, setup blend 저장, alpha) 뒤에 페이지 묶음마다 작업자 하나가 같은 setup blend를 열고 그 페이지만 bake한다 (`LM_TILES`, `LM_NO_SAVE`). 장면 전체를 불러오므로 그림자는 모든 공간·가구에서 받는다.
+- 작업자 k는 `EB_GPU_IDS`의 k번째(나머지 순환) GPU를 쓴다. `EB_PAGE_PARALLEL=1`이면 동시에 띄운다.
+- 11-17 1 GPU 순차 실측: 한 번에 bake한 결과와 픽셀 차이 최대 3.4e-5, QA 7개 화면 값이 같았다.
+
+### 웹 출력 상태 (`bake_status.json`)
+
+- `baking` → (`EB_PREVIEW_WEB`의 `atlas_hash`가 같으면) `preview_ready` → `baked_ready`(GLB + PNG, Atlas 검사 통과) → `optimized_ready`(meshopt GLB, KTX2). 실패하면 실패한 단계 이름과 함께 `failed`.
+- `EB_WEB_ASYNC=1`이면 `web_opt`를 뒤에서 돌리고 QA를 먼저 진행한다.
+
 ### texel 유효성
 
 - bake 이미지에 alpha를 두고 0으로 지운다. Cycles가 쓴 texel은 alpha 1이 된다 (`combined_setup.py`).
@@ -90,6 +107,7 @@ cp config/example.env config/local.env     # 경로를 이 PC / 서버에 맞게
 - `qa/glb_atlas_check.py`: GLB의 `TEXCOORD_1`이 bake에 쓴 Atlas UV와 같은지 (`baked_ready` 조건)
 - `qa/planner_compat.sh` + `web/plannertest/`: Planner loader를 git ref(develop, PR 브랜치) 그대로 꺼내 비교
 - `docs/async_web_export.md`: 비동기 웹 출력 상태·API·파일 계약 설계
+- `docs/gpu_bake_split.md`: GPU bake 구간별 측정, 페이지 분할 결과, 1/2/4 GPU 예상과 측정 계획
 
 ### 알려진 제약
 

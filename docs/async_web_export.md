@@ -1,6 +1,9 @@
 # Bake 결과 웹 출력 비동기화 설계 (초안)
 
-상태: 설계만. 운영 WAS·RabbitMQ·S3 설정은 바꾸지 않았다.
+상태: 로컬 구현(`pipeline/bake_status.py`, `run_pipeline.sh`의 `EB_WEB_ASYNC`, `EB_PREVIEW_WEB`)까지. 운영 WAS·RabbitMQ·S3 설정은 바꾸지 않았다.
+
+로컬 실측 (11-17, `bake_space`부터 `web`까지, 가구 bake 제외):
+`baking 0초 → preview_ready 0초 → baked_ready 320초 → optimized_ready 375초`. `web_opt`(55초)는 `baked_ready` 뒤에 따로 돌았다. 실패 시험(`web_opt` 설정 누락)에서는 `failed` + `web_opt rc=1`이 남았다.
 
 ## 1. 지금 순서와 시간
 

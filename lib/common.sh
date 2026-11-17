@@ -28,7 +28,7 @@ is_windows_exe() { [[ "$1" == *.exe ]]; }
 load_config() {
   local f="$1" saved
   [ -f "$f" ] || die "config file not found: $f"
-  saved="$(declare -px 2>/dev/null | grep -E '^declare -x EB_' || true)"
+  saved="$(declare -px 2>/dev/null | grep -E '^declare -x EB_' | sed 's/^declare -x /export /' || true)"
   set -a
   # shellcheck disable=SC1090
   source <(tr -d '\r' < "$f")
@@ -78,6 +78,7 @@ step() {
   local sec; sec=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
   printf '%s\t%s\t%s\n' "$name" "$sec" "$rc" >> "$EB_LOG_DIR/steps.tsv"
   if [ $rc -ne 0 ]; then
+    echo "$name rc=$rc" > "$EB_LOG_DIR/last_failed"
     echo "$(date -Is) FAIL $name rc=$rc ${sec}s, last lines of $log:" | tee -a "$EB_LOG_DIR/pipeline.log"
     grep -E 'Traceback|Error|error' "$log" | tail -5 | tee -a "$EB_LOG_DIR/pipeline.log" || true
     tail -15 "$log" | tee -a "$EB_LOG_DIR/pipeline.log"

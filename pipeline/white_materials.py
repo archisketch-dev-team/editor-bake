@@ -10,8 +10,10 @@ The old nodes stay in the tree, disconnected.
 Run: blender -b --python white_materials.py -- <in.blend> <out.blend> [group_library.blend]
 With a group library the 'BAKE_WHITE' group (and the groups it uses) is appended from it
 instead of built here; other inputs of that group (e.g. 'RO') keep the group defaults.
-assets/bake_white_space.blend is the group the reference space bake used (11-16): base colour
-from an AO node (distance 7), roughness RO, holes / glass through the engine Transmission_IOR.
+assets/bake_white_space.blend is the space bake standard (user decision 11-17): base colour
+from an AO node (Distance 7), roughness RO, windows / holes through the engine Transmission_IOR.
+Furniture keeps the plain group built here. Do not merge the two or change the AO settings
+without an image A/B against the current result.
 """
 import sys
 import bpy
