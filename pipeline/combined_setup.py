@@ -146,6 +146,7 @@ LIGHT_PATHS = {
 }
 LP_KEYS = list(LIGHT_PATHS['lp1']) + ['caustics_reflective', 'caustics_refractive']
 lp_name = os.environ.get('LM_LIGHT_PATHS', 'scene')
+LP_BLEND = {k: getattr(scene.cycles, k) for k in LP_KEYS}     # the input blend's own light paths
 if lp_name != 'scene':
     if lp_name not in LIGHT_PATHS:
         raise SystemExit(f'LM_LIGHT_PATHS={lp_name}: unknown preset ({", ".join(LIGHT_PATHS)}, scene)')
@@ -234,7 +235,21 @@ if os.environ.get('LM_ORIENT') == '1':
     use_gpu()
     bake_device_line('orient_probe')
     _t = phase_begin('orient_probe')
+    # The probe decides which regions are inside out and which are open sheets (both sides
+    # baked) by comparing front / back light. With 1 bounce (lp1) the room side of a curtain
+    # gets almost no light (the light through the cloth needs a second bounce), so no curtain
+    # region passed the sheet test (sheet share 0 % vs 28 % with the blend's light paths) and
+    # the curtains were baked on one side only: 26 % of their texels 0, median 0.20 vs 1.30.
+    # The decision is about geometry, so the probe always runs with the blend's light paths.
+    lp_bake = {k: getattr(scene.cycles, k) for k in LP_KEYS}
+    probe_lp = os.environ.get('LM_PROBE_LIGHT_PATHS', 'scene')
+    if probe_lp == 'scene':
+        for k, v in LP_BLEND.items():
+            setattr(scene.cycles, k, v)
     _, oinfo = orient_probe.probe_and_orient(obj, scene, UV, mats, tiles)
+    for k, v in lp_bake.items():
+        setattr(scene.cycles, k, v)
+    oinfo['probe_light_paths'] = probe_lp
     phase_end('orient_probe', _t)
     print('ORIENT', oinfo, flush=True)
     for o in scene.objects:
