@@ -65,20 +65,37 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
-if want bake_space || want bake_furniture; then
-  python3 "$EB_PIPE/bake_status.py" "$WEB" baking --atlas-hash "$(atlas_hash)"
-  if [ -n "${EB_PREVIEW_WEB:-}" ] && [ -f "$EB_PREVIEW_WEB/bake_status.json" ]; then
-    prev=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('atlas_hash',''))" "$EB_PREVIEW_WEB/bake_status.json")
-    if [ "$prev" = "$(atlas_hash)" ]; then
-      python3 "$EB_PIPE/bake_status.py" "$WEB" preview_ready --atlas-hash "$prev" --source "$EB_PREVIEW_WEB"
-    else
-      echo "$(date -Is) no preview: atlas_hash $(atlas_hash) != $prev ($EB_PREVIEW_WEB)" | tee -a "$EB_LOG_DIR/pipeline.log"
-    fi
-  fi
-fi
+# ---------------------------------------------------------------- stage cache
+# A stage is skipped when its key (inputs: file size + mtime, code files, settings, and the key
+# of the stage before it) equals the key of its last successful run and its outputs exist.
+# EB_STAGE_CACHE=0 runs everything. Lighting / HDRI live in the scene blend, so a light change
+# re-runs every stage after the input (the per-model cache still makes the unwrap warm).
+SK="$R/.stage_keys"; mkdir -p "$SK"
+key() {
+  for a in "$@"; do
+    if [ -d "$a" ]; then find "$a" -type f -printf '%P %s %T@\n' | sort
+    elif [ -f "$a" ]; then stat -L -c '%n %s %Y' "$a"
+    else echo "$a"; fi
+  done | sha1sum | cut -c1-16
+}
+code() { local f; for f in "$@"; do sha1sum "$EB_PIPE/$f" "$EB_QA/$f" 2>/dev/null; done | sha1sum | cut -c1-16; }
+fresh() {  # <stage> <key> <outputs...>: true = must run
+  local s="$1" k="$2"; shift 2
+  [ "${EB_STAGE_CACHE:-1}" = 1 ] || return 0
+  [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 0
+  local f; for f in "$@"; do [ -e "$f" ] || return 0; done
+  echo "$(date -Is) CACHED $s (key $k)" | tee -a "$EB_LOG_DIR/pipeline.log"
+  printf '%s\t0.0\tcached\n' "$s" >> "$EB_LOG_DIR/steps.tsv"
+  return 1
+}
+done_stage() { echo "$2" > "$SK/$1"; }
+SRC_SCENE="${EB_SPACE_UNWRAP:-$EB_INPUT_BLEND}"
+K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py)")
+FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4)
+ALPHA_MODE="${EB_ALPHA_SHEET:-auto}"
 
 # ---------------------------------------------------------------- space
-if want space_unwrap; then
+if want space_unwrap && fresh space_unwrap "$K_SU" "$SW/space_unwrap.blend"; then
   if [ -n "${EB_SPACE_UNWRAP:-}" ]; then
     # the scene's own unwrap blend as input (the original EB_INPUT_BLEND is not available)
     require_file "$EB_SPACE_UNWRAP" "space unwrap blend (EB_SPACE_UNWRAP)"
@@ -89,19 +106,22 @@ if want space_unwrap; then
   fi
   step space_drop_flat blender --python "$EB_PIPE/space_drop_flat.py" -- "$SW/space_unwrap.blend"
   require_file "$SW/space_unwrap.blend" "space unwrap"
+  done_stage space_unwrap "$K_SU"
 fi
-if want space_prebake; then
+K_SP=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code space_lm.py white_materials.py space_repack.py)" "$EB_SPACE_WHITE_GROUP")
+if want space_prebake && fresh space_prebake "$K_SP" "$P/space_prebake_4k_white.blend"; then
   step space_prebake env LM_PREBAKE_ONLY=1 "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/space_lm.py" -- \
     bake - "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT"
   step space_white blender --python "$EB_PIPE/white_materials.py" -- "$SW/space_bake_working.blend" "$P/space_prebake_white.blend" \
     ${EB_SPACE_WHITE_GROUP:+"$EB_SPACE_WHITE_GROUP"}
   step space_repack blender --python "$EB_PIPE/space_repack.py" -- "$P/space_prebake_white.blend" "$P/space_prebake_4k_white.blend"
   require_file "$P/space_prebake_4k_white.blend" "space prebake"
+  done_stage space_prebake "$K_SP"
 fi
 
 # ---------------------------------------------------------------- furniture
-FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4)
-if want furn_unwrap; then
+K_FU=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code furn_lm.py auto_chart.py orient_parts.py)" "${FURN_ENV[*]}")
+if want furn_unwrap && fresh furn_unwrap "$K_FU" "$FW/furn_unwrap_high.blend"; then
   step furn_unwrap "${FURN_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_lm.py" -- \
     unwrap "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY"
   require_file "$FW/furn_unwrap_high.blend" "furniture unwrap"
@@ -116,13 +136,47 @@ if want furn_unwrap; then
       || die "cold and warm unwrap differ: $QAD/unwrap_hash_cold.json vs unwrap_hash_warm.json"
     echo "$(date -Is) cold == warm unwrap" | tee -a "$EB_LOG_DIR/pipeline.log"
   fi
+  done_stage furn_unwrap "$K_FU"
 fi
-if want repack; then
+K_RP=$(key "$K_FU" "$(code lm_repack.py)")
+if want repack && fresh repack "$K_RP" "$FW/furn_unwrap_high_base.blend" "$FW/furn_unwrap_high.blend"; then
   cp "$FW/furn_unwrap_high.blend" "$FW/furn_unwrap_high_base.blend"
   step repack env LM_TILE=4096 LM_MAX_TILES=4 LM_MAX_BOOST=2 "$EB_BLENDER" -b --python-exit-code 1 \
     --python "$EB_PIPE/lm_repack.py" -- "$FW/furn_unwrap_high_base.blend" "$FW/furn_unwrap_high.blend"
+  done_stage repack "$K_RP"
 fi
-if want furn_prebake; then
+
+# ---------------------------------------------------------------- web GLB while the GPU bakes
+# furn_web.py needs only the repacked unwrap blend (geometry, atlas UV, PBR materials) and the
+# viewer base; the Combined path has no per-pass maps in <furn_out>. So the GLB, the manifest
+# and (EB_WEB_EARLY_OPT=1) the meshopt geometry + material KTX2 are made on the CPU during the
+# GPU bake; only the lightmap sheets wait for the bake.
+web_prepare() {
+  require_file "$EB_WEB_BASE/manifest.json" "web base (EB_WEB_BASE)"
+  rsync -a --delete --exclude glbtest --exclude plannertest --exclude lm_fast --exclude lmc --exclude 'furniture*.glb' \
+    --exclude '*_before*' --exclude 'debug_*' --exclude bake_status.json "$EB_WEB_BASE/" "$WEB/"
+  cp "$EB_REPO/web/index.html" "$WEB/index.html"          # the viewer of this repository version
+  mkdir -p "$WEB/lmc"; find "$WEB/lmc" -type f -delete    # sheets of an earlier bake never mix in
+  step web_glb env FURN_MODE=high "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
+  step web_manifest python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" "$EB_FURN_SAMPLES" "$EB_SPACE_SAMPLES"
+  if [ "${EB_WEB_EARLY_OPT:-1}" = 1 ]; then
+    step web_opt_early env EB_WEBOPT_TOOLS="$EB_WEBOPT_TOOLS" WEB_ASSET_STORE="$EB_WEB_ASSET_STORE" python3 "$EB_PIPE/web_opt.py" "$WEB"
+  fi
+  done_stage web_prepare "$K_WG"
+}
+K_WG=$(key "$K_RP" "$(code furn_web.py web_manifest_combined.py web_opt.py)" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html")
+WEBPREP_PID=""
+if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
+  if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
+    web_prepare & WEBPREP_PID=$!
+    echo "$(date -Is) web GLB started next to the bake (pid $WEBPREP_PID)" | tee -a "$EB_LOG_DIR/pipeline.log"
+  else
+    web_prepare
+  fi
+fi
+
+K_FP=$(key "$K_RP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)")
+if want furn_prebake && fresh furn_prebake "$K_FP" "$P/furniture_prebake_nf.blend"; then
   step furn_prebake env FURN_MODE=high LM_TILE=4096 LM_SAVE_PREBAKE="$P/furniture_prebake.blend" LM_PREBAKE_ONLY=1 \
     "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_lm.py" -- bake "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY"
   step furn_white blender --python "$EB_PIPE/white_materials.py" -- "$P/furniture_prebake.blend" "$P/furniture_prebake_white.blend"
@@ -130,6 +184,7 @@ if want furn_prebake; then
     "$P/furniture_prebake_white.blend" "$P/furniture_prebake_nf.blend" x
   step furn_space_repack blender --python "$EB_PIPE/space_repack.py" -- "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_nf.blend"
   rm -f "$P"/*.blend1
+  done_stage furn_prebake "$K_FP"
 fi
 
 # ---------------------------------------------------------------- Combined bake (GPU monitor + Cycles debug log)
@@ -141,53 +196,94 @@ bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]  
   env LM_SAMPLES="$spp" LM_NO_SOLVER=1 "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
     --python "$EB_PIPE/combined_setup.py" -- "$in" "$out" "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
   kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
-  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
+  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|ALPHA_SHEET|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
   if [ $rc -ne 0 ]; then tail -30 "$blog"; return $rc; fi
   python3 "$EB_QA/bake_timing.py" "$blog" "$mlog" "$QAD/bake_timing_$tag.json"
 }
-# Page split (EB_PAGE_GROUPS="1001,1004 1002,1003"): one setup run (orient probe, setup blend,
-# alpha sheet), then one worker per page group on the saved setup blend. Each worker loads the
-# whole scene (shadows from all space and furniture) and bakes only its pages. Worker k gets GPU
-# EB_GPU_IDS[k mod n]; EB_PAGE_PARALLEL=1 starts them together (one GPU each), else in turn.
+# Page split (EB_PAGE_GROUPS="1001,1004 1002,1003", off by default: production has one GPU):
+# one setup run (orient probe, setup blend, alpha sheet), then one worker per page group on
+# the saved setup blend. Worker k gets GPU EB_GPU_IDS[k mod n]; EB_PAGE_PARALLEL=1 starts
+# them together (one GPU each), else in turn.
 bake_pages() {
   local spp="$1" in="$P/furniture_prebake_in.blend" setup="$P/furniture_prebake_combined.blend" k=0 pids=() rc=0
-  bake_obj furniture_setup "$in" "$setup" Furniture_High "$spp" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET=1 || return $?
+  bake_obj furniture_setup "$in" "$setup" Furniture_High "$spp" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE" || return $?
   IFS=',' read -ra gpus <<< "${EB_GPU_IDS:-0}"
   for grp in $EB_PAGE_GROUPS; do
     local gid="${gpus[$((k % ${#gpus[@]}))]}"
     mkdir -p "$P/pages/w$k"
     if [ "${EB_PAGE_PARALLEL:-0}" = 1 ]; then
       bake_obj "furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp" \
-        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_GPU_IDS="$gid" & pids+=($!)
+        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" & pids+=($!)
     else
       bake_obj "furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp" \
-        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_GPU_IDS="$gid" || return $?
+        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" || return $?
     fi
     k=$((k + 1))
   done
   for p in "${pids[@]}"; do wait "$p" || rc=$?; done
   return $rc
 }
-if want bake_space; then
-  ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
-  step bake_space bake_obj space "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap "$EB_SPACE_SAMPLES"
+K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX")
+K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}")
+is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
+  local s="$1" k="$2"; shift 2
+  [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1
+  local f; for f in "$@"; do [ -e "$f" ] || return 1; done
+}
+# Both bakes cached (identical scene): keep the status the last run reached instead of going back to baking.
+BAKES_CACHED=0
+is_cached bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr" \
+  && is_cached bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend" \
+  && BAKES_CACHED=1
+if { want bake_space || want bake_furniture; } && [ -f "$FW/furn_unwrap_high.blend" ] && [ "$BAKES_CACHED" = 0 ]; then
+  python3 "$EB_PIPE/bake_status.py" "$WEB" baking --atlas-hash "$(atlas_hash)"
+  if [ -n "${EB_PREVIEW_WEB:-}" ] && [ -f "$EB_PREVIEW_WEB/bake_status.json" ]; then
+    prev=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('atlas_hash',''))" "$EB_PREVIEW_WEB/bake_status.json")
+    if [ "$prev" = "$(atlas_hash)" ]; then
+      python3 "$EB_PIPE/bake_status.py" "$WEB" preview_ready --atlas-hash "$prev" --source "$EB_PREVIEW_WEB"
+    else
+      echo "$(date -Is) no preview: atlas_hash $(atlas_hash) != $prev ($EB_PREVIEW_WEB)" | tee -a "$EB_LOG_DIR/pipeline.log"
+    fi
+  fi
 fi
-if want bake_furniture; then
+if want bake_space && fresh bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr"; then
+  ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
+  step bake_space bake_obj space "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap "$EB_SPACE_SAMPLES" LM_ALPHA_SHEET=0
+  done_stage bake_space "$K_BS"
+fi
+if want bake_furniture && fresh bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend"; then
   ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
+  rm -f "$RAW"/Furniture_High_combined.*.exr "$RAW"/Furniture_High_alpha.*.png
   if [ -n "${EB_PAGE_GROUPS:-}" ]; then
     step bake_furniture bake_pages "$EB_FURN_SAMPLES"
   else
     step bake_furniture bake_obj furniture "$P/furniture_prebake_in.blend" "$P/furniture_prebake_combined.blend" Furniture_High \
-      "$EB_FURN_SAMPLES" LM_ORIENT=1 LM_PROBE_PX=512 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=1
+      "$EB_FURN_SAMPLES" LM_ORIENT=1 LM_PROBE_PX=512 LM_TWO_SIDED=sheet LM_ALPHA_SHEET="$ALPHA_MODE"
   fi
+  done_stage bake_furniture "$K_BF"
 fi
 
-# ---------------------------------------------------------------- fill, denoise, PNG
-if want post; then
-  step post_furniture "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/combined_post.py" -- "$RAW" "$POST" Furniture_High_combined 3
-  step post_space "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/combined_post.py" -- "$RAW" "$POST" Space_Lightmap_combined 3
+# ---------------------------------------------------------------- fill, denoise, PNG (one process per sheet)
+par() {  # run the given commands (one per argument, bash -c strings) side by side, fail if any fails
+  local pids=() rc=0 c
+  for c in "$@"; do bash -c "$c" & pids+=($!); done
+  for c in "${pids[@]}"; do wait "$c" || rc=$?; done
+  return $rc
+}
+K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py)")
+if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; then
+  rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
+  CMDS=()
+  for t in $(ls "$RAW" | sed -nE 's/^Furniture_High_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
+    CMDS+=("LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
+  done
+  CMDS+=("'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Space_Lightmap_combined 3")
+  step post par "${CMDS[@]}"
+  done_stage post "$K_PO"
 fi
-if want denoise; then
+K_DN=$(key "$K_PO" "$(code gpu_dn_win.py exr_to_agx_png.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER")
+if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
+  rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
   ls "$DN"/*.exr > "$DN/list.txt"
   if is_windows_exe "$EB_DENOISE_BLENDER"; then        # WSL -> Windows Blender (GPU compositor): Windows paths
@@ -198,9 +294,13 @@ if want denoise; then
     step denoise "$EB_DENOISE_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/gpu_dn_win.py" -- \
       "$EB_DENOISE_DEVICE" "@$DN/list.txt"
   fi
-  mapfile -t EXRS < "$DN/list.txt"
-  step png "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/exr_to_agx_png.py" -- "$PNG" "${EXRS[@]}"
+  CMDS=()
+  while read -r f; do
+    CMDS+=("'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/exr_to_agx_png.py' -- '$PNG' '$f'")
+  done < "$DN/list.txt"
+  step png par "${CMDS[@]}"
   rm -f "$DN/list.txt" "$DN/list_win.txt"
+  done_stage denoise "$K_DN"
 fi
 
 # ---------------------------------------------------------------- web: baked_ready first, optimized_ready after
@@ -208,17 +308,20 @@ fi
 web_opt_job() {
   step web_opt env EB_WEBOPT_TOOLS="$EB_WEBOPT_TOOLS" WEB_ASSET_STORE="$EB_WEB_ASSET_STORE" python3 "$EB_PIPE/web_opt.py" "$WEB"
   python3 "$EB_PIPE/bake_status.py" "$WEB" optimized_ready --atlas-hash "$(atlas_hash)"
+  done_stage web_final "$K_WF"
 }
 WEBOPT_PID=""
-if want web; then
-  require_file "$EB_WEB_BASE/manifest.json" "web base (EB_WEB_BASE)"
-  rsync -a --delete --exclude glbtest --exclude plannertest --exclude lm_fast --exclude lmc --exclude 'furniture*.glb' \
-    --exclude '*_before*' --exclude 'debug_*' --exclude bake_status.json "$EB_WEB_BASE/" "$WEB/"
-  step web_glb env FURN_MODE=high "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
-  step web_manifest python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" "$EB_FURN_SAMPLES" "$EB_SPACE_SAMPLES"
-  mkdir -p "$WEB/lmc"
-  rm -f "$WEB"/lmc/*.ktx2 "$WEB"/lmc/*_p.png
-  cp "$PNG"/Furniture_High_combined.*.png "$PNG"/Space_Lightmap_combined.*.png "$RAW"/Furniture_High_alpha.*.png "$WEB/lmc/"
+if [ -n "$WEBPREP_PID" ]; then
+  wait "$WEBPREP_PID" || die "web GLB job failed (logs/web_glb.log, logs/web_opt_early.log)"
+fi
+K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py bake_status.py glb_atlas_check.py)")
+if want web && fresh web_final "$K_WF" "$WEB/furniture_high.opt.glb"; then
+  find "$WEB/lmc" -type f -delete
+  cp "$PNG"/Furniture_High_combined.*.png "$PNG"/Space_Lightmap_combined.*.png "$WEB/lmc/"
+  if ls "$RAW"/Furniture_High_alpha.*.png >/dev/null 2>&1; then          # only when the bake made a sheet
+    cp "$RAW"/Furniture_High_alpha.*.png "$WEB/lmc/"
+    step web_manifest_alpha python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" --alpha
+  fi
   # baked_ready gate: the GLB's TEXCOORD_1 must be the atlas UV the bake used
   step atlas_check blender --python "$EB_QA/glb_atlas_check.py" -- "$P/furniture_prebake_combined.blend" \
     "$WEB/furniture_high.glb" "$WEB/manifest.json" "$QAD/atlas_check.json"
@@ -244,5 +347,23 @@ fi
 if [ -n "$WEBOPT_PID" ]; then
   wait "$WEBOPT_PID" || die "background web_opt failed (logs/web_opt.log)"
 fi
+# run_info.json: what this run did, shown by the viewer's compare panel
+EB_ALPHA_MODE="$ALPHA_MODE" python3 - "$WEB" "$EB_LOG_DIR/steps.tsv" "$RAW" <<'PY' || true
+import json, os, sys, glob
+web, steps, raw = sys.argv[1:4]
+rows = [l.rstrip('\n').split('\t') for l in open(steps) if l.strip()]
+st = json.load(open(os.path.join(web, 'bake_status.json'))) if os.path.exists(os.path.join(web, 'bake_status.json')) else {}
+h = {x['state']: x['since_start_s'] for x in st.get('history', [])}
+alpha_sheet = bool(glob.glob(os.path.join(raw, 'Furniture_High_alpha.*.png')))
+opt = [f"alpha sheet: {'baked' if alpha_sheet else 'none (material alpha on UV0)'} (EB_ALPHA_SHEET={os.environ.get('EB_ALPHA_MODE')})",
+       f"web GLB next to the bake: {os.environ.get('EB_WEB_EARLY', '1') == '1'}",
+       f"early web_opt (geometry + material KTX2): {os.environ.get('EB_WEB_EARLY_OPT', '1') == '1'}",
+       'fill / PNG: one process per sheet', f"stage cache: {os.environ.get('EB_STAGE_CACHE', '1') == '1'}",
+       f"web_opt after baked_ready in background: {os.environ.get('EB_WEB_ASYNC', '0') == '1'}"]
+info = {'optimizations': opt, 'baked_ready_s': h.get('baked_ready'), 'optimized_ready_s': h.get('optimized_ready'),
+        'total_s': round(sum(float(r[1]) for r in rows if len(r) > 1), 1),
+        'steps': [{'step': r[0], 'sec': float(r[1]), 'rc': r[2] if len(r) > 2 else ''} for r in rows]}
+json.dump(info, open(os.path.join(web, 'run_info.json'), 'w'), ensure_ascii=False, indent=1)
+PY
 echo "$(date -Is) PIPELINE DONE $FROM..$TO" | tee -a "$EB_LOG_DIR/pipeline.log"
-column -t "$EB_LOG_DIR/steps.tsv" | tail -40
+column -t "$EB_LOG_DIR/steps.tsv" | tail -50

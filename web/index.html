@@ -86,6 +86,17 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;   // Blender 'Standard' view
 renderer.toneMapping = THREE.NoToneMapping;
 document.body.appendChild(renderer.domElement);
+// Load / shader errors on screen as well as in the console (file missing, shader compile)
+const errBox = document.createElement('div');
+errBox.style.cssText = 'position:absolute;right:10px;bottom:10px;max-width:560px;max-height:40vh;overflow:auto;background:rgba(160,20,20,.92);color:#fff;padding:8px 10px;border-radius:6px;font:12px/1.4 monospace;display:none;white-space:pre-wrap;z-index:10';
+document.body.appendChild(errBox);
+const showErr = msg => { console.error('[viewer]', msg); errBox.style.display = 'block'; errBox.textContent += (errBox.textContent ? '\n' : '') + msg; };
+window.__showErr = showErr;
+window.addEventListener('error', e => showErr('JS 오류: ' + e.message + (e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno})` : '')));
+window.addEventListener('unhandledrejection', e => showErr('Promise 오류: ' + ((e.reason && e.reason.message) || e.reason)));
+THREE.DefaultLoadingManager.onError = url => showErr('파일 로드 실패: ' + url);
+renderer.debug.onShaderError = (gl, program, vs, fs) => showErr('Shader 오류: ' + (gl.getProgramInfoLog(program) || '')
+  + (gl.getShaderInfoLog(vs) || '') + (gl.getShaderInfoLog(fs) || '').slice(0, 800));
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x303134);
@@ -110,7 +121,8 @@ curveTex.needsUpdate = true;
 const loader = new THREE.TextureLoader();
 const cache = new Map();
 const DELIV = manifest.delivery || null;
-const KTX = !!DELIV && qs.get('ktx') !== '0';
+// Before / After compare (?ab=<other web dir>/) loads the original PNG sheets on both sides
+const KTX = !!DELIV && qs.get('ktx') !== '0' && !qs.get('ab');
 const ktx2 = new KTX2Loader().setTranscoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/basis/').detectSupport(renderer);
 const gltfLoader = () => new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 // lm_compress.py stores the sheets as WebP lossless (half the bytes, bit-exact)
@@ -130,6 +142,7 @@ function tex(path, srgb, repeat, channel = 0) {
     t.generateMipmaps = true;                          // mipmaps: far / tilted surfaces read
     t.minFilter = THREE.LinearMipmapLinearFilter;      // small levels (less aliasing, less bandwidth)
     t.channel = channel;
+    t.userData.path = path;                            // Before / After compare swaps by path
     // combined sheets: 2048 (_m) on mobile, and on PC too with ?lm=2k (4096 otherwise)
     const small = kt === 'combined' ? (LOW || LM2K) : (LOW && kt !== 'lightmap');
     if (kt) t.userData.ktx = path.replace(/\.[^./]+$/, small ? '_m.ktx2' : '.ktx2') + '?v=' + (DELIV.version || 0);
@@ -368,7 +381,7 @@ const fragmentHigh = mergeCore + /* glsl */`
     vec4 bc = texture2D(uColor, t);
     vec3 base = uSheet > 0.5 ? bc.rgb * uColorFactor : bumpMix(bc.rgb * uColorFactor, t);
     vec4 at = texture2D(uAlphaTex, t);
-    float alpha = uHasAlphaTex > 0.5 ? mix(at.a, at.r, uAlphaR) : uAlpha;
+    float alpha = uHasAlphaTex > 0.5 ? mix(at.a, at.r, uAlphaR) * uAlpha : uAlpha;   // uAlpha: AP = texture x constant
     // Engine opacity baked on UV2 (ColorRamp(AP) + transmission, holes cut) is used
     // only on blend materials; opaque ones stay 1 (tiny triangles with no texel of
     // their own read 0 there and cut holes into rugs / blankets).
@@ -418,6 +431,10 @@ function mapMatrix(m) {
 const lmTex = (p, empty = white) => (manifest.shade && LOW) ? empty : tex(p, false, false);
 // one Combined bake per tile (AgX PNG): light and shadow both read the same image
 const COMB = manifest.combined || null;
+// Opacity of blend materials: the material's own alpha (texture / value on UV0, as furn_web
+// reads it) unless the Combined bake shipped an alpha sheet (manifest.combined.alpha, only
+// for materials whose opacity the web cannot evaluate). ?alpha=orig ignores the sheet (A/B).
+const COMB_ALPHA = COMB && COMB.alpha && qs.get('alpha') !== 'orig' ? COMB.alpha : null;
 const combTex = (prefix, tile) => tex(`${prefix}.${tile}.png`, false, false);
 function texNoFlip(path, srgb) {
   path = lmPath(path);
@@ -506,9 +523,9 @@ function highMaterial(info) {
       uAlpha: { value: h.alpha }, uAlphaR: { value: h.alpha_ch === 'r' ? 1 : 0 },
       uEmitTex: { value: h.emit ? tex(h.emit, true, true) : white }, uEmitColor: { value: new THREE.Vector3(...h.emit_color) },
       uEmitStrength: { value: h.emit_strength }, uEnv: { value: envEqui },
-      // combined mode: opacity from the Combined bake's alpha sheet (old 1024 sheets do not fit)
-      uOpacity: { value: COMB ? (COMB.alpha ? combTex(COMB.alpha, info.tile) : white) : (info.opacity ? tex(info.opacity, false, false) : white) },
-      uHasOpacity: { value: COMB ? (COMB.alpha ? 1 : 0) : (info.opacity ? 1 : 0) },
+      // combined mode: the alpha sheet when shipped, else the material's own opacity (uAlphaTex / uAlpha)
+      uOpacity: { value: COMB ? (COMB_ALPHA ? combTex(COMB_ALPHA, info.tile) : white) : (info.opacity ? tex(info.opacity, false, false) : white) },
+      uHasOpacity: { value: COMB ? (COMB_ALPHA ? 1 : 0) : (info.opacity ? 1 : 0) },
       uBlend: { value: h.blend ? 1 : 0 }, uSheet: { value: 0 },
       uLamp: { value: info.lamp && !COMB ? tex(info.lamp, true, false) : black }, uEdge: { value: black },
     },
@@ -945,6 +962,138 @@ function captureRoomsAgain() {   // probes again with the full textures
   const cc = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
   for (const p of probes) { cc.renderTarget = p.rt; cc.position.copy(p.pos); capturing = true; cc.update(renderer, scene); capturing = false; }
 }
+// ---------------------------------------------------------------- Before / After compare
+// ?ab=../after/ : this folder is A (Before), the other folder B (After). With the same
+// atlas_hash both use this GLB and only the lightmap / opacity sheets are swapped, so the
+// camera, lights and every panel setting stay as they are. Key B or the button switches.
+// ?cam=x,y,z,tx,ty,tz opens at that camera (metres, Y up).
+const cmpBox = document.createElement('div');
+cmpBox.style.cssText = 'border-bottom:1px solid #5f6368;margin-bottom:8px;padding-bottom:8px';
+$('ui').prepend(cmpBox);
+const getJson = async url => { try { const r = await fetch(url, { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch (e) { return null; } };
+const camStr = () => [...camera.position.toArray(), ...controls.target.toArray()].map(v => v.toFixed(3)).join(',');
+if (qs.get('cam')) { const c = qs.get('cam').split(',').map(Number); if (c.length === 6) window.__view(c.slice(0, 3), c.slice(3)); }
+const PRESETS = {   // QA cameras (qa/qa_render.py)
+  '소파': [[2.6, 2.4, -4.6], [1.0, 0.8, -4.6]], '소파 하부': [[2.6, 0.45, -6.2], [1.2, 0.15, -4.6]],
+  '주방': [[-4.26, 2.2, -5.2], [-4.26, 0.9, -4.0]], '침대': [[9.6, 2.0, -6.4], [7.4, 0.9, -5.2]],
+  '침대 하부': [[9.8, 0.4, -6.8], [8.4, 0.15, -5.4]], '옷장': [[9.0, 1.6, -6.4], [11.9, 1.3, -5.0]],
+  '등·커튼': [[4.6, 1.5, -3.6], [6.2, 1.5, -1.2]],
+};
+// one camera per transparent (blend) material: curtains, glass, lamp shades
+{
+  const byMat = new Map();
+  for (const e of (manifest.furniture_high || { meshes: [] }).meshes) {
+    if (!(e.high && e.high.blend)) continue;
+    const o = scene.getObjectByName(e.name); if (!o) continue;
+    const b = byMat.get(e.high.name) || new THREE.Box3(); b.expandByObject(o); byMat.set(e.high.name, b);
+  }
+  const room = new THREE.Vector3().fromArray(manifest.camera.target);
+  for (const [name, b] of byMat) {
+    const c = b.getCenter(new THREE.Vector3()), s = b.getSize(new THREE.Vector3()).length();
+    const d = room.clone().sub(c).setY(0); if (d.lengthSq() < 1e-6) d.set(1, 0, 0);
+    d.normalize().multiplyScalar(Math.max(1.2, s * 1.1));
+    PRESETS[`투명: ${name}`] = [c.clone().add(d).add(new THREE.Vector3(0, 0.3, 0)).toArray(), c.toArray()];
+  }
+}
+const AB = qs.get('ab');
+const sideA = { name: 'Before', stat: await getJson('bake_status.json'), info: await getJson('run_info.json'), alpha: !!COMB_ALPHA };
+let sideB = null;
+const slots = [], opac = [];
+scene.traverse(o => {
+  const u = o.material && o.material.uniforms; if (!u) return;
+  for (const k in u) {
+    const v = u[k].value;
+    if (v && v.isTexture && v.userData.path && v.userData.path.startsWith('lmc/')) slots.push({ u: u[k], a: v, path: v.userData.path });
+  }
+  if (u.uHasOpacity && u.uBlend && u.uBlend.value > 0.5 && !opac.some(x => x.u === u)) opac.push({ u, a: u.uHasOpacity.value, aTex: u.uOpacity.value });
+});
+let side = 'A', alphaMode = 'side';
+if (AB) {
+  const bMan = await getJson(AB + 'manifest.json');
+  if (!bMan) showErr('B 결과를 읽지 못함: ' + AB + 'manifest.json');
+  sideB = { name: 'After', stat: await getJson(AB + 'bake_status.json'), info: await getJson(AB + 'run_info.json'),
+            alpha: !!(bMan && bMan.combined && bMan.combined.alpha), tex: new Map() };
+  sideB.sameAtlas = !!(sideA.stat && sideB.stat && sideA.stat.atlas_hash && sideA.stat.atlas_hash === sideB.stat.atlas_hash);
+  if (sideB.sameAtlas) {
+    for (const s of slots) {
+      if (sideB.tex.has(s.path)) continue;
+      if (s.path.includes('_alpha.') && !sideB.alpha) { sideB.tex.set(s.path, null); continue; }
+      const t = loader.load(AB + s.path, undefined, undefined, () => showErr('B 파일 로드 실패: ' + AB + s.path));
+      for (const k of ['colorSpace', 'wrapS', 'wrapT', 'anisotropy', 'generateMipmaps', 'minFilter', 'channel', 'flipY']) t[k] = s.a[k];
+      t.userData.path = s.path;
+      sideB.tex.set(s.path, t);
+    }
+  }
+}
+function applySide() {
+  const B = side === 'B';
+  for (const s of slots) { const t = B ? sideB.tex.get(s.path) : s.a; if (t) s.u.value = t; }
+  const useSheet = alphaMode === 'sheet' ? true : alphaMode === 'orig' ? false : (B ? sideB.alpha : sideA.alpha);
+  for (const x of opac) {
+    // the sheet of the side shown (or A's sheet: same atlas, so it fits B too)
+    const sheet = B && sideB.alpha ? sideB.tex.get(x.aTex.userData && x.aTex.userData.path) || x.aTex : x.aTex;
+    const hasSheet = !!(sheet && sheet.userData && sheet.userData.path);
+    x.u.uHasOpacity.value = useSheet && hasSheet ? 1 : 0;
+    if (hasSheet) x.u.uOpacity.value = sheet;
+  }
+  renderCmp();
+}
+function describe(s) {
+  if (!s) return '';
+  const st = s.stat || {}, inf = s.info || {};
+  const opt = (inf.optimizations || []).map(o => ' · ' + o).join('\n');
+  const t = inf.baked_ready_s != null ? `\n baked_ready ${inf.baked_ready_s}s · 전체 ${inf.total_s}s` : '';
+  return `${s.name}: ${st.state || '상태 없음'} · atlas ${st.atlas_hash || '-'} · alpha ${s.alpha ? 'sheet' : '원본 재질'}${t}${opt ? '\n' + opt : ''}`;
+}
+function renderCmp() {
+  cmpBox.innerHTML = '';
+  const h = document.createElement('div');
+  h.innerHTML = `<b>비교</b> <span style="color:${side === 'A' ? '#8ab4f8' : '#f6ae2d'};font-weight:bold">${side === 'A' ? 'A · Before' : 'B · After'}</span>`;
+  cmpBox.appendChild(h);
+  if (AB) {
+    const btn = document.createElement('button');
+    btn.textContent = 'Before / After 전환 (B 키)';
+    btn.onclick = toggleSide; cmpBox.appendChild(btn);
+    if (!sideB.sameAtlas) {
+      const w = document.createElement('div'); w.style.color = '#f28b82';
+      w.textContent = 'atlas_hash가 달라 같은 GLB로 비교할 수 없음: 버튼은 B 페이지로 이동 (카메라 유지)';
+      cmpBox.appendChild(w);
+    }
+  }
+  const al = document.createElement('label');
+  al.innerHTML = 'Alpha <select><option value="side">각 결과 기본</option><option value="orig">원본 재질 (uAlphaTex/uAlpha)</option><option value="sheet">Alpha sheet (bake)</option></select>';
+  const sel2 = al.querySelector('select'); sel2.value = alphaMode;
+  sel2.onchange = e => { alphaMode = e.target.value; applySide(); };
+  cmpBox.appendChild(al);
+  const cl = document.createElement('label');
+  cl.innerHTML = '카메라 <select><option value="">(현재)</option></select>';
+  const cs = cl.querySelector('select');
+  for (const k of Object.keys(PRESETS)) { const o = document.createElement('option'); o.value = o.textContent = k; cs.appendChild(o); }
+  cs.onchange = e => { const p = PRESETS[e.target.value]; if (p) window.__view(p[0], p[1]); };
+  cmpBox.appendChild(cl);
+  const info = document.createElement('div');
+  info.style.cssText = 'white-space:pre-line;color:#9aa0a6;font-size:12px';
+  info.textContent = [describe(sideA), describe(sideB)].filter(Boolean).join('\n');
+  cmpBox.appendChild(info);
+}
+function toggleSide() {
+  if (!AB) return;
+  if (!sideB.sameAtlas) { location.href = `${AB}index.html?ktx=0&cam=${camStr()}`; return; }
+  side = side === 'A' ? 'B' : 'A';
+  applySide();
+}
+addEventListener('keydown', e => { if ((e.key === 'b' || e.key === 'B') && !/INPUT|SELECT/.test(document.activeElement.tagName)) toggleSide(); });
+window.__ab = { toggle: toggleSide, get side() { return side; }, setAlpha: m => { alphaMode = m; applySide(); }, presets: PRESETS, slots: slots.length, opacity: opac.length };
+// capture hook for automatic checks: renders one frame now and returns its pixels (RGBA)
+window.__grab = (w = 480) => {
+  controls.update(); composer.render();
+  const c = renderer.domElement, h = Math.round(w * c.height / c.width);
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  cv.getContext('2d').drawImage(c, 0, 0, w, h);
+  return cv.getContext('2d').getImageData(0, 0, w, h);
+};
+renderCmp();
+
 renderer.setAnimationLoop(() => {
   controls.update();
   if ((frame++ % 15) === 0) cullFar();

@@ -101,6 +101,8 @@ def save(p, rgb, w, h):
 tiles = sorted(int(m.group(1)) for f in os.listdir(src)
                if (m := re.match(re.escape(prefix) + r'\.(\d{4})\.exr$', f)))
 base = [t for t in tiles if t < 1001 + 10 * b_rows]
+if os.environ.get('LM_POST_TILES'):              # one process per tile (run_pipeline runs them side by side)
+    base = [t for t in base if str(t) in os.environ['LM_POST_TILES'].split(',')]
 stats = {}
 for t in base:
     a, wa, cov_a, w, h = load(os.path.join(src, f'{prefix}.{t}.exr'))
@@ -131,5 +133,6 @@ for t in base:
     st['zero_after_fill'] = round(float((out.max(1) <= 0).mean()), 6)
     save(os.path.join(dst, f'{prefix}.{t}.exr'), out, w, h)
     stats[t] = st
-json.dump(stats, open(os.path.join(dst, f'{prefix}_post_stats.json'), 'w'), indent=1)
+sfx = '_' + os.environ['LM_POST_TILES'].replace(',', '_') if os.environ.get('LM_POST_TILES') else ''
+json.dump(stats, open(os.path.join(dst, f'{prefix}_post_stats{sfx}.json'), 'w'), indent=1)
 print('POST', prefix, len(base), 'tiles', json.dumps({k: stats[k] for k in list(stats)[:3]}), flush=True)

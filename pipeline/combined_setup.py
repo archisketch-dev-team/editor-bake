@@ -235,9 +235,44 @@ phase_end('save_setup_blend', _t)
 print('SETUP', dst, obj_name, 'materials', len(mats), 'tiles', tiles, 'tile_px', tile_px,
       'samples', scene.cycles.samples, flush=True)
 
+def web_alpha_unresolved(materials):
+    """Materials whose opacity the web viewer cannot read from the material itself.
+    furn_web.high_material reads AP / Alpha as: a value, an image (through reroutes, a colour
+    Mix A input, Separate Color, Normal Map) or image x constant (Math Multiply). The source
+    linked to BAKE_WHITE 'Alpha' is that same AP source (white_materials.py)."""
+    PASS = {'REROUTE', 'SEPARATE_COLOR', 'SEPRGB', 'SEPARATE_RGB', 'MIX', 'MIX_RGB'}
+    bad = []
+    for m in materials:
+        gn = m.node_tree.nodes.get('BAKE_WHITE')
+        s = gn.inputs['Alpha'] if gn is not None else None
+        if s is None or not s.is_linked:
+            continue
+        n = s.links[0].from_node
+        if n.type == 'MATH' and n.operation == 'MULTIPLY':
+            lk = [i for i in n.inputs[:2] if i.is_linked]
+            if len(lk) != 1:
+                bad.append((m.name, 'MATH')); continue
+            n = lk[0].links[0].from_node
+        hops = 0
+        while n.type in PASS and hops < 6:
+            ins = [i for i in n.inputs if i.is_linked]
+            if not ins:
+                break
+            n = ins[0].links[0].from_node; hops += 1
+        if n.type != 'TEX_IMAGE':
+            bad.append((m.name, n.type))
+    return bad
+
+
 if bake_dir:
     use_gpu()
-    if os.environ.get('LM_ALPHA_SHEET') == '1':
+    # LM_ALPHA_SHEET: 'auto' (default) bakes the opacity sheet only when a material's opacity
+    # cannot be read by the web from the material itself; '1' always; '0' never.
+    alpha_mode = os.environ.get('LM_ALPHA_SHEET', 'auto')
+    unresolved = web_alpha_unresolved(mats) if alpha_mode == 'auto' else []
+    print('ALPHA_SHEET', json.dumps({'mode': alpha_mode, 'unresolved': unresolved,
+                                     'bake': alpha_mode == '1' or bool(unresolved)}), flush=True)
+    if alpha_mode == '1' or (alpha_mode == 'auto' and unresolved):
         # Opacity on the lightmap UV for the web viewer (the old pipeline's mask pass, R):
         # the engine's AP alpha that BAKE_WHITE receives, emitted and baked (EMIT, 1 sample).
         # Unwritten texels stay 1 (opaque) so bilinear edges never punch holes.

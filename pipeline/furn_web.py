@@ -351,21 +351,38 @@ def high_material(mat):
         info['rough'] = value(rough_s) if not sr else .5
         info['metal'] = value(metal_s) if not sm else 0.0
     s = source_image(ap)
+    ap_scale = 1.0
+    if s is None and ap.is_linked and ap.links[0].from_node.type == 'MATH' and ap.links[0].from_node.operation == 'MULTIPLY':
+        # AP = texture x constant (lambert1SG.002: x 0.9); the web multiplies by uAlpha
+        mn = ap.links[0].from_node
+        lk = [i for i in mn.inputs[:2] if i.is_linked]
+        ck = [i for i in mn.inputs[:2] if not i.is_linked]
+        if len(lk) == 1 and len(ck) == 1:
+            s = source_image(lk[0])
+            ap_scale = float(ck[0].default_value)
     if s:
         info['alpha_tex'] = save_tex(s[0])
         info['alpha_ch'] = 'a' if s[1] == 'Alpha' else 'r'
+        info['alpha'] = ap_scale
         # Blend only when the opacity really is partial over a meaningful area.
         c = s[0].copy()
         c.scale(64, 64)
         px = np.empty(len(c.pixels), np.float32)
         c.pixels.foreach_get(px)
         bpy.data.images.remove(c)
-        a = px.reshape(-1, 4)[:, 3 if s[1] == 'Alpha' else 0]
+        a = px.reshape(-1, 4)[:, 3 if s[1] == 'Alpha' else 0] * ap_scale
         # Engine rule (PBR_shader_001): alpha = ColorRamp(AP) with AP >= 0.8 -> 1,
         # so a door whose AP texture sits at 0.94 is fully opaque.
         info['blend'] = bool(np.percentile(a, 5) < .8)
         if not info['blend']:
             info['alpha_tex'] = None
+            info['alpha'] = 1.0
+    elif ap.is_linked:
+        # a node chain the web cannot evaluate: furn_web reports it (combined_setup bakes an
+        # alpha sheet when such a material exists, LM_ALPHA_SHEET=auto)
+        info['alpha_unresolved'] = ap.links[0].from_node.type
+        info['alpha'] = value(ap)
+        info['blend'] = info['alpha'] < .8
     else:
         info['alpha'] = value(ap)
         info['blend'] = info['alpha'] < .8
