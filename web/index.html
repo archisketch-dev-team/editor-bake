@@ -22,7 +22,15 @@
 <div id="ui">
   <b>bake_merge (웹 재구성)</b>
   <label><input type="checkbox" id="useLight" checked> light (RGB 색 포함)</label>
-  <label>light 합성 <select id="lightMode"><option value="0">add</option><option value="1">overlay</option><option value="2" selected>multiply</option><option value="3">screen</option><option value="4">soft light</option><option value="5">linear light</option></select></label>
+  <label>light 합성 <select id="lightMode"><option value="6" selected>light strength (권장)</option><option value="0">add</option><option value="1">overlay</option><option value="2">multiply</option><option value="3">screen</option><option value="4">soft light</option><option value="5">linear light</option></select></label>
+  <div id="lmStrBox">
+  <label>light 세기 <input type="range" id="lmStr" min="0" max="4" step="0.05" value="1"><span id="lmStrVal">1.00</span></label>
+  <label>밝은 영역 증폭 <input type="range" id="lmBoost" min="0" max="3" step="0.05" value="0"><span id="lmBoostVal">0.00</span></label>
+  <label>그림자 깊이 <input type="range" id="shadowDepth" min="0.5" max="2.5" step="0.05" value="1"><span id="shadowDepthVal">1.00</span></label>
+  <label>하이라이트 롤오프 <input type="range" id="lmRoll" min="0" max="1" step="0.05" value="0"><span id="lmRollVal">0.00</span></label>
+  <div id="lmStats" style="color:#9aa0a6;font-size:11px"></div>
+  </div>
+  <div id="legacyNote" style="color:#f6ae2d;font-size:11px;display:none">add·multiply 등 기존 방식은 PNG의 AgX 위에 뷰 변환 AgX가 한 번 더 걸립니다 (비교용)</div>
   <label>light 합성 세기 <input type="range" id="ovFactor" min="0" max="5" step="0.01"><span id="ovVal"></span></label>
   <label>밝은 빛 강조 <input type="range" id="lightHi" min="0" max="5" step="0.05" value="0"><span id="lightHiVal">0.00</span></label>
   <label>light 색 강도 <input type="range" id="lightSat" min="0" max="4" step="0.05" value="1"><span id="satVal">1.00</span></label>
@@ -49,12 +57,14 @@
   <label><input type="checkbox" id="useShade" checked> 한 장 합성 (light·shadow·AO bake 값 고정)</label>
   <label><input type="checkbox" id="useCurve"> shadow에 RGB Curves 곡선 적용</label>
   <label><input type="checkbox" id="useNormal" checked> normal (overlay)</label>
+  <label>normal overlay 세기 <input type="range" id="normalOv" min="0" max="3" step="0.05" value="1"><span id="normalOvVal">1.00</span></label>
   <label><input type="checkbox" id="useBump" checked> bump (bump_mix: normal→흑백 범프)</label>
   <label>bump 세기 <input type="range" id="bumpStr" min="0" max="10" step="0.05" value="0.8"><span id="bumpStrVal">0.80</span></label>
   <label><input type="checkbox" id="baseOnly"> 베이크 없이 base color만</label>
   <label><input type="checkbox" id="useFurn" checked> 가구 보이기</label>
   <label style="display:none"><input type="checkbox" id="furnHigh" checked> 가구 high</label>
   <label><input type="checkbox" id="useFilters" checked> 벽 틈 단색 띠</label>
+  <label>벽 틈 띠 세기 <input type="range" id="filterStr" min="0" max="1" step="0.05" value="1"><span id="filterStrVal">1.00</span></label>
   <div id="stat">불러오는 중...</div>
   <div id="perf" style="color:#9aa0a6"></div>
 </div>
@@ -194,7 +204,7 @@ const cubeCam = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
 
 const shared = {
   uUseLight: { value: 1 }, uUseShadow: { value: 1 }, uUseNormal: { value: 1 }, uBaseOnly: { value: 0 }, uUseCurve: { value: 0 },
-  uLightMode: { value: 2 }, uOverlay: { value: 1.2 }, uLightSat: { value: 1 }, uEdgeGain: { value: 1.0 }, uEmitGain: { value: 2 },
+  uLightMode: { value: 6 }, uOverlay: { value: 1.2 }, uLightSat: { value: 1 }, uEdgeGain: { value: 1.0 }, uEmitGain: { value: 2 },
   uShadowMode: { value: 0 }, uShadowStr: { value: 6.0 }, uShadowMix: { value: 0.65 },
   uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 1 }, uRoughGain: { value: 1 }, uNormalStr: { value: 1 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
   uCurve: { value: curveTex },
@@ -205,6 +215,12 @@ const shared = {
   // room reflection probe (box projected): set per mesh in onBeforeRender
   uProbePos: { value: new THREE.Vector3() }, uBoxMin: { value: new THREE.Vector3(-1e4, -1e4, -1e4) },
   uBoxMax: { value: new THREE.Vector3(1e4, 1e4, 1e4) }, uUseBox: { value: 0 },
+  // Light Strength mode (6): the Combined PNG is AgX High Contrast; uInvAgX turns it back into
+  // scene-linear light (65 knots, log2 of the linear value at display value k/64) so the
+  // lightmap is applied once (base x light) and the view transform (AgX HC) is applied once.
+  uInvAgX: { value: new Float32Array(65) }, uLmStr: { value: 1 }, uLmBoost: { value: 0 },
+  uLmLo: { value: 0.5 }, uLmHi: { value: 2 }, uShadowDepth: { value: 1 }, uLmPivot: { value: 1 },
+  uLmKnee: { value: 4 }, uLmRoll: { value: 0 }, uNormalOv: { value: 1 },
 };
 
 // Socket 0 base colour + socket 1 normal on the repeat tiling UV (TEXCOORD_0).
@@ -232,6 +248,8 @@ const mergeCore = /* glsl */`
   uniform sampler2D uEdge; uniform sampler2D uLamp;
   uniform sampler2D uEnv; uniform samplerCube uEnvCube; uniform float uEnvRoom; uniform float uNormalSpec;
   uniform float uBaseRefl; uniform float uSpaceRough;
+  uniform float uInvAgX[65]; uniform float uLmStr; uniform float uLmBoost; uniform float uLmLo; uniform float uLmHi;
+  uniform float uShadowDepth; uniform float uLmPivot; uniform float uLmKnee; uniform float uLmRoll; uniform float uNormalOv;
   uniform float uLightHi; uniform float uRoughGain; uniform float uNormalStr; uniform float uTransGain; uniform float uUseTrans;
   uniform float uBumpStr; uniform float uUseBump;
   // bump.blend 'bump_mix': normal map -> grey bump, multiplied onto the diffuse colour.
@@ -322,15 +340,60 @@ const mergeCore = /* glsl */`
     if (uShadowMode < 4.5) return max(1.0 - (1.0 - c) / max(S, 1e-3), 0.0); // COLOR BURN
     return min(c, S);                                                       // DARKEN
   }
+  // Display-referred soft clip for the legacy modes: below uKnee nothing changes, above it the
+  // luminance rolls off towards 1 (colour kept by scaling, not clipping per channel), so ADD /
+  // a strength above 1 no longer burns everything to white.
+  vec3 rollDisplay(vec3 c) {
+    const float K = 0.8;
+    float y = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    if (y <= K) return c;
+    float yr = K + (1.0 - K) * (1.0 - exp(-(y - K) / (1.0 - K)));
+    vec3 o = c * (yr / y);
+    float mx = max(o.r, max(o.g, o.b));
+    return mx > 1.0 ? mix(vec3(yr), o, (1.0 - yr) / max(mx - yr, 1e-6)) : o;   // pull an over-range channel to white
+  }
   vec3 lightBlend(vec3 base, vec3 lc) {
-    vec3 b;                                                                // one strength for every mode
+    vec3 b;                                                                // legacy modes, kept for comparison
     if (uLightMode < 0.5) b = base + lc;                                   // ADD
     else if (uLightMode < 1.5) b = overlay(base, lc);                      // OVERLAY
     else if (uLightMode < 2.5) b = base * 2.0 * lc;                        // MULTIPLY (0.5 median = x1)
     else if (uLightMode < 3.5) b = 1.0 - (1.0 - base) * (1.0 - lc);        // SCREEN
     else if (uLightMode < 4.5) b = softLight(base, lc);                    // SOFT LIGHT
     else b = base + 2.0 * lc - 1.0;                                        // LINEAR LIGHT
-    return mix(base, max(b, 0.0), uOverlay * uUseLight);
+    // strength k: 0..1 blends base -> result; above 1 it scales the light's contribution
+    // (b - base) instead of extrapolating the mix, and the highlight rolls off softly
+    float k = uOverlay * uUseLight;
+    return rollDisplay(max(base + (max(b, 0.0) - base) * k, 0.0));
+  }
+  // AgX High Contrast display value (0..1, the PNG) -> scene-linear light, per channel
+  vec3 invAgX(vec3 d) {
+    vec3 x = clamp(d, 0.0, 1.0) * 64.0;
+    vec3 o;
+    for (int c = 0; c < 3; c++) {
+      float v = c == 0 ? x.r : (c == 1 ? x.g : x.b);
+      int i = int(min(floor(v), 63.0));
+      float l = mix(uInvAgX[i], uInvAgX[i + 1], v - float(i));
+      if (c == 0) o.r = l; else if (c == 1) o.g = l; else o.b = l;
+    }
+    return exp2(o);
+  }
+  // Light Strength mode: light = scene-linear Combined bake (white materials, so radiance per
+  // unit albedo); colour = base x light, once; the view transform rolls the highlights off.
+  //   bright mask   m = smoothstep(uLmLo, uLmHi, Y)  (thresholds: lightmap p50 / p90)
+  //   gain          uLmStr x (1 + uLmBoost x m)      only the lit areas get the extra boost
+  //   shadow depth  below the pivot (p50) Y -> pivot x (Y / pivot)^uShadowDepth  (1 = as baked)
+  //   roll-off      above uLmKnee (p90) the light compresses (uLmRoll 0 = off), texture detail stays
+  vec3 lightStrength(vec3 base, vec3 lc) {
+    vec3 L = invAgX(lc);
+    float Y = max(dot(L, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+    float Yd = Y < uLmPivot ? uLmPivot * pow(Y / uLmPivot, uShadowDepth) : Y;
+    float m = smoothstep(uLmLo, uLmHi, Y);
+    float Yo = Yd * uLmStr * (1.0 + uLmBoost * m);
+    float ex = max(Yo - uLmKnee, 0.0);
+    Yo -= uLmRoll * (ex - ex / (1.0 + ex / max(uLmKnee, 1e-3)));
+    L *= Yo / Y;
+    L = max(vec3(dot(L, vec3(0.2126, 0.7152, 0.0722))) + (L - vec3(dot(L, vec3(0.2126, 0.7152, 0.0722)))) * uLightSat, 0.0);
+    return mix(base, base * L, uUseLight);
   }
   vec3 merge(vec3 base, vec2 t, float shadowWeight) {
     vec3 c;
@@ -339,6 +402,10 @@ const mergeCore = /* glsl */`
       // A = 1 - edge (alpha 0 would make the browser drop the colour of the texel)
       vec4 sh = texture2D(uShade, vUv1);
       c = base * sh.rgb * sh.rgb * uShadeScale + (1.0 - sh.a) * uShadeEdge;
+    } else if (uLightMode > 5.5) {
+    // Light Strength: the Combined sheet once (no second shadow multiply, no 밝은 빛 강조)
+    c = lightStrength(base, texture2D(uLight, vUv1).rgb);
+    c += uEdgeGain * texture2D(uEdge, vUv1).r;
     } else {
     vec3 lc = texture2D(uLight, vUv1).rgb;                                   // light RGB (0.5 = room median)
     float lum = (lc.r + lc.g + lc.b) / 3.0;
@@ -351,7 +418,10 @@ const mergeCore = /* glsl */`
     }
     vec3 n = texture2D(uNormal, t).rgb;
     float detail = 0.5 + ((n.r * n.g) / max(n.b * 0.5, 1e-4) - 0.5) * uNormalStr;   // 0.5 on a flat normal
-    return mix(c, overlay(c, vec3(detail)), uUseNormal);                    // OVERLAY
+    // Light Strength works in scene linear (values above 1): the overlay's dark half, 2 x c x d,
+    // is used for every value there so a lit wall is not flipped into the screen branch
+    vec3 ov = uLightMode > 5.5 && uUseShade < 0.5 ? c * 2.0 * detail : overlay(c, vec3(detail));
+    return mix(c, ov, uUseNormal * uNormalOv);                              // OVERLAY
   }`;
 const fragment = mergeCore + /* glsl */`
   uniform float uColorOnUv1;
@@ -649,6 +719,10 @@ const syncFurn = () => {
 };
 $('useFurn').onchange = syncFurn;
 if (fl) $('useFilters').onchange = e => { fl.visible = e.target.checked; };
+if (fl) $('filterStr').oninput = e => {
+  const v = +e.target.value; $('filterStrVal').textContent = v.toFixed(2);
+  fl.traverse(o => { if (o.isMesh) { o.material.transparent = v < 1; o.material.opacity = v; o.material.depthWrite = v >= 1; } });
+};
 $('furnHigh').onchange = async e => {
   showHigh = e.target.checked;
   if (showHigh) await loadHigh();
@@ -659,7 +733,12 @@ $('ovFactor').value = shared.uOverlay.value; $('ovVal').textContent = shared.uOv
 for (const [id, key] of [['useLight', 'uUseLight'], ['useShadow', 'uUseShadow'], ['useNormal', 'uUseNormal'], ['baseOnly', 'uBaseOnly'], ['useCurve', 'uUseCurve']])
   $(id).onchange = e => { shared[key].value = e.target.checked ? 1 : 0; };
 
-$('lightMode').onchange = e => { shared.uLightMode.value = +e.target.value; };
+const syncLightMode = () => {
+  const lm = shared.uLightMode.value > 5.5;
+  $('lmStrBox').style.display = lm ? '' : 'none';
+  $('legacyNote').style.display = lm ? 'none' : '';
+};
+$('lightMode').onchange = e => { shared.uLightMode.value = +e.target.value; syncLightMode(); };
 $('shadowMode').onchange = e => { shared.uShadowMode.value = +e.target.value; };
 const slider = (id, outId, key, digits, apply) => {
   $(id).oninput = e => {
@@ -687,6 +766,24 @@ slider('edgeGain', 'edgeVal', 'uEdgeGain', 2);
 slider('emitGain', 'emitVal', 'uEmitGain', 1, v => scene.traverse(o => {
   if (o.isMesh && o.material && o.material.isMeshStandardMaterial) o.material.emissiveIntensity = v;
 }));
+slider('lmStr', 'lmStrVal', 'uLmStr', 2);
+slider('lmBoost', 'lmBoostVal', 'uLmBoost', 2);
+slider('shadowDepth', 'shadowDepthVal', 'uShadowDepth', 2);
+slider('lmRoll', 'lmRollVal', 'uLmRoll', 2);
+slider('normalOv', 'normalOvVal', 'uNormalOv', 2);
+// bright-area mask and shadow pivot from the lightmaps' own brightness (lm_stats.py):
+// mask p50 -> p90, shadow pivot p50, roll-off knee p90
+{
+  const st = COMB && COMB.stats && COMB.stats.all;
+  if (st) {
+    shared.uLmLo.value = st.p50; shared.uLmHi.value = st.p90; shared.uLmPivot.value = st.p50; shared.uLmKnee.value = st.p90;
+    $('lmStats').textContent = `lightmap 밝기 p25 ${st.p25} · p50 ${st.p50} · p90 ${st.p90} · p99 ${st.p99} (선형)\n`
+      + `마스크 p50→p90, 그림자 기준 p50, 롤오프 시작 p90`;
+  } else {
+    $('lmStats').textContent = 'manifest에 lightmap 통계 없음: 기본값 사용';
+  }
+  $('lmStats').style.whiteSpace = 'pre-line';
+}
 
 // Bloom: HDR render target, bright parts (emission over the threshold) glow.
 const composer = new EffectComposer(renderer);
@@ -742,6 +839,30 @@ sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - Hi
 const applyLut = async () => { viewPass.uniforms.uLut.value = await loadLut(lutInfo.luts[+sel.value].file); };
 await applyLut();
 sel.onchange = applyLut;
+// inverse of AgX High Contrast on the grey axis (the Combined PNGs are AgX HC display values):
+// the LUT's diagonal gives display(linear) at 64 log2 steps; invert it to 65 knots in display
+{
+  const hc = lutInfo.luts.find(l => l.label === 'AgX - High Contrast');
+  const n = lutInfo.size, data = hc ? (await loadLut(hc.file)).image.data : null;
+  const inv = shared.uInvAgX.value;
+  if (data) {
+    const ev = [], dv = [];
+    for (let i = 0; i < n; i++) {
+      const o = ((i * n + i) * n + i) * 4;
+      ev.push(lutInfo.ev_min + (lutInfo.ev_max - lutInfo.ev_min) * i / (n - 1));
+      dv.push((data[o] + data[o + 1] + data[o + 2]) / 3 / 255);
+    }
+    for (let k = 0; k <= 64; k++) {
+      const d = k / 64;
+      let j = 0; while (j < n - 2 && dv[j + 1] < d) j++;
+      const t = dv[j + 1] > dv[j] ? Math.min(Math.max((d - dv[j]) / (dv[j + 1] - dv[j]), 0), 1) : 0;
+      inv[k] = ev[j] + (ev[j + 1] - ev[j]) * t;
+    }
+  } else {
+    showErr('AgX - High Contrast LUT 없음: light strength 모드의 역변환을 만들 수 없음');
+  }
+  window.__invAgX = Array.from(inv);
+}
 slider('viewExp', 'expVal', null, 2, v => { viewPass.uniforms.uExposure.value = v; });
 $('useBloom').onchange = e => { bloom.enabled = e.target.checked; };
 slider('bloomStr', 'bloomVal', null, 2, v => { bloom.strength = v; });
@@ -940,19 +1061,23 @@ $('envSrc').onchange = e => { shared.uEnvRoom.value = +e.target.value; if (share
 $('useShade').checked = !!manifest.shade; $('useShade').disabled = !manifest.shade || (LOW && !!manifest.shade);
 $('useShade').onchange = e => { shared.uUseShade.value = e.target.checked ? 1 : 0; };
 $('useNormalSpec').onchange = e => { shared.uNormalSpec.value = e.target.checked ? 1 : 0; };
-// Combined check mode: only the combined images (light + shadow) are on; every other
-// effect starts off and can be switched back on from the panel to compare.
-// The PNGs already carry AgX High Contrast, so the view starts at Standard (no second AgX).
+// Combined check mode: the Combined sheets drive light and shadow; reflection-type effects
+// start off and can be switched back on from the panel to compare. Normal overlay, the wall
+// gap strips and bloom stay on. The view starts at AgX - High Contrast: light strength turns
+// the AgX PNG back into linear light, so AgX is applied once (the legacy modes apply it twice).
 if (COMB) {
-  for (const id of ['useNormalSpec', 'useTrans', 'useBloom', 'useNormal', 'useBump', 'useFilters']) {
+  for (const id of ['useNormalSpec', 'useTrans', 'useBump']) {
     const el = $(id); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); }
   }
-  for (const [id, v] of [['edgeGain', 0], ['specGain', 0], ['baseRefl', 0], ['emitGain', 0]]) {
+  for (const [id, v] of [['edgeGain', 0], ['specGain', 0], ['baseRefl', 0], ['emitGain', 0], ['bloomThr', 1.5]]) {
     $(id).value = v; $(id).dispatchEvent(new Event('input'));
   }
-  sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'Standard')));
+  sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - High Contrast')));
   await applyLut();
+} else {
+  $('lightMode').value = '2'; shared.uLightMode.value = 2;     // per-pass sheets: the old multiply default
 }
+syncLightMode();
 if (KTX) {
   const t0 = performance.now();
   upgradeTextures((d, n) => { $('perf').dataset.tex = `텍스처 KTX2 ${d}/${n}`; })

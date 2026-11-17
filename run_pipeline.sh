@@ -283,12 +283,17 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   step post par "${CMDS[@]}"
   done_stage post "$K_PO"
 fi
-K_DN=$(key "$K_PO" "$(code gpu_dn_win.py exr_to_agx_png.py island_smooth.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" "${EB_ISLAND_SMOOTH:-0}")
+K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
+  "${EB_DENOISE_FILTER:-rt}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
   rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
   ls "$DN"/*.exr > "$DN/list.txt"
-  if is_windows_exe "$EB_DENOISE_BLENDER"; then        # WSL -> Windows Blender (GPU compositor): Windows paths
+  if [ "${EB_DENOISE_FILTER:-rt}" = rtlm ]; then        # OIDN RTLightmap (lightmap model), OIDN CLI on the CPU
+    require_file "${EB_OIDN:-}" "oidnDenoise (EB_OIDN) for EB_DENOISE_FILTER=rtlm"
+    mapfile -t EXRS < "$DN/list.txt"
+    step denoise "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/oidn_rtlm.py" -- "$EB_OIDN" "${EXRS[@]}"
+  elif is_windows_exe "$EB_DENOISE_BLENDER"; then        # WSL -> Windows Blender (GPU compositor): Windows paths
     while read -r f; do to_windows "$f"; done < "$DN/list.txt" > "$DN/list_win.txt"
     step denoise "$EB_DENOISE_BLENDER" -b --factory-startup --python-exit-code 1 --python "$(to_windows "$EB_PIPE/gpu_dn_win.py")" -- \
       "$EB_DENOISE_DEVICE" "@$(to_windows "$DN/list_win.txt")"
@@ -296,9 +301,16 @@ if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"
     step denoise "$EB_DENOISE_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/gpu_dn_win.py" -- \
       "$EB_DENOISE_DEVICE" "@$DN/list.txt"
   fi
-  # EB_ISLAND_SMOOTH=space: smooth the noise OIDN leaves on narrow wall islands (pipeline/island_smooth.py)
-  if [ "${EB_ISLAND_SMOOTH:-0}" = space ]; then
-    step island_smooth blender "$P/space_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- Space_Lightmap SimpleBake "$DN/Space_Lightmap_combined.1001.exr"
+  # EB_ISLAND_SMOOTH: same-UV-island post blur of the denoised sheets (pipeline/island_smooth.py)
+  #   space = space sheet only, all = space and furniture; EB_ISM_MODE / EB_ISM_SIGMA / EB_ISM_RANGE pass through
+  ISM_ENV=(env ISM_IDS_CACHE="$R/ism_ids" ISM_MODE="${EB_ISM_MODE:-noisy}" ISM_SIGMA="${EB_ISM_SIGMA:-2}" ISM_RANGE="${EB_ISM_RANGE:-0}")
+  if [ "${EB_ISLAND_SMOOTH:-0}" = space ] || [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then
+    step island_smooth "${ISM_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 "$P/space_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
+      Space_Lightmap SimpleBake "$DN/Space_Lightmap_combined.1001.exr"
+  fi
+  if [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then
+    step island_smooth_furniture "${ISM_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
+      Furniture_High SimpleBake "$DN"/Furniture_High_combined.*.exr
   fi
   CMDS=()
   while read -r f; do
@@ -320,10 +332,12 @@ WEBOPT_PID=""
 if [ -n "$WEBPREP_PID" ]; then
   wait "$WEBPREP_PID" || die "web GLB job failed (logs/web_glb.log, logs/web_opt_early.log)"
 fi
-K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py bake_status.py glb_atlas_check.py)")
+K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py bake_status.py glb_atlas_check.py lm_stats.py)")
 if want web && fresh web_final "$K_WF" "$WEB/furniture_high.opt.glb"; then
   find "$WEB/lmc" -type f -delete
   cp "$PNG"/Furniture_High_combined.*.png "$PNG"/Space_Lightmap_combined.*.png "$WEB/lmc/"
+  # scene-linear brightness distribution of the sheets -> manifest.combined.stats (viewer Light Strength mode)
+  step lm_stats "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/lm_stats.py" -- "$WEB" "$DN"/*.exr
   if ls "$RAW"/Furniture_High_alpha.*.png >/dev/null 2>&1; then          # only when the bake made a sheet
     cp "$RAW"/Furniture_High_alpha.*.png "$WEB/lmc/"
     step web_manifest_alpha python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" --alpha
