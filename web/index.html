@@ -1,0 +1,962 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Bake 라이트맵 웹 확인</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #202124; color: #e8eaed; font: 13px/1.4 sans-serif; overflow: hidden; }
+  #ui { position: absolute; top: 10px; left: 10px; background: rgba(32,33,36,.88); padding: 10px 12px; border-radius: 6px; width: 260px;
+        max-height: calc(100vh - 20px); overflow-y: auto; overflow-x: hidden; box-sizing: border-box; }
+  #ui label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+  #ui input[type=range] { flex: 1; }
+  #stat { margin-top: 6px; color: #9aa0a6; white-space: pre-line; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="ui">
+  <b>bake_merge (웹 재구성)</b>
+  <label><input type="checkbox" id="useLight" checked> light (RGB 색 포함)</label>
+  <label>light 합성 <select id="lightMode"><option value="0">add</option><option value="1">overlay</option><option value="2" selected>multiply</option><option value="3">screen</option><option value="4">soft light</option><option value="5">linear light</option></select></label>
+  <label>light 합성 세기 <input type="range" id="ovFactor" min="0" max="5" step="0.01"><span id="ovVal"></span></label>
+  <label>밝은 빛 강조 <input type="range" id="lightHi" min="0" max="5" step="0.05" value="0"><span id="lightHiVal">0.00</span></label>
+  <label>light 색 강도 <input type="range" id="lightSat" min="0" max="4" step="0.05" value="1"><span id="satVal">1.00</span></label>
+  <label>edge 하이라이트 <input type="range" id="edgeGain" min="0" max="1" step="0.01" value="1"><span id="edgeVal">1.00</span></label>
+  <label>스펙큘러 세기 <input type="range" id="specGain" min="0" max="4" step="0.05" value="1.5"><span id="specVal">1.50</span></label>
+  <label>반사 소스 <select id="envSrc"><option value="2" selected>방별 프로브 (벽 가림 반영)</option><option value="1">방 캡처 (현재 위치)</option><option value="0">장면 HDRI</option></select></label>
+  <label><input type="checkbox" id="useNormalSpec" checked> normal map을 반사에 적용</label>
+  <label>바닥·벽 기본 반사 <input type="range" id="baseRefl" min="0" max="3" step="0.05" value="1"><span id="baseReflVal">1.00</span></label>
+  <label>바닥·벽 거칠기 <input type="range" id="spaceRough" min="0.02" max="1" step="0.01" value="0.55"><span id="spaceRoughVal">0.55</span></label>
+  <label>roughness 세기 (가구 포함) <input type="range" id="roughGain" min="0" max="4" step="0.05" value="1"><span id="roughGainVal">1.00</span></label>
+  <label>normal 세기 (가구 포함) <input type="range" id="normalStr" min="0" max="5" step="0.05" value="1"><span id="normalStrVal">1.00</span></label>
+  <label><input type="checkbox" id="useTrans" checked> transmission (커튼·등갓)</label>
+  <label>transmission 세기 <input type="range" id="transGain" min="0" max="5" step="0.05" value="1"><span id="transGainVal">1.00</span></label>
+  <label>발광 세기 <input type="range" id="emitGain" min="0" max="6" step="0.1" value="2"><span id="emitVal">2.0</span></label>
+  <label>뷰 변환 <select id="viewLut"></select></label>
+  <label>노출 (EV) <input type="range" id="viewExp" min="-3" max="3" step="0.05" value="0"><span id="expVal">0.00</span></label>
+  <label><input type="checkbox" id="useBloom" checked> bloom</label>
+  <label>bloom 강도 <input type="range" id="bloomStr" min="0" max="2" step="0.05" value="0.45"><span id="bloomVal">0.45</span></label>
+  <label>bloom 기준 <input type="range" id="bloomThr" min="0.5" max="4" step="0.05" value="3"><span id="thrVal">3.00</span></label>
+  <label><input type="checkbox" id="useShadow" checked> shadow</label>
+  <label>shadow 합성 <select id="shadowMode"><option value="0">multiply</option><option value="1">overlay</option><option value="2">soft light</option><option value="3">linear burn</option><option value="4">color burn</option><option value="5">darken</option></select></label>
+  <label>shadow 세기 <input type="range" id="shadowStr" min="0" max="10" step="0.05" value="6"><span id="shStrVal">6.00</span></label>
+  <label>shadow 합성 비율 <input type="range" id="shadowMix" min="0" max="1" step="0.01" value="0.65"><span id="shMixVal">0.65</span></label>
+  <label><input type="checkbox" id="useShade" checked> 한 장 합성 (light·shadow·AO bake 값 고정)</label>
+  <label><input type="checkbox" id="useCurve"> shadow에 RGB Curves 곡선 적용</label>
+  <label><input type="checkbox" id="useNormal" checked> normal (overlay)</label>
+  <label><input type="checkbox" id="useBump" checked> bump (bump_mix: normal→흑백 범프)</label>
+  <label>bump 세기 <input type="range" id="bumpStr" min="0" max="10" step="0.05" value="0.8"><span id="bumpStrVal">0.80</span></label>
+  <label><input type="checkbox" id="baseOnly"> 베이크 없이 base color만</label>
+  <label><input type="checkbox" id="useFurn" checked> 가구 보이기</label>
+  <label style="display:none"><input type="checkbox" id="furnHigh" checked> 가구 high</label>
+  <label><input type="checkbox" id="useFilters" checked> 벽 틈 단색 띠</label>
+  <div id="stat">불러오는 중...</div>
+  <div id="perf" style="color:#9aa0a6"></div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+
+// Performance mode: phones / tablets (or ?low=1). Lower pixel ratio, no MSAA / bloom,
+// smaller reflection captures, shorter draw distance for small pieces.
+const qs = new URLSearchParams(location.search);
+const LM2K = qs.get('lm') === '2k';
+const manifest = await (await fetch('manifest.json')).json();
+// mobile_only: the public test build carries only the mobile assets (LOD + 512 textures)
+const LOW = !!manifest.mobile_only || qs.get('low') === '1' || (qs.get('low') !== '0' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent));
+const ANISO = LOW ? 2 : 8;
+
+const renderer = new THREE.WebGLRenderer({ antialias: !LOW, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, LOW ? 1 : 2));
+renderer.info.autoReset = false;   // count every pass of a frame (perf readout)
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;   // Blender 'Standard' view
+renderer.toneMapping = THREE.NoToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x303134);
+const cam = manifest.camera;
+const camera = new THREE.PerspectiveCamera(cam.fov_deg, innerWidth / innerHeight, 0.3, 150)   // near 0.05 -> 0.3 m: depth precision for touching furniture;
+camera.position.fromArray(cam.position);
+window.__dbg = { THREE, scene, camera };   // for data checks from DevTools (raycast, uniforms)
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.fromArray(cam.target);
+controls.update();
+// Check hook: __view([x,y,z], [tx,ty,tz]) moves the camera (Blender scene units / 10 = metres).
+window.__view = (p, t) => { camera.position.fromArray(p); controls.target.fromArray(t); controls.update(); if (window.__capture) window.__capture(); };
+window.__scene = scene; window.__camera = camera;
+
+// Shadow curve from bake_merge 'RGB Curves' (combined curve), 256 entries.
+const lutData = new Uint8Array(256 * 4);
+manifest.merge.shadow_curve_lut.forEach((v, i) => { lutData.set([Math.round(v * 255), 0, 0, 255], i * 4); });
+const curveTex = new THREE.DataTexture(lutData, 256, 1);
+curveTex.magFilter = curveTex.minFilter = THREE.LinearFilter;
+curveTex.needsUpdate = true;
+
+const loader = new THREE.TextureLoader();
+const cache = new Map();
+const DELIV = manifest.delivery || null;
+const KTX = !!DELIV && qs.get('ktx') !== '0';
+const ktx2 = new KTX2Loader().setTranscoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/basis/').detectSupport(renderer);
+const gltfLoader = () => new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+// lm_compress.py stores the sheets as WebP lossless (half the bytes, bit-exact)
+const lmPath = p => (manifest.lm_ext && /^lm\/.*\.png$/.test(p)) ? p.replace(/\.png$/, '.' + manifest.lm_ext) : p;
+function tex(path, srgb, repeat, channel = 0) {
+  path = lmPath(path);
+  const key = path + srgb + repeat + channel;
+  if (!cache.has(key)) {
+    // Delivery build (web_opt.py): a tiny preview image first, the KTX2 (GPU-compressed,
+    // mipmapped) version replaces it when it arrives (upgradeTextures).
+    const kt = KTX && DELIV.kinds[path];
+    const src = kt ? path.replace(/\.[^./]+$/, kt === 'srgb' ? '_p.jpg' : '_p.png') : path;
+    const t = loader.load(src);
+    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = ANISO;
+    t.generateMipmaps = true;                          // mipmaps: far / tilted surfaces read
+    t.minFilter = THREE.LinearMipmapLinearFilter;      // small levels (less aliasing, less bandwidth)
+    t.channel = channel;
+    // combined sheets: 2048 (_m) on mobile, and on PC too with ?lm=2k (4096 otherwise)
+    const small = kt === 'combined' ? (LOW || LM2K) : (LOW && kt !== 'lightmap');
+    if (kt) t.userData.ktx = path.replace(/\.[^./]+$/, small ? '_m.ktx2' : '.ktx2') + '?v=' + (DELIV.version || 0);
+    cache.set(key, t);
+  }
+  return cache.get(key);
+}
+// Swap every preview for its KTX2 in all material uniforms, a few at a time.
+async function upgradeTextures(onProgress) {
+  const users = new Map();
+  scene.traverse(o => {
+    const u = o.material && o.material.uniforms; if (!u) return;
+    for (const k in u) { const v = u[k].value; if (v && v.isTexture && v.userData.ktx) { if (!users.has(v)) users.set(v, new Set()); users.get(v).add(u[k]); } }
+  });
+  const list = [...users.keys()];
+  let done = 0, bytes = 0;
+  const one = async prev => {
+    const full = await ktx2.loadAsync(prev.userData.ktx);
+    full.colorSpace = prev.colorSpace; full.wrapS = prev.wrapS; full.wrapT = prev.wrapT;
+    full.anisotropy = prev.anisotropy; full.channel = prev.channel;
+    full.minFilter = full.mipmaps && full.mipmaps.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+    for (const u of users.get(prev)) u.value = full;
+    prev.dispose();
+    done++; onProgress && onProgress(done, list.length);
+  };
+  const queue = list.slice(); const workers = [];
+  for (let i = 0; i < (LOW ? 4 : 8); i++) workers.push((async () => { while (queue.length) await one(queue.shift()).catch(e => console.warn('ktx2', e)); })());
+  await Promise.all(workers);
+}
+const px = (r, g, b, a = 255) => { const t = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1); t.needsUpdate = true; return t; };
+const white = px(255, 255, 255), flatN = px(128, 128, 255), black = px(0, 0, 0);
+
+// Scene world HDRI (exported from the blend) for every reflection.
+let envEqui = black, envPm = null;
+if (manifest.env) {
+  envEqui = await loader.loadAsync(manifest.env);
+  envEqui.colorSpace = THREE.SRGBColorSpace;
+  envEqui.mapping = THREE.EquirectangularReflectionMapping;
+  envPm = new THREE.PMREMGenerator(renderer).fromEquirectangular(envEqui).texture;
+  scene.background = envEqui;   // the outside seen through windows is the scene HDRI, not flat grey
+}
+// Room reflection probe: the outdoor HDRI alone gave indoor surfaces only a dim landscape
+// at 4 % (no windows, lamps or walls in the reflection), so PBR response looked dead.
+// The scene itself (baked light, lamps, windows) is captured into a cube map at the
+// camera position; two targets ping-pong so a capture never reads its own target.
+const cubeRTs = [0, 1].map(() => new THREE.WebGLCubeRenderTarget(LOW ? 128 : 256, {
+  type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter }));
+const cubeCam = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
+
+const shared = {
+  uUseLight: { value: 1 }, uUseShadow: { value: 1 }, uUseNormal: { value: 1 }, uBaseOnly: { value: 0 }, uUseCurve: { value: 0 },
+  uLightMode: { value: 2 }, uOverlay: { value: 1.2 }, uLightSat: { value: 1 }, uEdgeGain: { value: 1.0 }, uEmitGain: { value: 2 },
+  uShadowMode: { value: 0 }, uShadowStr: { value: 6.0 }, uShadowMix: { value: 0.65 },
+  uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 1 }, uRoughGain: { value: 1 }, uNormalStr: { value: 1 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
+  uCurve: { value: curveTex },
+  uEnvCube: { value: cubeRTs[1].texture }, uEnvRoom: { value: 1 }, uNormalSpec: { value: 1 },
+  uEnv: { value: envEqui }, uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 },
+  // one-sheet shade map (bake values fixed, shade_params.json) instead of light/shadow/AO
+  uUseShade: { value: manifest.shade ? 1 : 0 }, uShadeScale: { value: (manifest.shade_params || {}).scale || 2.5 },
+  // room reflection probe (box projected): set per mesh in onBeforeRender
+  uProbePos: { value: new THREE.Vector3() }, uBoxMin: { value: new THREE.Vector3(-1e4, -1e4, -1e4) },
+  uBoxMax: { value: new THREE.Vector3(1e4, 1e4, 1e4) }, uUseBox: { value: 0 },
+};
+
+// Socket 0 base colour + socket 1 normal on the repeat tiling UV (TEXCOORD_0).
+// Socket 2 bake on the unwrapped UV (TEXCOORD_1), split into light (add) and shadow (multiply).
+const vertex = /* glsl */`
+  attribute vec2 uv1;
+  varying vec2 vUv0; varying vec2 vUv1; varying vec3 vPosW; varying vec3 vNrmW;
+  #include <common>
+  #include <logdepthbuf_pars_vertex>
+  void main() {
+    vUv0 = vec2(uv.x, 1.0 - uv.y);     // glTF -> Blender UV
+    vUv1 = vec2(uv1.x, 1.0 - uv1.y);
+    vec4 w = modelMatrix * vec4(position, 1.0);
+    vPosW = w.xyz;
+    vNrmW = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * w;
+    #include <logdepthbuf_vertex>
+  }`;
+const mergeCore = /* glsl */`
+  uniform sampler2D uColor; uniform sampler2D uNormal; uniform sampler2D uLight; uniform sampler2D uShadow; uniform sampler2D uAO;
+  uniform sampler2D uCurve; uniform vec3 uColorFactor; uniform mat3 uMap; uniform sampler2D uEmit;
+  uniform float uUseLight; uniform float uUseShadow; uniform float uUseNormal; uniform float uBaseOnly; uniform float uUseCurve;
+  uniform float uLightMode; uniform float uOverlay; uniform float uLightSat; uniform float uEdgeGain; uniform float uEmitGain;
+  uniform float uShadowMode; uniform float uShadowStr; uniform float uShadowMix; uniform float uSpecGain; uniform float uAOStr; uniform float uAOMix; uniform float uUseAO;
+  uniform sampler2D uEdge; uniform sampler2D uLamp;
+  uniform sampler2D uEnv; uniform samplerCube uEnvCube; uniform float uEnvRoom; uniform float uNormalSpec;
+  uniform float uBaseRefl; uniform float uSpaceRough;
+  uniform float uLightHi; uniform float uRoughGain; uniform float uNormalStr; uniform float uTransGain; uniform float uUseTrans;
+  uniform float uBumpStr; uniform float uUseBump;
+  // bump.blend 'bump_mix': normal map -> grey bump, multiplied onto the diffuse colour.
+  //   g = mix(R, G, 0.5); bump = overlay(g, B) (Blender MIX OVERLAY, factor 1);
+  //   result = mix(diffuse, diffuse * bump, Factor). A flat normal (0.5, 0.5, 1) gives 1.
+  vec3 bumpMix(vec3 diffuse, vec2 uv) {
+    vec3 n = texture2D(uNormal, uv).rgb;
+    float g = mix(n.r, n.g, 0.5);
+    float bump = g < 0.5 ? 2.0 * g * n.b : 1.0 - 2.0 * (1.0 - g) * (1.0 - n.b);
+    // 0..1 = the node's Factor; above 1 the bump contrast is amplified (tangent normal maps
+    // have B close to 1, so the node's own result stays within a few % of 1)
+    bump = max(1.0 - (1.0 - bump) * max(uBumpStr, 1.0), 0.0);
+    return mix(diffuse, diffuse * bump, clamp(uBumpStr, 0.0, 1.0) * uUseBump);
+  }
+  uniform sampler2D uShade; uniform float uUseShade; uniform float uShadeScale; uniform float uShadeEdge;
+  uniform vec3 uProbePos; uniform vec3 uBoxMin; uniform vec3 uBoxMax; uniform float uUseBox;
+  varying vec2 vUv0; varying vec2 vUv1; varying vec3 vPosW; varying vec3 vNrmW;
+  #include <common>
+  #include <logdepthbuf_pars_fragment>
+  vec3 envAt(vec3 R, float rough) {
+    vec2 eq = vec2(atan(R.z, R.x) / 6.2831853 + 0.5, asin(clamp(R.y, -1.0, 1.0)) / 3.1415927 + 0.5);
+    // Box projection: the cube was captured at the room centre; the ray from THIS point
+    // is cut at the room's walls and that wall point is looked up from the probe, so a
+    // surface reflects its own room (no furniture of the next room through the wall).
+    vec3 Rb = R;
+    if (uUseBox > 0.5) {
+      vec3 Rs = sign(R) * max(abs(R), vec3(1e-4)) + vec3(equal(R, vec3(0.0))) * 1e-4;   // no 1/0 -> NaN
+      vec3 inv = 1.0 / Rs;
+      vec3 tf = max((uBoxMax - vPosW) * inv, (uBoxMin - vPosW) * inv);
+      float d = clamp(min(min(tf.x, tf.y), tf.z), 0.0, 100.0);
+      Rb = vPosW + R * d - uProbePos;
+      if (dot(Rb, Rb) < 1e-8) Rb = R;
+    }
+    vec3 room = textureLod(uEnvCube, Rb, rough * 6.0).rgb;   // render-target cube: no x flip
+    vec3 sky = textureLod(uEnv, eq, rough * 7.0).rgb;
+    return mix(sky, room, step(0.5, uEnvRoom));
+  }
+  // normal map in the reflection (screen-derivative tangent frame, no tangents in the glb)
+  vec3 bumped(vec3 N, vec2 uv) {
+    vec3 m = texture2D(uNormal, uv).xyz * 2.0 - 1.0;
+    m.xy *= uNormalStr;                                                    // normal 세기
+    vec3 q0 = dFdx(vPosW), q1 = dFdy(vPosW); vec2 s0 = dFdx(uv), s1 = dFdy(uv);
+    vec3 q1p = cross(q1, N), q0p = cross(N, q0);
+    vec3 T = q1p * s0.x + q0p * s1.x, B = q1p * s0.y + q0p * s1.y;
+    float d = max(dot(T, T), dot(B, B));
+    if (d <= 0.0) return N;
+    float s = inversesqrt(d);
+    return normalize(T * (m.x * s) + B * (m.y * s) + N * m.z);
+  }
+  // Environment specular (split-sum, Karis mobile env BRDF). Every surface gets a little:
+  // roughness is capped at 0.8 for the lobe so matte walls / floors still show a soft sheen.
+  vec3 envSpec(vec3 base, float rough, float metal, vec2 t, bool useNormal) {
+    vec3 N = normalize(vNrmW); vec3 V = normalize(cameraPosition - vPosW);
+    if (dot(N, V) < 0.0) N = -N;
+    // mirror-like (polished metal): the normal map only adds noise to a reflection that
+    // should be clean, so it is skipped there
+    if (useNormal && uNormalSpec > 0.5 && !(metal > 0.5 && rough < 0.15)) N = bumped(N, t);
+    rough = clamp(rough * uRoughGain, 0.02, 0.8);                         // roughness 세기 (space + furniture)
+    vec3 R = reflect(-V, N);
+    float NoV = max(dot(N, V), 1e-3);
+    vec4 rr = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(rr.x * rr.x, exp2(-9.28 * NoV)) * rr.x + rr.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
+    vec3 F0 = mix(vec3(0.04), base, metal);
+    return envAt(R, rough) * (F0 * ab.x + ab.y);
+  }
+  vec3 overlay(vec3 a, vec3 b) {   // Blender MIX OVERLAY, factor 1
+    return mix(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(0.5, a));
+  }
+  vec3 softLight(vec3 a, vec3 b) {  // pegtop soft light, 0.5 = no change
+    return (1.0 - 2.0 * b) * a * a + 2.0 * b * a;
+  }
+  float aoAt(vec2 uv) {             // 1 = no shadow; raw unless curve on, then strength as power
+    float ao = texture2D(uShadow, uv).r;
+    float curved = texture2D(uCurve, vec2(ao * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).r;
+    return pow(max(mix(ao, curved, uUseCurve), 0.0), uShadowStr);
+  }
+  float shadeAt(vec2 uv) {          // scalar multiply (used for reflections)
+    if (uUseShade > 0.5) { vec3 s = texture2D(uShade, uv).rgb; return min(1.0, dot(s * s, vec3(uShadeScale / 3.0))); }
+    return mix(1.0, aoAt(uv), uUseShadow);
+  }
+  vec3 shadowBlend(vec3 c, float s) {
+    vec3 S = vec3(s);
+    if (uShadowMode < 0.5) return c * S;                                   // MULTIPLY
+    if (uShadowMode < 1.5) return overlay(c, 0.5 * S);                     // OVERLAY (s=1 -> 0.5 neutral)
+    if (uShadowMode < 2.5) return softLight(c, 0.5 * S);                   // SOFT LIGHT
+    if (uShadowMode < 3.5) return max(c + S - 1.0, 0.0);                   // LINEAR BURN
+    if (uShadowMode < 4.5) return max(1.0 - (1.0 - c) / max(S, 1e-3), 0.0); // COLOR BURN
+    return min(c, S);                                                       // DARKEN
+  }
+  vec3 lightBlend(vec3 base, vec3 lc) {
+    vec3 b;                                                                // one strength for every mode
+    if (uLightMode < 0.5) b = base + lc;                                   // ADD
+    else if (uLightMode < 1.5) b = overlay(base, lc);                      // OVERLAY
+    else if (uLightMode < 2.5) b = base * 2.0 * lc;                        // MULTIPLY (0.5 median = x1)
+    else if (uLightMode < 3.5) b = 1.0 - (1.0 - base) * (1.0 - lc);        // SCREEN
+    else if (uLightMode < 4.5) b = softLight(base, lc);                    // SOFT LIGHT
+    else b = base + 2.0 * lc - 1.0;                                        // LINEAR LIGHT
+    return mix(base, max(b, 0.0), uOverlay * uUseLight);
+  }
+  vec3 merge(vec3 base, vec2 t, float shadowWeight) {
+    vec3 c;
+    if (uUseShade > 0.5) {
+      // one sheet: F = light x shadow x AO with the bake values (sqrt-encoded),
+      // A = 1 - edge (alpha 0 would make the browser drop the colour of the texel)
+      vec4 sh = texture2D(uShade, vUv1);
+      c = base * sh.rgb * sh.rgb * uShadeScale + (1.0 - sh.a) * uShadeEdge;
+    } else {
+    vec3 lc = texture2D(uLight, vUv1).rgb;                                   // light RGB (0.5 = room median)
+    float lum = (lc.r + lc.g + lc.b) / 3.0;
+    lc = clamp(vec3(lum) + (lc - vec3(lum)) * uLightSat, 0.0, 1.0);          // light colour strength
+    lc += uLightHi * max(lc - 0.5, 0.0);                                     // 밝은 빛 강조: only above the room median
+    // multiply light, shadow, AO
+    c = lightBlend(base, lc);
+    c = mix(c, shadowBlend(c, aoAt(vUv1)), uShadowMix * shadowWeight * uUseShadow);   // broad light shadow
+    c += uEdgeGain * texture2D(uEdge, vUv1).r;                              // bevel edge highlight
+    }
+    vec3 n = texture2D(uNormal, t).rgb;
+    float detail = 0.5 + ((n.r * n.g) / max(n.b * 0.5, 1e-4) - 0.5) * uNormalStr;   // 0.5 on a flat normal
+    return mix(c, overlay(c, vec3(detail)), uUseNormal);                    // OVERLAY
+  }`;
+const fragment = mergeCore + /* glsl */`
+  uniform float uColorOnUv1;
+  void main() {
+    #include <logdepthbuf_fragment>
+    vec2 t = uColorOnUv1 > 0.5 ? vUv1 : (uMap * vec3(vUv0, 1.0)).xy;   // furniture low: baked sheet on UV2
+    vec3 base = bumpMix(texture2D(uColor, t).rgb * uColorFactor, t);
+    vec3 c = uBaseOnly > 0.5 ? base : merge(base, t, 1.0);
+    // space (floor / wall / ceiling) has no roughness in the export: a dielectric with
+    // uSpaceRough gives every surface a faint sheen of the room (기본 반사 slider)
+    if (uBaseOnly < 0.5) c += envSpec(base, uSpaceRough, 0.0, t, true) * uBaseRefl * shadeAt(vUv1);
+    c += (texture2D(uEmit, vUv1).rgb + texture2D(uLamp, vUv1).rgb) * uEmitGain;  // emission + ceiling lamps glow
+    gl_FragColor = vec4(c, 1.0);
+    #include <colorspace_fragment>
+  }`;
+// High mode: the uploaded PBR material itself on TEXCOORD_0 (tiling kept), same
+// light/shadow lightmap on TEXCOORD_1, HDRI reflection, opacity and emission.
+const fragmentHigh = mergeCore + /* glsl */`
+  uniform sampler2D uRome; uniform float uRough; uniform float uMetal; uniform float uHasRome;
+  uniform sampler2D uAlphaTex; uniform float uAlpha; uniform float uAlphaR; uniform float uHasAlphaTex;
+  uniform sampler2D uEmitTex; uniform vec3 uEmitColor; uniform float uEmitStrength;
+  uniform sampler2D uOpacity; uniform float uHasOpacity; uniform float uBlend; uniform float uSheet;
+  void main() {
+    #include <logdepthbuf_fragment>
+    // uSheet = 1: low alpha/reflective sheets on UV2 (colour, A = opacity, roughness/metal)
+    vec2 t = uSheet > 0.5 ? vUv1 : (uMap * vec3(vUv0, 1.0)).xy;
+    vec4 bc = texture2D(uColor, t);
+    vec3 base = uSheet > 0.5 ? bc.rgb * uColorFactor : bumpMix(bc.rgb * uColorFactor, t);
+    vec4 at = texture2D(uAlphaTex, t);
+    float alpha = uHasAlphaTex > 0.5 ? mix(at.a, at.r, uAlphaR) : uAlpha;
+    // Engine opacity baked on UV2 (ColorRamp(AP) + transmission, holes cut) is used
+    // only on blend materials; opaque ones stay 1 (tiny triangles with no texel of
+    // their own read 0 there and cut holes into rugs / blankets).
+    alpha = uSheet > 0.5 ? bc.a
+          : (uBlend > 0.5 ? (uHasOpacity > 0.5 ? texture2D(uOpacity, vUv1).r : alpha) : 1.0);
+    float blendHere = uSheet > 0.5 ? 1.0 - step(0.98, alpha) : uBlend;
+    vec3 rm = texture2D(uRome, t).rgb;
+    float rough = uHasRome > 0.5 ? rm.g : uRough;
+    float metal = uHasRome > 0.5 ? rm.b : uMetal;
+    vec3 c;
+    if (uBaseOnly > 0.5) { c = base; }
+    else {
+      vec3 diffuse = merge(base, t, 1.0 - blendHere);                     // no AO on glass / blend
+      // HDRI only: scale by the room light at this texel (the room capture already has it)
+      vec3 roomL = uEnvRoom > 0.5 ? vec3(1.0) : texture2D(uLight, vUv1).rgb * 2.0;
+      vec3 es = envSpec(base, rough, metal, t, uSheet < 0.5);
+      // Mirrors / polished metal: the reflection is what the surface shows, so the baked
+      // shadow must not black it out (a mirror read shadow ~0.1, x3 strength = black).
+      float specShade = mix(shadeAt(vUv1), 1.0, clamp(metal * (1.0 - rough * 4.0), 0.0, 1.0));
+      c = diffuse * (1.0 - metal) + es * mix(vec3(1.0), roomL, 0.5) * uSpecGain * specShade;
+      // Translucent cloth / lamp shades (rough >= 0.8, metal ~0, alpha 0.2-0.95): light from
+      // behind the surface (room capture seen through it, blurred) shines through.
+      float tmask = uBlend * step(0.8, rough) * (1.0 - step(0.1, metal)) * step(0.2, alpha) * (1.0 - step(0.95, alpha));
+      vec3 Vt = normalize(cameraPosition - vPosW);
+      c += base * envAt(-Vt, 1.0) * uTransGain * uUseTrans * tmask;
+    }
+    c += (texture2D(uEmitTex, t).rgb * uEmitColor * min(uEmitStrength, 1.0)
+          + texture2D(uLamp, vUv1).rgb) * uEmitGain;                        // material emission + ceiling lamps
+    gl_FragColor = vec4(c, alpha);
+    #include <colorspace_fragment>
+  }`;
+
+function mapMatrix(m) {
+  // Blender Mapping (POINT): v' = R(rot) * (v * scale) + loc, 2D part.
+  const mat = new THREE.Matrix3();
+  if (!m) return mat;
+  const [sx, sy] = m.scale, rz = m.rotation[2], [lx, ly] = m.location;
+  const c = Math.cos(rz), s = Math.sin(rz);
+  mat.set(c * sx, -s * sy, lx, s * sx, c * sy, ly, 0, 0, 1);
+  return mat;
+}
+
+// Built-in three materials sample glTF UVs as-is, so sheets must NOT be flipped
+// (TextureLoader flips by default; the custom shaders undo that themselves).
+// mobile + shade sheet: only the one shade sheet is downloaded (the separate sheets are
+// only for tuning on desktop, '한 장 합성' off)
+const lmTex = (p, empty = white) => (manifest.shade && LOW) ? empty : tex(p, false, false);
+// one Combined bake per tile (AgX PNG): light and shadow both read the same image
+const COMB = manifest.combined || null;
+const combTex = (prefix, tile) => tex(`${prefix}.${tile}.png`, false, false);
+function texNoFlip(path, srgb) {
+  path = lmPath(path);
+  const key = 'nf:' + path + srgb;
+  if (!cache.has(key)) {
+    const t = loader.load(path);
+    t.flipY = false;
+    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    t.channel = 1;
+    t.anisotropy = ANISO;
+    t.generateMipmaps = true;
+    t.minFilter = THREE.LinearMipmapLinearFilter;
+    cache.set(key, t);
+  }
+  return cache.get(key);
+}
+
+function lowMaterial(info) {
+  if (info.special) {
+    // low: alpha + reflective surfaces share one 512 material (RGBA albedo, roughness/metal
+    // sheet). Same shader as high so it gets the baked light / shadow too (a built-in
+    // MeshStandardMaterial had no lamps and went black under the HDRI alone).
+    return new THREE.ShaderMaterial({
+      vertexShader: vertex, fragmentShader: fragmentHigh, side: THREE.DoubleSide,
+      transparent: true, alphaTest: 0.01,
+      uniforms: {
+        ...shared,
+        uSheet: { value: 1 },
+        uColor: { value: tex(info.color, true, false) }, uNormal: { value: flatN },
+        uLight: { value: tex(info.light, false, false) }, uShadow: { value: tex(info.shadow, false, false) }, uAO: { value: white },
+        uColorFactor: { value: new THREE.Vector3(1, 1, 1) }, uMap: { value: new THREE.Matrix3() }, uEmit: { value: black },
+        uRome: { value: tex(info.rome, false, false) }, uHasRome: { value: 1 }, uRough: { value: 1 }, uMetal: { value: 0 },
+        uAlphaTex: { value: white }, uHasAlphaTex: { value: 0 }, uAlpha: { value: 1 }, uAlphaR: { value: 0 },
+        uEmitTex: { value: info.emit ? tex(info.emit, true, false) : black }, uEmitColor: { value: new THREE.Vector3(1, 1, 1) },
+        uEmitStrength: { value: 1 }, uEnv: { value: envEqui },
+        uOpacity: { value: white }, uHasOpacity: { value: 0 }, uBlend: { value: 0 },
+        uLamp: { value: info.lamp ? tex(info.lamp, true, false) : black }, uEdge: { value: black },
+        uShade: { value: white }, uUseShade: { value: 0 }, uShadeEdge: { value: 0 },
+      },
+    });
+  }
+  return new THREE.ShaderMaterial({
+    // Ceiling faces point down into the room: FrontSide culls them when seen from above.
+    vertexShader: vertex, fragmentShader: fragment, side: info.ceiling ? THREE.FrontSide : THREE.DoubleSide,
+    uniforms: {
+      ...shared,
+      uColor: { value: info.color ? tex(info.color, true, info.color_repeat !== false) : white },
+      uNormal: { value: info.normal ? tex(info.normal, false, true) : flatN },
+      uLight: { value: COMB ? combTex(COMB.space, info.tile) : lmTex(info.light || `lm/light.${info.tile}.png`) },
+      uShadow: { value: COMB ? combTex(COMB.space, info.tile) : lmTex(info.shadow || `lm/shadow.${info.tile}.png`) },
+      uAO: { value: white },
+      uShade: { value: manifest.shade ? tex(info.light ? info.light.replace('_light.', '_shade.') : `lm/shade.${info.tile}.png`, false, false) : white },
+      uShadeEdge: { value: info.light ? 0 : 1 },
+      uColorFactor: { value: new THREE.Vector3(...info.color_factor) },
+      uMap: { value: mapMatrix(info.mapping) },
+      uEmit: { value: info.emit ? tex(info.emit, true, false) : black },
+      uLamp: { value: info.lamp ? tex(info.lamp, true, false) : black },
+      uEdge: { value: info.light || COMB ? black : lmTex(`lm/edge.${info.tile}.png`, black) },   // space only
+      // Furniture low entries carry color_repeat=false: their colour is the baked
+      // sheet on UV2. (Keying this on info.high broke once low entries lost 'high'.)
+      uColorOnUv1: { value: info.color_repeat === false ? 1 : 0 },
+    },
+  });
+}
+
+function highMaterial(info) {
+  const h = info.high;
+  const m = new THREE.ShaderMaterial({
+    vertexShader: vertex, fragmentShader: fragmentHigh, side: THREE.DoubleSide,
+    transparent: h.blend, depthWrite: !h.blend,
+    uniforms: {
+      ...shared,
+      uColor: { value: h.color ? tex(h.color, true, true) : white },
+      uNormal: { value: h.normal ? tex(h.normal, false, true) : flatN },
+      uLight: { value: COMB ? combTex(COMB.furniture, info.tile) : lmTex(info.light) },
+      uShadow: { value: COMB ? combTex(COMB.furniture, info.tile) : lmTex(info.shadow) },
+      uAO: { value: white },
+      uShade: { value: manifest.shade ? tex(info.light.replace('_light.', '_shade.'), false, false) : white },
+      uShadeEdge: { value: 0 },
+      uColorFactor: { value: new THREE.Vector3(...h.color_factor) },
+      uMap: { value: mapMatrix(h.mapping) },
+      uEmit: { value: black },
+      uRome: { value: h.rome ? tex(h.rome, false, true) : white }, uHasRome: { value: h.rome ? 1 : 0 },
+      uRough: { value: h.rough }, uMetal: { value: h.metal },
+      uAlphaTex: { value: h.alpha_tex ? tex(h.alpha_tex, false, true) : white }, uHasAlphaTex: { value: h.alpha_tex ? 1 : 0 },
+      uAlpha: { value: h.alpha }, uAlphaR: { value: h.alpha_ch === 'r' ? 1 : 0 },
+      uEmitTex: { value: h.emit ? tex(h.emit, true, true) : white }, uEmitColor: { value: new THREE.Vector3(...h.emit_color) },
+      uEmitStrength: { value: h.emit_strength }, uEnv: { value: envEqui },
+      // combined mode: opacity from the Combined bake's alpha sheet (old 1024 sheets do not fit)
+      uOpacity: { value: COMB ? (COMB.alpha ? combTex(COMB.alpha, info.tile) : white) : (info.opacity ? tex(info.opacity, false, false) : white) },
+      uHasOpacity: { value: COMB ? (COMB.alpha ? 1 : 0) : (info.opacity ? 1 : 0) },
+      uBlend: { value: h.blend ? 1 : 0 }, uSheet: { value: 0 },
+      uLamp: { value: info.lamp && !COMB ? tex(info.lamp, true, false) : black }, uEdge: { value: black },
+    },
+    alphaTest: 0.02,
+  });
+  // flat mirror / polished metal: planar reflection or its own cube capture (below).
+  // Opaque only: metal 1 / rough 0 WITH alpha is the engine's glass (shower booth 'G',
+  // alpha 0.1), which must stay see-through, not turn into a mirror.
+  m.userData.mirror = h.metal > 0.9 && h.rough < 0.1 && !h.blend && h.alpha >= 0.9;
+  if (h.rome && !h.blend) romeChecks.push(new Promise(res => {
+    // mirrors keep metal / roughness in the ROME texture (G rough, B metal), not in constants
+    const img = new Image();
+    img.onload = () => {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 16;
+      const g = cv.getContext('2d'); g.drawImage(img, 0, 0, 16, 16);
+      const d = g.getImageData(0, 0, 16, 16).data; let rs = 0, ms = 0;
+      for (let i = 0; i < d.length; i += 4) { rs += d[i + 1]; ms += d[i + 2]; }
+      const n = d.length / 4;
+      if (ms / n > 0.85 * 255 && rs / n < 0.12 * 255) m.userData.mirror = true;
+      res();
+    };
+    img.onerror = () => res();
+    img.src = (KTX && DELIV.kinds[h.rome]) ? h.rome.replace(/\.[^./]+$/, '_p.png') : h.rome;   // average only: the preview is enough
+  }));
+  return m;
+}
+const romeChecks = [];
+
+const $ = id => document.getElementById(id);
+async function addModel(model, list) {
+  const byName = new Map(list.map(m => [m.name, m]));
+  const gltf = await gltfLoader().loadAsync(model);
+  let count = 0, tris = 0;
+  gltf.scene.traverse(o => {
+    if (!o.isMesh) return;
+    const info = byName.get(o.name) || byName.get(o.parent && o.parent.name);
+    if (!info) return;
+    if (!o.geometry.attributes.uv1) { console.warn('no lightmap UV', o.name); return; }
+    o.material = info.opacity ? highMaterial(info) : lowMaterial(info);
+    count++; tris += o.geometry.index ? o.geometry.index.count / 3 : 0;
+  });
+  scene.add(gltf.scene);
+  gltf.scene.updateMatrixWorld(true);
+  splitForCulling(gltf.scene);
+  return { count, tris, root: gltf.scene };
+}
+
+// Frustum culling only skips a mesh whose WHOLE bounds are off screen. The export makes
+// one mesh per (material, lightmap tile), spread over the whole flat, so nearly every
+// mesh was always "on screen". Meshes larger than CHUNK are split into CHUNK-sized
+// cells (same vertex buffers, one index range per cell): cells behind the camera or in
+// other rooms are skipped. Small cells far away are hidden (cullFar in the loop).
+const CHUNK = 2.5;
+const cullList = [];
+function splitForCulling(root) {
+  const meshes = [];
+  root.traverse(o => { if (o.isMesh && o.geometry.index) meshes.push(o); });
+  for (const o of meshes) {
+    const g = o.geometry;
+    g.computeBoundingSphere();
+    const wr = g.boundingSphere.radius * o.matrixWorld.getMaxScaleOnAxis();
+    if (wr <= CHUNK) { cullList.push(o); continue; }
+    const pos = g.attributes.position, idx = g.index.array, m = o.matrixWorld;
+    const cells = new Map(), v = new THREE.Vector3();
+    for (let t = 0; t < idx.length; t += 3) {
+      v.set(0, 0, 0);
+      for (let k = 0; k < 3; k++) v.x += pos.getX(idx[t + k]), v.y += pos.getY(idx[t + k]), v.z += pos.getZ(idx[t + k]);
+      v.multiplyScalar(1 / 3).applyMatrix4(m);
+      const key = Math.floor(v.x / CHUNK) + ',' + Math.floor(v.y / CHUNK) + ',' + Math.floor(v.z / CHUNK);
+      let a = cells.get(key); if (!a) cells.set(key, a = []);
+      a.push(idx[t], idx[t + 1], idx[t + 2]);
+    }
+    if (cells.size < 2) { cullList.push(o); continue; }
+    for (const tri of cells.values()) {
+      const sub = new THREE.BufferGeometry();
+      for (const name in g.attributes) sub.setAttribute(name, g.attributes[name]);   // shared buffers
+      sub.setIndex(new THREE.BufferAttribute(new Uint32Array(tri), 1));
+      const box = new THREE.Box3(), p = new THREE.Vector3();
+      for (let i = 0; i < tri.length; i++) box.expandByPoint(p.fromBufferAttribute(pos, tri[i]));
+      sub.boundingBox = box;
+      sub.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
+      const c = new THREE.Mesh(sub, o.material);
+      c.name = o.name; c.matrix.copy(o.matrix); c.matrixAutoUpdate = false;
+      c.renderOrder = o.renderOrder;
+      o.parent.add(c);
+      cullList.push(c);
+    }
+    o.parent.remove(o);
+  }
+}
+const sp = await addModel(manifest.model, manifest.meshes);
+let fu = null, fh = null, fl = null;
+// low (one baked sheet per piece) is dropped; furniture = high (original mesh + materials).
+const furnModel = qs.get('glb') || (DELIV ? (LOW ? DELIV.mobile_model : DELIV.high_model) : manifest.furniture_high && manifest.furniture_high.model);
+if (manifest.furniture_high) fh = await addModel(furnModel, manifest.furniture_high.meshes);
+// high: the original (not decimated) meshes with their uploaded materials, loaded on demand.
+async function loadHigh() {
+  if (!fh && manifest.furniture_high) {
+    $('stat').textContent += '\nhigh 불러오는 중...';
+    fh = await addModel(qs.get('glb') || manifest.furniture_high.model, manifest.furniture_high.meshes);
+    $('stat').textContent += `\nhigh: 메시 ${fh.count}개, 삼각형 ${fh.tris}개`;
+  }
+  return fh;
+}
+if (manifest.filters) {
+  const g = await gltfLoader().loadAsync(manifest.filters.model);
+  const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide });
+  g.scene.traverse(o => { if (o.isMesh) o.material = m; });
+  scene.add(g.scene);
+  fl = g.scene;
+}
+$('stat').textContent =
+  `공간: 메시 ${sp.count}개, 삼각형 ${sp.tris}개\n` +
+  (fh ? `가구(원본 PBR + 라이트맵): 메시 ${fh.count}개, 삼각형 ${fh.tris}개\n` : '') +
+  (fl ? `벽 틈 띠: ${manifest.filters.count}개\n` : '') + `반사: 방 캡처(현재 위치)${manifest.env ? ' + 창밖 장면 HDRI' : ''}`;
+let showHigh = true;
+const syncFurn = () => {
+  const on = $('useFurn').checked;
+  if (fu) fu.root.visible = on && !showHigh;
+  if (fh) fh.root.visible = on && showHigh;
+};
+$('useFurn').onchange = syncFurn;
+if (fl) $('useFilters').onchange = e => { fl.visible = e.target.checked; };
+$('furnHigh').onchange = async e => {
+  showHigh = e.target.checked;
+  if (showHigh) await loadHigh();
+  syncFurn();
+};
+
+$('ovFactor').value = shared.uOverlay.value; $('ovVal').textContent = shared.uOverlay.value.toFixed(2);
+for (const [id, key] of [['useLight', 'uUseLight'], ['useShadow', 'uUseShadow'], ['useNormal', 'uUseNormal'], ['baseOnly', 'uBaseOnly'], ['useCurve', 'uUseCurve']])
+  $(id).onchange = e => { shared[key].value = e.target.checked ? 1 : 0; };
+
+$('lightMode').onchange = e => { shared.uLightMode.value = +e.target.value; };
+$('shadowMode').onchange = e => { shared.uShadowMode.value = +e.target.value; };
+const slider = (id, outId, key, digits, apply) => {
+  $(id).oninput = e => {
+    const v = +e.target.value;
+    $(outId).textContent = v.toFixed(digits);
+    if (key) shared[key].value = v;
+    if (apply) apply(v);
+  };
+};
+slider('ovFactor', 'ovVal', 'uOverlay', 2);
+slider('lightSat', 'satVal', 'uLightSat', 2);
+slider('shadowStr', 'shStrVal', 'uShadowStr', 2);
+slider('specGain', 'specVal', 'uSpecGain', 2);
+slider('baseRefl', 'baseReflVal', 'uBaseRefl', 2);
+slider('spaceRough', 'spaceRoughVal', 'uSpaceRough', 2);
+slider('lightHi', 'lightHiVal', 'uLightHi', 2);
+slider('bumpStr', 'bumpStrVal', 'uBumpStr', 2);
+$('useBump').onchange = e => { shared.uUseBump.value = e.target.checked ? 1 : 0; };
+slider('roughGain', 'roughGainVal', 'uRoughGain', 2);
+slider('normalStr', 'normalStrVal', 'uNormalStr', 2);
+slider('transGain', 'transGainVal', 'uTransGain', 2);
+$('useTrans').onchange = e => { shared.uUseTrans.value = e.target.checked ? 1 : 0; };
+slider('shadowMix', 'shMixVal', 'uShadowMix', 2);
+slider('edgeGain', 'edgeVal', 'uEdgeGain', 2);
+slider('emitGain', 'emitVal', 'uEmitGain', 1, v => scene.traverse(o => {
+  if (o.isMesh && o.material && o.material.isMeshStandardMaterial) o.material.emissiveIntensity = v;
+}));
+
+// Bloom: HDR render target, bright parts (emission over the threshold) glow.
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+// threshold 1.4: white surfaces lit by the add pass reach ~1.2 and must not glow;
+// emission (x 발광 세기 2) sits well above it.
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.45, 0.4, 3.0);
+composer.addPass(bloom);
+
+// Blender view transform (Standard / AgX + looks / Filmic) as a 3D LUT baked from Blender's own
+// OCIO config (view_lut.py). Replaces OutputPass: scene linear -> exposure -> LUT -> display sRGB.
+const lutInfo = await (await fetch('lut/luts.json')).json();
+const lutCache = {};
+async function loadLut(file) {
+  if (!lutCache[file]) {
+    const n = lutInfo.size;
+    const data = new Uint8Array(await (await fetch(file)).arrayBuffer());
+    const t = new THREE.Data3DTexture(data, n, n, n);
+    t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
+    t.minFilter = t.magFilter = THREE.LinearFilter;
+    t.wrapS = t.wrapT = t.wrapR = THREE.ClampToEdgeWrapping;
+    t.unpackAlignment = 1; t.needsUpdate = true;
+    lutCache[file] = t;
+  }
+  return lutCache[file];
+}
+const viewPass = new ShaderPass({
+  uniforms: {
+    tDiffuse: { value: null }, uLut: { value: null }, uExposure: { value: 0 },
+    uEvMin: { value: lutInfo.ev_min }, uEvMax: { value: lutInfo.ev_max }, uSize: { value: lutInfo.size },
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */`
+    precision highp sampler3D;
+    uniform sampler2D tDiffuse; uniform sampler3D uLut;
+    uniform float uExposure; uniform float uEvMin; uniform float uEvMax; uniform float uSize;
+    varying vec2 vUv;
+    void main() {
+      vec4 c = texture2D(tDiffuse, vUv);
+      vec3 l = max(c.rgb, 0.0) * exp2(uExposure);                       // Blender view exposure
+      vec3 s = clamp((log2(max(l, exp2(uEvMin))) - uEvMin) / (uEvMax - uEvMin), 0.0, 1.0);
+      s = s * ((uSize - 1.0) / uSize) + 0.5 / uSize;                     // texel centres
+      gl_FragColor = vec4(texture(uLut, s).rgb, 1.0);
+    }`,
+});
+composer.addPass(viewPass);
+// default = test.blend Scene view (AgX, look Base Contrast = plain AgX)
+const sel = $('viewLut');
+lutInfo.luts.forEach((l, i) => sel.add(new Option(l.label, i)));
+sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - High Contrast')));
+const applyLut = async () => { viewPass.uniforms.uLut.value = await loadLut(lutInfo.luts[+sel.value].file); };
+await applyLut();
+sel.onchange = applyLut;
+slider('viewExp', 'expVal', null, 2, v => { viewPass.uniforms.uExposure.value = v; });
+$('useBloom').onchange = e => { bloom.enabled = e.target.checked; };
+slider('bloomStr', 'bloomVal', null, 2, v => { bloom.strength = v; });
+slider('bloomThr', 'thrVal', null, 2, v => { bloom.threshold = v; });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+let cubeIdx = 0, lastCap = null;
+function captureRoom() {   // old camera-position capture (반사 소스 '현재 위치'), kept for comparison
+  const dst = cubeRTs[cubeIdx];
+  shared.uEnvCube.value = cubeRTs[1 - cubeIdx].texture;
+  cubeCam.renderTarget = dst;
+  cubeCam.position.copy(camera.position);
+  capturing = true; cubeCam.update(renderer, scene); capturing = false;
+  shared.uEnvCube.value = dst.texture;
+  cubeIdx = 1 - cubeIdx;
+  lastCap = camera.position.clone();
+}
+// Room probes. The camera-position capture was looked up by direction only, so a wall
+// reflected whatever lay in that direction FROM THE CAMERA: furniture of another room
+// showed through the opposite wall. Now: one cube per room, captured at the room centre
+// (it sees that room's own walls), looked up with box projection against the room box.
+// Rooms = connected floor patches of the space mesh (shared vertices).
+let capturing = false;
+const probes = [];
+function buildProbes() {
+  const tris = [];   // [cx, cz, ax, az, bx, bz, ...] floor triangles world xz
+  const keyOf = v => Math.round(v.x * 50) + ',' + Math.round(v.z * 50);
+  const parent = new Map();
+  const find = k => { while (parent.get(k) !== k) { parent.set(k, parent.get(parent.get(k))); k = parent.get(k); } return k; };
+  const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent.set(a, b); };
+  let ceil = 0;
+  sp.root.traverse(o => {
+    if (!o.isMesh) return;
+    const g = o.geometry, pos = g.attributes.position, idx = g.index ? g.index.array : null, m = o.matrixWorld;
+    const n = idx ? idx.length : pos.count;
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    for (let t = 0; t < n; t += 3) {
+      a.fromBufferAttribute(pos, idx ? idx[t] : t).applyMatrix4(m);
+      b.fromBufferAttribute(pos, idx ? idx[t + 1] : t + 1).applyMatrix4(m);
+      c.fromBufferAttribute(pos, idx ? idx[t + 2] : t + 2).applyMatrix4(m);
+      ceil = Math.max(ceil, a.y, b.y, c.y);
+      const nn = new THREE.Vector3().crossVectors(b.clone().sub(a), c.clone().sub(a)).normalize();
+      if (Math.abs(nn.y) < 0.9 || Math.max(a.y, b.y, c.y) > 0.2) continue;   // floor only
+      const ks = [keyOf(a), keyOf(b), keyOf(c)];
+      for (const k of ks) if (!parent.has(k)) parent.set(k, k);
+      union(ks[0], ks[1]); union(ks[1], ks[2]);
+      tris.push([ks[0], a.clone(), b.clone(), c.clone()]);
+    }
+  });
+  const rooms = new Map();
+  for (const [k, a, b, c] of tris) {
+    const r = find(k);
+    let box = rooms.get(r); if (!box) rooms.set(r, box = new THREE.Box3());
+    box.expandByPoint(a); box.expandByPoint(b); box.expandByPoint(c);
+  }
+  const height = Math.min(ceil, 4.0);
+  for (const box of rooms.values()) {
+    const s = box.getSize(new THREE.Vector3());
+    if (s.x < 0.6 || s.z < 0.6) continue;                       // thresholds / strips
+    box.min.y = 0; box.max.y = height;
+    const rt = new THREE.WebGLCubeRenderTarget(LOW ? 128 : 256, {
+      type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+    probes.push({ box, pos: box.getCenter(new THREE.Vector3()).setY(Math.min(1.4, height / 2)), rt });
+  }
+  const cc = new THREE.CubeCamera(0.05, 150, probes.length ? probes[0].rt : cubeRTs[0]);
+  for (const p of probes) { cc.renderTarget = p.rt; cc.position.copy(p.pos); capturing = true; cc.update(renderer, scene); capturing = false; }
+  // each mesh / cell gets the probe of the room its centre lies in (else the nearest)
+  const c = new THREE.Vector3();
+  scene.traverse(o => {
+    if (!o.isMesh || !o.material || !o.material.uniforms || !o.material.uniforms.uUseBox) return;
+    if (o.material.userData.ownProbe) return;                   // mirror cube capture
+    if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+    c.copy(o.geometry.boundingSphere.center).applyMatrix4(o.matrixWorld);
+    let best = null, bd = Infinity;
+    for (const p of probes) {
+      const d = p.box.containsPoint(c) ? 0 : p.box.distanceToPoint(c);
+      if (d < bd) { bd = d; best = p; }
+    }
+    if (!best) return;
+    o.onBeforeRender = (r, s, cam, g, mat) => {
+      const u = mat.uniforms;
+      const on = !capturing && shared.uEnvRoom.value > 1.5;      // 2 = room probes
+      // while a probe is captured, nothing may sample a probe (render-target feedback)
+      u.uEnvCube.value = (on ? best.rt : cubeRTs[1 - cubeIdx]).texture;
+      u.uUseBox.value = on ? 1 : 0;
+      u.uProbePos.value = best.pos; u.uBoxMin.value = best.box.min; u.uBoxMax.value = best.box.max;
+      mat.uniformsNeedUpdate = true;
+    };
+  });
+  return probes.length;
+}
+captureRoom(); captureRoom();   // second pass: reflections inside the capture see the first
+// Mirrors: the camera-position capture shows the room as seen from the viewer, so a mirror
+// in another spot reflected the wrong place (or the dark side of a wall) and read black.
+// Each mirror mesh gets one static cube capture taken just in front of its own surface
+// (the mirror hidden meanwhile), so it shows the objects facing it.
+const mirrorCaps = [];
+await Promise.all(romeChecks);
+if (fh) fh.root.traverse(o => {
+  if (!o.isMesh || !o.material.userData.mirror) return;
+  const box = new THREE.Box3().setFromObject(o);
+  const n = new THREE.Vector3(), nm = new THREE.Matrix3().getNormalMatrix(o.matrixWorld), a = o.geometry.attributes.normal;
+  for (let i = 0; i < a.count; i += Math.max(1, a.count >> 6)) n.add(new THREE.Vector3(a.getX(i), a.getY(i), a.getZ(i)).applyMatrix3(nm));
+  const size = box.getSize(new THREE.Vector3());
+  mirrorCaps.push({ o, c: box.getCenter(new THREE.Vector3()), n: n.normalize(), area: size.x * size.y + size.y * size.z + size.x * size.z });
+});
+mirrorCaps.sort((p, q) => q.area - p.area);
+// Flat mirrors reflect the real objects in front of them: a planar reflection (three.js
+// Reflector = the scene rendered again from the mirrored camera, only while the mirror is
+// on screen and near). The cube capture below stays for curved / non-flat mirror pieces.
+const reflectors = [];
+function planarMirror(o) {
+  const g = o.geometry, pos = g.attributes.position, idx = g.index.array, m = o.matrixWorld;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const tris = [], N = new THREE.Vector3();
+  let total = 0;
+  for (let t = 0; t < idx.length; t += 3) {
+    a.fromBufferAttribute(pos, idx[t]).applyMatrix4(m); b.fromBufferAttribute(pos, idx[t + 1]).applyMatrix4(m);
+    c.fromBufferAttribute(pos, idx[t + 2]).applyMatrix4(m);
+    const n = new THREE.Vector3().crossVectors(b.clone().sub(a), c.clone().sub(a));
+    const ar = n.length() / 2; if (ar <= 0) continue;
+    total += ar; tris.push([a.clone(), b.clone(), c.clone(), n.normalize(), ar]);
+  }
+  // dominant plane: group triangles by (normal, plane offset) and take the largest area
+  if (!tris.length) return null;
+  const groups = new Map();
+  for (const tr of tris) {
+    const n = tr[3].clone(); if (n.x + n.y * 1e-3 + n.z * 1e-6 < 0) n.negate();
+    const key = [n.x, n.y, n.z].map(v => Math.round(v * 20)).join(',') + ',' + Math.round(tr[0].dot(n) * 100);
+    const gk = groups.get(key) || { n, area: 0, list: [] };
+    gk.area += tr[4]; gk.list.push(tr); groups.set(key, gk);
+  }
+  const best = [...groups.values()].sort((p, q) => q.area - p.area)[0];
+  N.copy(best.n);
+  const pts = []; const flat = best.area;
+  for (const [p0, p1, p2] of best.list) pts.push(p0, p1, p2);
+  if (flat < 0.04) return null;                                  // glass under 20 x 20 cm: keep the cube capture
+  // face the room: the side the camera-room capture point is on (box centre - plane)
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), N);
+  const inv = q.clone().invert(), lo = new THREE.Vector3(Infinity, Infinity, Infinity), hi = lo.clone().negate();
+  for (const p of pts) { const l = p.clone().applyQuaternion(inv); lo.min(l); hi.max(l); }
+  const w = hi.x - lo.x, h = hi.y - lo.y;
+  const centre = new THREE.Vector3((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z).applyQuaternion(q);
+  const px = Math.min(LOW ? 512 : 1024, Math.round(innerWidth * renderer.getPixelRatio()));
+  const r = new Reflector(new THREE.PlaneGeometry(w, h), { textureWidth: px, textureHeight: Math.round(px * h / w), clipBias: 0.003 });
+  r.position.copy(centre); r.quaternion.copy(q);
+  // Reflector shows its +Z side: flip toward the open side (ray test against the scene)
+  const rc = new THREE.Raycaster(centre.clone().addScaledVector(N, 0.02), N, 0, 1.0);
+  if (rc.intersectObjects(scene.children, true).some(h => h.object !== o)) r.rotateY(Math.PI);
+  r.position.addScaledVector(new THREE.Vector3(0, 0, 1).applyQuaternion(r.quaternion), 0.002);
+  scene.add(r);
+  reflectors.push(r);
+  return r;
+}
+for (const mc of mirrorCaps.slice(0, 12)) {
+  if (planarMirror(mc.o)) continue;
+  const rt = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+  const cc = new THREE.CubeCamera(0.02, 150, rt);
+  cc.position.copy(mc.c).addScaledVector(mc.n, mc.n.lengthSq() > 0.5 ? 0.05 : 0);
+  mc.o.visible = false;
+  cc.update(renderer, scene);
+  mc.o.visible = true;
+  mc.o.material.uniforms.uEnvCube = { value: rt.texture };
+  mc.o.material.uniforms.uEnvRoom = { value: 1 };
+  mc.o.material.uniforms.uUseBox = { value: 0 };
+  mc.o.material.userData.ownProbe = true;
+}
+shared.uEnvRoom.value = 2;
+const nProbes = buildProbes();
+window.__mirrors = mirrorCaps.map(m => [m.o.name, +m.area.toFixed(3)]);
+window.__reflectors = reflectors;
+if (LOW) { bloom.enabled = false; $('useBloom').checked = false; }
+// distance culling for small cells + planar mirrors (re-render cost) and a perf readout
+const MAX_SMALL = LOW ? 7 : 14, MAX_MIRROR = LOW ? 4 : 8;
+const _v = new THREE.Vector3();
+let frame = 0, lastT = performance.now(), fps = 0;
+function cullFar() {
+  for (const o of cullList) {
+    const s = o.geometry.boundingSphere; if (!s) continue;
+    const r = s.radius * o.matrixWorld.getMaxScaleOnAxis();
+    if (r > 0.4) { o.visible = true; continue; }
+    _v.copy(s.center).applyMatrix4(o.matrixWorld);
+    o.visible = camera.position.distanceTo(_v) < MAX_SMALL + r * 20;
+  }
+  for (const r of reflectors) r.visible = camera.position.distanceTo(r.position) < MAX_MIRROR;
+}
+controls.addEventListener('end', () => {
+  if (shared.uEnvRoom.value === 1 && (!lastCap || camera.position.distanceTo(lastCap) > 1.0)) captureRoom();
+});
+window.__capture = () => { if (shared.uEnvRoom.value === 1) captureRoom(); };
+window.__probes = probes;
+$('envSrc').onchange = e => { shared.uEnvRoom.value = +e.target.value; if (shared.uEnvRoom.value === 1) captureRoom(); };
+$('useShade').checked = !!manifest.shade; $('useShade').disabled = !manifest.shade || (LOW && !!manifest.shade);
+$('useShade').onchange = e => { shared.uUseShade.value = e.target.checked ? 1 : 0; };
+$('useNormalSpec').onchange = e => { shared.uNormalSpec.value = e.target.checked ? 1 : 0; };
+// Combined check mode: only the combined images (light + shadow) are on; every other
+// effect starts off and can be switched back on from the panel to compare.
+// The PNGs already carry AgX High Contrast, so the view starts at Standard (no second AgX).
+if (COMB) {
+  for (const id of ['useNormalSpec', 'useTrans', 'useBloom', 'useNormal', 'useBump', 'useFilters']) {
+    const el = $(id); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); }
+  }
+  for (const [id, v] of [['edgeGain', 0], ['specGain', 0], ['baseRefl', 0], ['emitGain', 0]]) {
+    $(id).value = v; $(id).dispatchEvent(new Event('input'));
+  }
+  sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'Standard')));
+  await applyLut();
+}
+if (KTX) {
+  const t0 = performance.now();
+  upgradeTextures((d, n) => { $('perf').dataset.tex = `텍스처 KTX2 ${d}/${n}`; })
+    .then(() => { $('perf').dataset.tex = `텍스처 KTX2 완료 ${((performance.now() - t0) / 1000).toFixed(1)}초`; captureRoomsAgain(); });
+}
+function captureRoomsAgain() {   // probes again with the full textures
+  const cc = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
+  for (const p of probes) { cc.renderTarget = p.rt; cc.position.copy(p.pos); capturing = true; cc.update(renderer, scene); capturing = false; }
+}
+renderer.setAnimationLoop(() => {
+  controls.update();
+  if ((frame++ % 15) === 0) cullFar();
+  renderer.info.reset();
+  composer.render();   // always through the view transform pass; bloom toggles bloom.enabled
+  if (frame % 30 === 0) {
+    const now = performance.now(); fps = 30000 / (now - lastT); lastT = now;
+    const i = renderer.info.render;
+    $('perf').textContent = `${LOW ? '모바일 모드 · ' : ''}${fps.toFixed(0)} fps · draw ${i.calls} · 삼각형 ${(i.triangles / 1e6).toFixed(2)}M`
+      + ($('perf').dataset.tex ? ` · ${$('perf').dataset.tex}` : '');
+  }
+});
+</script>
+</body>
+</html>

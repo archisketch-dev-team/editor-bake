@@ -22,3 +22,42 @@
 ## 현재 상태
 
 로컬 테스트 단계. bake 코드는 render-package-fast `feat/bake-high-low` 브랜치에서 작업 중이다.
+
+## 공간·가구 라이트맵 bake (로컬 작업본, 2026-11-17)
+
+공간과 가구 전체를 흰 재질로 바꿔 Cycles Combined bake 한 번으로 조명·그림자를 굽고, three.js 뷰어에서 확인하는 파이프라인이다. 로컬 테스트 코드 그대로 올린 것이라 경로가 작업 PC 기준으로 고정돼 있다.
+
+### 폴더
+
+- `pipeline/`: bake 단계 스크립트와 실행용 셸 스크립트
+- `qa/`: 결과 비교·검증 스크립트 (이전 결과 대비 이미지 차이, GLB 삼각형 비교, 침대 하부 probe)
+- `web/index.html`: 확인용 뷰어 (`?lm=2k`, `?glb=<file>`, `?ktx=0`)
+- `web/plannertest/`: Planner GLTFLoader의 `uv1`·Meshopt 확인 페이지
+
+### 단계
+
+| 단계 | 스크립트 | 비고 |
+|---|---|---|
+| 공간 unwrap/prebake | `space_all.sh` → `space_lm.py`, `space_post.py` | |
+| 가구 unwrap (모델별 캐시 `mc3`) | `mc_test.sh` → `furn_lm.py unwrap` | 형상+UV1 키로 모델 단위 UV2 캐시, cold 428초 / warm 71초 |
+| 아틀라스 재배치 | `lm_repack.py` | UV2 섬을 다시 펴지 않고 4096 타일에 배치, 16초 |
+| bake 준비 | `furn_lm.py bake` (`LM_PREBAKE_ONLY=1`), `white_materials.py`, `normals_fix.py`, `space_repack.py` | 101초 |
+| Combined bake | `combined_run.sh` → `combined_setup.py`, `orient_probe.py`, `orient_parts.py` | 방향 probe + bake 128spp + alpha, 566초 (bake 427초) |
+| 빈 texel 채우기 | `combined_post.py` | push-pull, 59초 |
+| denoise·PNG | `dn_png.ps1` → `gpu_dn_win.py`, `exr_to_agx_png.py` | Windows Blender |
+| 웹 GLB | `furn_web.py` | numpy 재질 분리, 44초 |
+| 웹 압축 | `web_opt.py`, `lm_compress.py` | meshopt + KTX2, 56초 |
+
+`chain_mc.sh`가 재배치부터 채우기까지, `web4k2.sh`가 GLB와 압축을 이어서 실행한다.
+
+### 외부 의존 (이 저장소에 없음)
+
+- Blender 5.2.1 (WSL `/home/archi/blender/blender-5.2.1-linux-x64`, Windows `Blender 5.2`)
+- SimpleBake, UVPackmaster 4 애드온
+- `furn_lm.py`의 `policy` 모듈: render-package-fast `feat/bake-high-low` 브랜치의 `modeling/bake`
+- 입력 장면(`test.blend`)과 결과물(blend, EXR, GLB, KTX2)은 용량 때문에 올리지 않았다.
+
+### 알려진 제약
+
+- 스크립트 안의 경로(`/mnt/c/Users/archi/.kiro/crew/scratch`, `/mnt/d/bake-20261110` 등)가 작업 PC 기준이다.
+- 운영 서버·큐 연동은 없다. 비동기 GLB(`preview_ready` / `baked_ready` / `optimized_ready`)와 GPU 병렬 bake는 아직 설계 전이다.

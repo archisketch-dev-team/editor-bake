@@ -1,0 +1,263 @@
+"""White pre-bake blend -> one Combined bake (no separate light / shadow / AO passes).
+
+Adds one UDIM float image per bake object, an Image Texture node (UV 'SimpleBake',
+not linked to the shader, active) in each of its materials, and Bake settings, so
+Render > Bake in the UI writes the whole lightmap into that image.
+Run: blender -b --python combined_setup.py -- <in.blend> <out.blend> <object> <tile_px> [bake_dir]
+With bake_dir the bake also runs and the image is saved there as <object>_combined.<UDIM>.exr
+(the saved blend stays unbaked).
+"""
+import os, sys, time
+import bpy
+import numpy as np
+
+args = sys.argv[sys.argv.index('--') + 1:]
+src, dst, obj_name, tile_px = args[:4]
+tile_px = int(tile_px)
+bake_dir = args[4] if len(args) > 4 else None
+UV = 'SimpleBake'
+
+bpy.ops.wm.open_mainfile(filepath=src)
+scene = bpy.data.scenes['Scene']
+bpy.context.window.scene = scene
+obj = scene.objects[obj_name]
+me = obj.data
+if os.environ.get('LM_NO_SOLVER') == '1':
+    # the render engine's zfighting_solver (Solidify) off on every object: single-sided faces
+    n_off = 0
+    for o in bpy.data.objects:
+        for m in getattr(o, 'modifiers', []):
+            if m.type == 'SOLIDIFY' and 'zfighting' in m.name:
+                m.show_render = m.show_viewport = False
+                n_off += 1
+    print('SOLVER_OFF', n_off, flush=True)
+
+# UDIM tiles that the SimpleBake UV actually uses.
+uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+me.uv_layers[UV].data.foreach_get('uv', uv)
+uv = uv.reshape(-1, 2)
+tiles = sorted(set((1001 + np.floor(uv[:, 0]).astype(int) + 10 * np.floor(uv[:, 1]).astype(int)).tolist()))
+
+img_name = f'{obj_name}_combined'
+old = bpy.data.images.get(img_name)
+if old:
+    bpy.data.images.remove(old)
+img = bpy.data.images.new(img_name, tile_px, tile_px, alpha=False, float_buffer=True, tiled=True)
+img.tiles[0].number = tiles[0]
+for t in tiles[1:]:
+    img.tiles.new(tile_number=t)
+for t in img.tiles:  # new UDIM tiles have no pixel buffer until filled
+    img.tiles.active = t
+    with bpy.context.temp_override(edit_image=img):
+        bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=tile_px, height=tile_px, float=True, alpha=False)
+img.file_format = 'OPEN_EXR'
+# The file has auto-pack on and a UDIM image packs only from files: write the blank
+# tiles next to the output blend first, then pack them.
+blank_dir = os.path.join(os.path.dirname(os.path.abspath(dst)), 'bake_blank')
+os.makedirs(blank_dir, exist_ok=True)
+img.filepath_raw = os.path.join(blank_dir, f'{img_name}.<UDIM>.exr')
+img.save()
+img.pack()
+img.filepath_raw = f'//bake/{img_name}.<UDIM>.exr'
+
+# One Image Texture node per material of the bake object, active, unlinked from the shader.
+mats = []
+for slot in obj.material_slots:
+    m = slot.material
+    if m is None or not m.use_nodes:
+        raise RuntimeError(f'slot without node material on {obj_name}: {slot.name!r}')
+    if m in mats:
+        continue
+    mats.append(m)
+    tree = m.node_tree
+    for n in [n for n in tree.nodes if n.name in ('BAKE_TARGET', 'BAKE_TARGET_UV')]:
+        tree.nodes.remove(n)
+    out = next(n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output)
+    uvn = tree.nodes.new('ShaderNodeUVMap')
+    uvn.name = uvn.label = 'BAKE_TARGET_UV'
+    uvn.uv_map = UV
+    tex = tree.nodes.new('ShaderNodeTexImage')
+    tex.name = tex.label = 'BAKE_TARGET'
+    tex.image = img
+    tex.interpolation = 'Linear'
+    uvn.location = (out.location.x - 500, out.location.y - 350)
+    tex.location = (out.location.x - 300, out.location.y - 350)
+    tree.links.new(uvn.outputs['UV'], tex.inputs['Vector'])
+    for n in tree.nodes:
+        n.select = False
+    tex.select = True
+    tree.nodes.active = tex
+
+me.uv_layers.active = me.uv_layers[UV]  # bake writes through the active UV map
+
+# Combined bake: diffuse + transmission + emission, direct + indirect, no glossy
+# (a white rough-0.5 glossy lobe seen along the normal is not part of a lightmap).
+scene.render.engine = 'CYCLES'
+if os.environ.get('LM_SAMPLES'):
+    scene.cycles.samples = int(os.environ['LM_SAMPLES'])
+scene.cycles.bake_type = 'COMBINED'
+if hasattr(scene.cycles, 'use_guiding'):
+    # 'Error preprocessing guiding passes' in the 4096 x 3 tile bake left whole tiles at 0.
+    # The render denoiser's guiding passes (albedo / normal) are not needed: the bake is
+    # denoised afterwards (gpu_dn_win.py); path guiding is off too.
+    scene.cycles.use_guiding = False
+    scene.cycles.use_surface_guiding = False
+    scene.cycles.use_volume_guiding = False
+scene.cycles.use_denoising = False
+# The bake stage's render time limit (furn_lm TIME_LIMIT, 10 s) came along in the saved
+# scene and cut the 4096 bake short: 40 % of the faces read 0 (salt-and-pepper texels).
+scene.cycles.time_limit = 0
+scene.cycles.use_adaptive_sampling = False
+b = scene.render.bake
+b.target = 'IMAGE_TEXTURES'
+b.use_selected_to_active = False
+b.use_clear = True
+b.margin = 16
+b.margin_type = 'ADJACENT_FACES'
+b.use_pass_direct = b.use_pass_indirect = True
+b.use_pass_diffuse = b.use_pass_transmission = b.use_pass_emit = True
+b.use_pass_glossy = False
+
+vl = bpy.context.view_layer
+for o in scene.objects:
+    o.select_set(False)
+obj.hide_set(False)
+obj.hide_select = False
+obj.select_set(True)
+vl.objects.active = obj
+
+
+def use_gpu():
+    prefs = bpy.context.preferences.addons['cycles'].preferences
+    prefs.compute_device_type = 'CUDA'  # local OptiX fails on this driver (error 7804)
+    prefs.get_devices()
+    for d in prefs.devices:
+        d.use = d.type == 'CUDA'
+    scene.cycles.device = 'GPU'
+
+
+if os.environ.get('LM_ORIENT') == '1':
+    # root fix: reverse inside-out regions (cheap two-sided probe), then bake one side only
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import orient_probe
+    use_gpu()
+    _, oinfo = orient_probe.probe_and_orient(obj, scene, UV, mats, tiles)
+    print('ORIENT', oinfo, flush=True)
+    for o in scene.objects:
+        o.select_set(False)
+    obj.select_set(True)
+    vl.objects.active = obj
+    me = obj.data
+    me.uv_layers.active = me.uv_layers[UV]
+
+bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
+print('SETUP', dst, obj_name, 'materials', len(mats), 'tiles', tiles, 'tile_px', tile_px,
+      'samples', scene.cycles.samples, flush=True)
+
+if bake_dir:
+    use_gpu()
+    if os.environ.get('LM_ALPHA_SHEET') == '1':
+        # Opacity on the lightmap UV for the web viewer (the old pipeline's mask pass, R):
+        # the engine's AP alpha that BAKE_WHITE receives, emitted and baked (EMIT, 1 sample).
+        # Unwritten texels stay 1 (opaque) so bilinear edges never punch holes.
+        ta = time.perf_counter()
+        aimg = bpy.data.images.new(f'{obj_name}_alpha', tile_px, tile_px, alpha=False, float_buffer=False, tiled=True)
+        aimg.colorspace_settings.name = 'Non-Color'       # store the opacity value as is
+        aimg.tiles[0].number = tiles[0]
+        for t in tiles[1:]:
+            aimg.tiles.new(tile_number=t)
+        for t in aimg.tiles:
+            aimg.tiles.active = t
+            with bpy.context.temp_override(edit_image=aimg):
+                bpy.ops.image.tile_fill(color=(1, 1, 1, 1), width=tile_px, height=tile_px, float=False, alpha=False)
+        undo_a = []
+        for m in mats:
+            tree = m.node_tree
+            gn = tree.nodes.get('BAKE_WHITE')
+            outn = next(n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output)
+            old = outn.inputs['Surface'].links[0].from_socket if outn.inputs['Surface'].is_linked else None
+            em = tree.nodes.new('ShaderNodeEmission'); em.name = 'ALPHA_EMIT'
+            src_a = gn.inputs['Alpha'] if gn else None
+            if src_a is not None and src_a.is_linked:
+                tree.links.new(src_a.links[0].from_socket, em.inputs['Color'])
+            else:
+                v = float(src_a.default_value) if src_a is not None else 1.0
+                em.inputs['Color'].default_value = (v, v, v, 1)
+            tree.links.new(em.outputs['Emission'], outn.inputs['Surface'])
+            tex = tree.nodes['BAKE_TARGET']
+            undo_a.append((tree, outn, old, em, tex, tex.image))
+            tex.image = aimg
+        scene.cycles.bake_type = 'EMIT'
+        spp_keep = scene.cycles.samples
+        scene.cycles.samples = 1
+        bpy.ops.object.bake(type='EMIT')
+        scene.cycles.samples = spp_keep
+        scene.cycles.bake_type = 'COMBINED'
+        for tree, outn, old, em, tex, im0 in undo_a:
+            tree.nodes.remove(em)
+            if old is not None:
+                tree.links.new(old, outn.inputs['Surface'])
+            tex.image = im0
+        os.makedirs(bake_dir, exist_ok=True)
+        aimg.filepath_raw = os.path.join(bake_dir, f'{obj_name}_alpha.<UDIM>.png')
+        aimg.file_format = 'PNG'
+        aimg.save()
+        print('ALPHA_SHEET', obj_name, f'{time.perf_counter() - ta:.1f}s', flush=True)
+    if os.environ.get('LM_TWO_SIDED') in ('1', 'sheet'):
+        # Both sides in ONE bake: a flipped copy of the mesh, FLIP_GAP behind the surface,
+        # its UV moved B_ROWS UDIM rows up (furn_lm.add_flipped_copy). The post step keeps
+        # the lit side per texel. Only for the bake; the saved blend above stays one-sided.
+        # 'sheet': only the open-sheet regions orient_probe marked (curtains, shades).
+        FLIP_GAP, B_ROWS = 0.002, 3
+        dme = me.copy()
+        if os.environ.get('LM_TWO_SIDED') == 'sheet':
+            import bmesh
+            sh = np.zeros(len(dme.polygons), bool)
+            dme.attributes['lm_sheet'].data.foreach_get('value', sh)
+            bm = bmesh.new(); bm.from_mesh(dme); bm.faces.ensure_lookup_table()
+            bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.flatnonzero(~sh)], context='FACES')
+            bm.to_mesh(dme); bm.free()
+        dme.flip_normals()
+        dme.update()
+        co = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('co', co)
+        vn = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('normal', vn)
+        dme.vertices.foreach_set('co', co + vn * FLIP_GAP)
+        duv = np.empty(len(dme.loops) * 2, np.float32); dme.uv_layers[UV].data.foreach_get('uv', duv)
+        duv[1::2] += B_ROWS
+        dme.uv_layers[UV].data.foreach_set('uv', duv)
+        dme.update()
+        dup = bpy.data.objects.new(obj.name + '_B', dme)
+        dup.matrix_world = obj.matrix_world
+        for col in obj.users_collection:
+            col.objects.link(dup)
+        for o in scene.objects:
+            o.select_set(False)
+        dup.select_set(True)
+        obj.select_set(True)
+        vl.objects.active = obj
+        bpy.ops.object.join()
+        me = obj.data
+        me.uv_layers.active = me.uv_layers[UV]
+        for t in tiles:
+            nt = img.tiles.new(tile_number=t + 10 * B_ROWS)
+            img.tiles.active = nt
+            with bpy.context.temp_override(edit_image=img):
+                bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=tile_px, height=tile_px, float=True, alpha=False)
+        print('TWO_SIDED faces', len(me.polygons), 'tiles', len(img.tiles), flush=True)
+    t0 = time.perf_counter()
+    bpy.ops.object.bake(type='COMBINED')
+    sec = time.perf_counter() - t0
+    os.makedirs(bake_dir, exist_ok=True)
+    img.filepath_raw = os.path.join(bake_dir, f'{img_name}.<UDIM>.exr')
+    img.save()
+    stats = []
+    for t in img.tiles:  # read every saved tile back: share of baked pixels and their mean
+        p = img.filepath_raw.replace('<UDIM>', str(t.number))
+        chk = bpy.data.images.load(p)
+        px = np.empty(len(chk.pixels), dtype=np.float32)
+        chk.pixels.foreach_get(px)
+        rgb = px.reshape(-1, 4)[:, :3]
+        lit = rgb.max(axis=1) > 0
+        stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4)))
+        bpy.data.images.remove(chk)
+    print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, filled, mean)', stats, flush=True)

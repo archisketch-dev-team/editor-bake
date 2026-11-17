@@ -1,0 +1,35 @@
+<!doctype html><html><body><canvas id=c width=64 height=64></canvas>
+<script type="importmap">{"imports": {"three": "./three.module.js", "@sentry/react": "./sentry_stub.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { MeshoptDecoder } from './meshopt_decoder.module.js';
+window.runTest = async (which, meshoptUrl) => {
+  const { GLTFLoader } = await import(`./GLTFLoader_${which}.js`);
+  const res = { which, three: THREE.REVISION };
+  // 1) AO map on TEXCOORD_1
+  const l = new GLTFLoader();
+  const g = await l.loadAsync('ao_uv1.gltf');
+  const mesh = g.scene.getObjectByProperty('type', 'Mesh');
+  res.attrs = Object.keys(mesh.geometry.attributes).sort();
+  res.aoChannel = mesh.material.aoMap && mesh.material.aoMap.channel;
+  const r = new THREE.WebGLRenderer({ canvas: document.getElementById('c'), preserveDrawingBuffer: true });
+  const sc = new THREE.Scene(); sc.add(g.scene); sc.add(new THREE.AmbientLight(0xffffff, 3));
+  const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 10); cam.position.set(0, 0, 3);
+  r.render(sc, cam);
+  const px = new Uint8Array(4); const gl = r.getContext(); gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  res.centerPixel = Array.from(px.slice(0, 3));
+  // 2) meshopt compressed GLB
+  if (meshoptUrl) {
+    const l2 = new GLTFLoader();
+    if (which === 'new') l2.setMeshoptDecoder(MeshoptDecoder);
+    try {
+      const t0 = performance.now();
+      const g2 = await l2.loadAsync(meshoptUrl);
+      let meshes = 0, tris = 0, withUv1 = 0;
+      g2.scene.traverse(o => { if (o.isMesh) { meshes++; tris += o.geometry.index ? o.geometry.index.count / 3 : 0; if (o.geometry.attributes.uv1) withUv1++; } });
+      res.meshopt = { ok: true, ms: Math.round(performance.now() - t0), meshes, tris, withUv1 };
+    } catch (e) { res.meshopt = { ok: false, error: String(e.message || e).slice(0, 160) }; }
+  }
+  return res;
+};
+</script></body></html>

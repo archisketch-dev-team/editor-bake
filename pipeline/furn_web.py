@@ -1,0 +1,574 @@
+"""Furniture lightmap -> web (low + high modes on one geometry).
+
+Sheets per object (furn = ordinary 1K tiles, furnsp = alpha/reflective 512 tiles):
+  light  : max(front, flipped) irradiance, colour kept, brightness / (brightness + ref),
+           ref = SPACE median (same scale as the space)
+  shadow : max(front, flipped) AO, plain multiply; alpha texels get 1 (no AO on glass)
+  albedo : low-mode colour (one baked sheet), furnsp keeps opacity in A
+  emit   : low-mode emission;  rome: furnsp low-mode roughness/metal
+  Empty texels are filled from their neighbours (tiny triangles had no texel).
+Meshes are split per (material, tile): low mode reads the tile sheets, high mode reads
+the material's own uploaded PBR textures on TEXCOORD_0 (original UV, tiling kept);
+both use the lightmap on TEXCOORD_1.
+Also exported: env.jpg (scene world HDRI for reflections), filters.glb (wall-gap strips,
+one flat colour).
+Run: blender -b --python furn_web.py -- <furn_work> <furn_out> <space_out> <web_dir>
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+import os
+
+work, out, space_out, web = map(Path, sys.argv[sys.argv.index('--') + 1:])
+HIGH = os.environ.get('FURN_MODE', 'low') == 'high'
+LM, TEX = web / 'lm', web / 'ftex'
+for d in (LM, TEX):
+    d.mkdir(parents=True, exist_ok=True)
+UNIT = 0.1
+TEX_MAX = 1024
+ref = json.loads((space_out / 'report_post.json').read_text())['median_irradiance']
+OBJECTS = {'Furniture_High': 'furnhi'} if HIGH else {'Furniture_Lightmap': 'furn', 'Furniture_Special': 'furnsp'}
+for prefix in OBJECTS.values():
+    for old in LM.glob(f'{prefix}_*'):
+        old.unlink()
+# FURN_SHEETS_ONLY=1: geometry and materials unchanged since the last export (same
+# unwrap), so only the baked sheets are rewritten; the 3.9M-face glb export and the
+# 734 material textures are kept. Material textures are always reused when present.
+SHEETS_ONLY = os.environ.get('FURN_SHEETS_ONLY') == '1'
+
+
+def load(path):
+    img = bpy.data.images.load(str(path), check_existing=False)
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    bpy.data.images.remove(img)
+    return px.reshape(-1, 4)[:, :3], (w, h)
+
+
+def save(path, rgba, size):
+    img = bpy.data.images.new(path.stem, size[0], size[1], alpha=True)
+    img.colorspace_settings.name = 'Non-Color'
+    if rgba.shape[1] == 3:
+        rgba = np.concatenate([rgba, np.ones((rgba.shape[0], 1), np.float32)], 1)
+    img.pixels.foreach_set(np.clip(rgba, 0, 1).astype(np.float32).ravel())
+    img.filepath_raw = str(path)
+    img.file_format = 'PNG'
+    img.save()
+    bpy.data.images.remove(img)
+
+
+def to_srgb(c):
+    c = np.clip(c, 0, 1)
+    return np.where(c <= .0031308, c * 12.92, 1.055 * np.power(c, 1 / 2.4) - .055)
+
+
+def fill(values, covered, size, iterations=64):
+    """Push covered texels into empty neighbours (4-neighbour average, repeated)."""
+    w, h = size
+    v = values.reshape(h, w, -1).copy()
+    m = covered.reshape(h, w).copy()
+    for _ in range(iterations):
+        if m.all():
+            break
+        acc = np.zeros_like(v)
+        cnt = np.zeros((h, w, 1), np.float32)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            sv = np.roll(v, (dy, dx), (0, 1))
+            sm = np.roll(m, (dy, dx), (0, 1))[..., None]
+            acc += sv * sm
+            cnt += sm
+        grow = (~m) & (cnt[..., 0] > 0)
+        v[grow] = acc[grow] / cnt[grow]
+        m |= grow
+    return v.reshape(values.shape)
+
+
+sys.path.insert(0, '/mnt/c/Users/archi/.kiro/crew/scratch')
+import lm_clean  # noqa: E402  (coverage raster, despeckle, seam-safe blur)
+
+# Post-denoise clean-up passes (masked 3x3 mean, covered texels of the same island only).
+BLUR_LIGHT = int(os.environ.get('LM_BLUR_LIGHT', 2))
+BLUR_SHADOW = int(os.environ.get('LM_BLUR_SHADOW', 3))
+true_cov = {}
+if HIGH:
+    first = next(iter(sorted(out.glob('furnhi_light.*.exr'))), None)
+    if first is not None:
+        _, csize = load(first)
+        true_cov = lm_clean.coverage('Furniture_High', work / 'furn_unwrap_high.blend', 'SimpleBake', csize)
+        print('FURN_WEB coverage tiles', sorted(true_cov), flush=True)
+
+stats = {'ref_irradiance': ref}
+for prefix in OBJECTS.values():
+    for shadow_path in sorted(out.glob(f'{prefix}_shadow.*.exr')):
+        t = int(shadow_path.stem.split('.')[-1])
+        l_a, size = load(out / f'{prefix}_light.{t}.exr')
+        s_a, _ = load(out / f'{prefix}_shadow.{t}.exr')
+        # high bakes no flipped (_b) sheets any more (faces are wound to their open side)
+        two_sided = (out / f'{prefix}_light_b.{t}.exr').exists()
+        l_b = load(out / f'{prefix}_light_b.{t}.exr')[0] if two_sided else l_a
+        s_b = load(out / f'{prefix}_shadow_b.{t}.exr')[0] if two_sided else s_a
+        pick_b = l_b.mean(1) > l_a.mean(1)
+        if prefix == 'furnhi':
+            # side choice from the 3x3 mean, not per texel: per-texel max of two sides
+            # flipped between neighbours and left salt-and-pepper texels
+            w_, h_ = size
+            allm = np.ones(len(pick_b), bool)
+            cm = true_cov.get(t, allm)
+            pick_b = (lm_clean.box3(l_b.mean(1)[:, None], cm, w_, h_)[:, 0]
+                      > lm_clean.box3(l_a.mean(1)[:, None], cm, w_, h_)[:, 0])
+        light = np.where(pick_b[:, None], l_b, l_a)
+        # shadow follows the side the light sheet picked
+        ns_a = out / f'{prefix}_shadowns.{t}.exr'
+        if ns_a.exists():
+            # shadow = direct / direct without furniture shadows (1 = unshadowed)
+            n_a = load(ns_a)[0].mean(1)
+            n_b = load(out / f'{prefix}_shadowns_b.{t}.exr')[0].mean(1) if two_sided else n_a
+            ratio = lambda d, n: np.where(n > 1e-4, np.clip(d / np.maximum(n, 1e-4), 0, 1), 1.0)
+            shadow = np.where(pick_b, ratio(s_b.mean(1), n_b), ratio(s_a.mean(1), n_a))
+        else:
+            shadow = np.where(pick_b, s_b.mean(1), s_a.mean(1))
+        light = light / (light.mean(1) + ref)[:, None]
+        if prefix == 'furnhi':
+            aob = out / f'{prefix}_aoboth.{t}.exr'
+            if aob.exists():                     # merged pass: R = front AO, G = flipped AO
+                ab, _ = load(aob)
+                ao_a, ao_b = ab[:, 0:1].repeat(3, 1), ab[:, 1:2].repeat(3, 1)
+            else:
+                ao_a, _ = load(out / f'{prefix}_ao.{t}.exr')
+                ao_b = load(out / f'{prefix}_ao_b.{t}.exr')[0] if two_sided else ao_a
+            ao = np.maximum(ao_a.mean(1), ao_b.mean(1))   # contact AO: the open side
+            # high: only light / shadow + the engine's effective opacity on UV2.
+            mask, _ = load(out / f'{prefix}_mask.{t}.exr')   # R opacity, G lamp mask
+            a = mask[:, 0]
+            covered = (ao > 1e-3) | (np.maximum(l_a.mean(1), l_b.mean(1)) > 1e-6) | (a > 1e-4)
+            # Buried texels (mask B, furn_lm.mark_buried): faces pushed inside another
+            # piece (bed pillow into the headboard) bake black. They are never seen,
+            # but bled black onto the visible faces next to them; treat them as empty
+            # so fill() takes the visible neighbours' values.
+            # Only texels that also baked dark: a lit face wrongly flagged (thin shells)
+            # keeps its own value, and a large flagged area never ends up unfilled (0).
+            buried = (mask[:, 2] > .5) & (np.maximum(l_a.mean(1), l_b.mean(1)) < .05 * ref)
+            covered &= ~buried
+            stats[f'{prefix}.{t}.buried'] = round(float(buried.mean()), 4)
+            # Clean-up only on texels the triangles really cover (bake margin excluded):
+            # islands sit apart with empty gaps, so the blur never crosses a UV seam into
+            # another island or piece. The margin is re-filled from the cleaned values.
+            if t in true_cov:
+                # true_cov = texels a triangle touches; only those the bake actually WROTE
+                # are data. Sub-texel triangles (bed duvet: 0.3 texel per face) touch a
+                # texel whose centre is outside them, the bake never writes it and it
+                # reads 0; treated as data it stayed black (top-view check: duvet faces
+                # facing up read 0.001 front / 0 back). Unwritten ones are filled below.
+                written = (np.maximum(l_a.mean(1), l_b.mean(1)) > 1e-6) | (ao > 1e-3)
+                covered = true_cov[t] & written & ~buried
+            light, nl = lm_clean.clean(light, covered, size, BLUR_LIGHT)
+            sh2, ns_ = lm_clean.clean(np.stack([shadow, ao], 1), covered, size, BLUR_SHADOW)
+            shadow, ao = sh2[:, 0], sh2[:, 1]
+            stats[f'{prefix}.{t}.despeckled'] = [nl, ns_]
+            # (no AO cut here: the web shader drops AO only on blend materials.
+            #  Cutting it per texel wiped AO off rugs / blankets with a few soft texels.)
+            lamp = mask[:, 1:2] * np.array([[1.0, 0.93, 0.82]], np.float32)
+            # One fill for all sheets (same coverage): was 5 fills x 3 channels per tile.
+            f = fill(np.concatenate([to_srgb(lamp), light, shadow[:, None], ao[:, None], a[:, None]], 1),
+                     covered, size)
+            grey = lambda col: np.repeat(f[:, col:col + 1], 3, 1)
+            save(LM / f'{prefix}_lamp.{t}.png', f[:, 0:3], size)
+            save(LM / f'{prefix}_light.{t}.png', f[:, 3:6], size)
+            save(LM / f'{prefix}_shadow.{t}.png', grey(6), size)
+            save(LM / f'{prefix}_ao.{t}.png', grey(7), size)
+            save(LM / f'{prefix}_alpha.{t}.png', grey(8), size)
+            # one-sheet shade (viewer mix baked in, shade_params.json); glass: no shadow / AO
+            save(LM / f'{prefix}_shade.{t}.png',
+                 lm_clean.shade_factor(f[:, 3:6], f[:, 6], f[:, 7], (f[:, 8] >= .98).astype(np.float32)), size)
+            stats[f'{prefix}.{t}'] = {'covered': round(float(covered.mean()), 3),
+                                      'opacity_lt_0.98': round(float((a[covered] < .98).mean()), 3)}
+            continue
+        albedo, _ = load(out / f'{prefix}_albedo.{t}.exr')
+        emit, _ = load(out / f'{prefix}_emit.{t}.exr')
+        covered = (s_a.mean(1) + s_b.mean(1) > 1e-3) | (albedo.max(1) > 1e-4)
+        col = to_srgb(albedo)
+        if prefix == 'furnsp':
+            alpha, _ = load(out / f'{prefix}_alpha.{t}.exr')
+            a = alpha[:, 0]
+            shadow = np.where(a < .98, 1.0, shadow)   # glass: no AO smudges
+            col = np.concatenate([col, a[:, None]], 1)
+            rome, _ = load(out / f'{prefix}_rome.{t}.exr')
+            save(LM / f'{prefix}_rome.{t}.png', fill(rome, covered, size), size)
+        sh = np.repeat(shadow[:, None], 3, 1)
+        save(LM / f'{prefix}_light.{t}.png', fill(light, covered, size), size)
+        save(LM / f'{prefix}_shadow.{t}.png', fill(sh, covered, size), size)
+        save(LM / f'{prefix}_emit.{t}.png', fill(to_srgb(emit), covered, size), size)
+        if (out / f'{prefix}_lamp.{t}.exr').exists():
+            lamp, _ = load(out / f'{prefix}_lamp.{t}.exr')
+            save(LM / f'{prefix}_lamp.{t}.png', fill(to_srgb(lamp), covered, size), size)
+        save(LM / f'{prefix}_albedo.{t}.png', fill(col, covered, size), size)
+        stats[f'{prefix}.{t}'] = {'covered': round(float(covered.mean()), 3),
+                                  'shadow_mean': round(float(shadow[covered].mean()), 3) if covered.any() else None,
+                                  'emit_texels': int((emit.max(1) > .01).sum())}
+print('FURN_WEB sheets', json.dumps(stats), flush=True)
+if SHEETS_ONLY:
+    print('FURN_WEB sheets-only done', flush=True)
+    sys.exit(0)
+
+bpy.ops.wm.open_mainfile(filepath=str(work / ('furn_unwrap_high.blend' if HIGH else 'furn_unwrap.blend')))
+scene = bpy.data.scenes['Scene']
+
+# ---------------------------------------------------------------- environment
+env_node = next((n for n in scene.world.node_tree.nodes if n.type == 'TEX_ENVIRONMENT' and n.image), None)
+env = None
+if env_node is not None and env_node.image.size[0]:
+    img = env_node.image.copy()
+    img.scale(2048, 1024)
+    img.filepath_raw = str(web / 'env.jpg')
+    img.file_format = 'JPEG'
+    img.save()
+    env = 'env.jpg'
+print('FURN_WEB env', env, env_node and env_node.image.name, flush=True)
+
+
+# ---------------------------------------------------------------- high-mode material textures
+def source_image(socket):
+    """(image, channel name, mapping) feeding socket, following reroutes / Separate Color."""
+    if not socket.is_linked:
+        return None
+    link = socket.links[0]
+    node, out_name = link.from_node, link.from_socket.name
+    while node.type == 'REROUTE' and node.inputs[0].is_linked:
+        link = node.inputs[0].links[0]
+        node, out_name = link.from_node, link.from_socket.name
+    # A colour Mix in front of the texture (e.g. RE_SurfaceFur_Tip ADD on rugs):
+    # the uploaded texture is its A input.
+    hops = 0
+    while node.type in ('MIX', 'MIX_RGB') and hops < 4:
+        a = next((s for s in node.inputs if s.enabled and s.identifier in ('A_Color', 'Color1') and s.is_linked), None)
+        if a is None:
+            break
+        link = a.links[0]
+        node, out_name = link.from_node, link.from_socket.name
+        hops += 1
+    if node.type in ('SEPARATE_COLOR', 'SEPRGB', 'SEPARATE_RGB') and node.inputs[0].is_linked:
+        link = node.inputs[0].links[0]
+        node, out_name = link.from_node, 'Color'
+    if node.type == 'NORMAL_MAP' and node.inputs['Color'].is_linked:
+        return source_image(node.inputs['Color'])
+    if node.type != 'TEX_IMAGE' or node.image is None or not node.image.size[0]:
+        return None
+    mp = None
+    vec = node.inputs['Vector']
+    if vec.is_linked and vec.links[0].from_node.type == 'MAPPING':
+        m = vec.links[0].from_node
+        mp = {k.lower(): [round(v, 6) for v in m.inputs[k].default_value] for k in ('Location', 'Rotation', 'Scale')}
+    return node.image, out_name, mp
+
+
+saved_tex = {}
+
+
+def save_tex(img):
+    if img.name in saved_tex:
+        return saved_tex[img.name]
+    stem = re.sub(r'[^A-Za-z0-9_-]', '_', img.name)[:48] + f'_{len(saved_tex)}'
+    path = TEX / (stem + '.png')
+    if path.exists():   # same image, same order as last export: reuse
+        saved_tex[img.name] = 'ftex/' + path.name
+        return saved_tex[img.name]
+    c = img.copy()
+    if max(c.size) > TEX_MAX:
+        k = TEX_MAX / max(c.size)
+        c.scale(max(1, int(c.size[0] * k)), max(1, int(c.size[1] * k)))
+    c.filepath_raw = str(path)
+    c.file_format = 'PNG'
+    c.save()
+    bpy.data.images.remove(c)
+    saved_tex[img.name] = 'ftex/' + path.name
+    return saved_tex[img.name]
+
+
+def value(socket, ch=0):
+    v = socket.default_value
+    return float(v[ch] if hasattr(v, '__len__') else v)
+
+
+def colour(socket):
+    return [round(float(x), 4) for x in list(socket.default_value)[:3]]
+
+
+def high_material(mat):
+    """glTF-style parameters of a GLTF_NODE / Principled material for the web high mode."""
+    info = {'name': mat.name if mat else None, 'color': None, 'color_factor': [.8, .8, .8], 'normal': None,
+            'rome': None, 'rough': .5, 'metal': 0.0, 'alpha_tex': None, 'alpha_ch': 'a', 'alpha': 1.0,
+            'emit': None, 'emit_color': [0, 0, 0], 'emit_strength': 0.0, 'mapping': None, 'blend': False}
+    if mat is None or not mat.use_nodes:
+        return info
+    outs = [n for n in mat.node_tree.nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output]
+    if not outs or not outs[0].inputs['Surface'].is_linked:
+        return info
+    sh = outs[0].inputs['Surface'].links[0].from_node
+    if sh.type == 'GROUP' and sh.node_tree and sh.node_tree.name.split('.')[0] == 'GLTF_NODE':
+        di, rome, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'ROME', 'NM', 'AP', 'EM', 'Emission Strength'))
+        rough_s = metal_s = rome
+        rough_ch, metal_ch = 1, 2
+    elif sh.type == 'BSDF_PRINCIPLED':
+        di, nm, ap = sh.inputs['Base Color'], sh.inputs['Normal'], sh.inputs['Alpha']
+        rough_s, metal_s, rough_ch, metal_ch = sh.inputs['Roughness'], sh.inputs['Metallic'], 0, 0
+        em, es, rome = sh.inputs['Emission Color'], sh.inputs['Emission Strength'], None
+    else:
+        return info
+    s = source_image(di)
+    if s:
+        info['color'], info['mapping'] = save_tex(s[0]), s[2]
+        info['color_factor'] = [1, 1, 1]
+    else:
+        info['color_factor'] = colour(di)
+    s = source_image(nm)
+    if s:
+        info['normal'] = save_tex(s[0])
+        info['mapping'] = info['mapping'] or s[2]
+    if rome is not None:
+        s = source_image(rome)
+        if s:
+            info['rome'] = save_tex(s[0])
+        elif rome.is_linked and rome.links[0].from_node.type == 'COMBINE_COLOR':
+            # 52 materials feed ROME from a Combine Color node; the unlinked socket default
+            # (0.5, 0.5) was read instead, so they all exported as metal 0.5 / rough 0.5.
+            cc = rome.links[0].from_node
+            g, b = cc.inputs[1], cc.inputs[2]
+            info['rough'] = value(g) if not g.is_linked else .5
+            info['metal'] = value(b) if not b.is_linked else 0.0
+        else:
+            info['rough'], info['metal'] = value(rome, 1), value(rome, 2)
+    else:
+        sr, sm = source_image(rough_s), source_image(metal_s)
+        info['rough'] = value(rough_s) if not sr else .5
+        info['metal'] = value(metal_s) if not sm else 0.0
+    s = source_image(ap)
+    if s:
+        info['alpha_tex'] = save_tex(s[0])
+        info['alpha_ch'] = 'a' if s[1] == 'Alpha' else 'r'
+        # Blend only when the opacity really is partial over a meaningful area.
+        c = s[0].copy()
+        c.scale(64, 64)
+        px = np.empty(len(c.pixels), np.float32)
+        c.pixels.foreach_get(px)
+        bpy.data.images.remove(c)
+        a = px.reshape(-1, 4)[:, 3 if s[1] == 'Alpha' else 0]
+        # Engine rule (PBR_shader_001): alpha = ColorRamp(AP) with AP >= 0.8 -> 1,
+        # so a door whose AP texture sits at 0.94 is fully opaque.
+        info['blend'] = bool(np.percentile(a, 5) < .8)
+        if not info['blend']:
+            info['alpha_tex'] = None
+    else:
+        info['alpha'] = value(ap)
+        info['blend'] = info['alpha'] < .8
+    info['uv_name'] = None
+    for sock in (di, nm):
+        if sock.is_linked and sock.links[0].from_node.type == 'TEX_IMAGE':
+            vec = sock.links[0].from_node.inputs['Vector']
+            n = vec.links[0].from_node if vec.is_linked else None
+            while n is not None and n.type == 'MAPPING' and n.inputs['Vector'].is_linked:
+                n = n.inputs['Vector'].links[0].from_node
+            if n is not None and n.type == 'UVMAP' and n.uv_map:
+                info['uv_name'] = n.uv_map
+                break
+    info['emit_strength'] = value(es) if not es.is_linked else 1.0
+    s = source_image(em)
+    if s:
+        info['emit'] = save_tex(s[0])
+        info['emit_color'] = [1, 1, 1]
+    else:
+        info['emit_color'] = colour(em) if hasattr(em.default_value, '__len__') else [0, 0, 0]
+    return info
+
+
+# ---------------------------------------------------------------- furniture meshes
+# bpy.ops.mesh.separate(type='MATERIAL') on the 3.8 M-face mesh took 475 of the 512 s of
+# this script (2026-11-17, stage timer); the glTF export itself 8 s. The split is done
+# with numpy instead: per material slot the faces, their vertices (remapped), loops, both
+# UV layers and the shading (corner) normals are copied into a new mesh.
+FAST_SPLIT = os.environ.get('FURN_FAST_SPLIT', '1') == '1'
+
+
+def split_by_material(src):
+    me = src.data
+    nf, nl = len(me.polygons), len(me.loops)
+    mi = np.empty(nf, np.int32); me.polygons.foreach_get('material_index', mi)
+    ls = np.empty(nf, np.int64); me.polygons.foreach_get('loop_start', ls)
+    lt = np.empty(nf, np.int64); me.polygons.foreach_get('loop_total', lt)
+    lv = np.empty(nl, np.int64); me.loops.foreach_get('vertex_index', lv)
+    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3)
+    cn = np.empty(nl * 3, np.float32); me.corner_normals.foreach_get('vector', cn); cn = cn.reshape(-1, 3)
+    uvs = {}
+    for layer in me.uv_layers:
+        b = np.empty(nl * 2, np.float32); layer.data.foreach_get('uv', b); uvs[layer.name] = b.reshape(-1, 2)
+    sharp = np.zeros(nf, bool)
+    if 'sharp_face' in me.attributes:
+        me.attributes['sharp_face'].data.foreach_get('value', sharp)
+    order = np.argsort(mi, kind='stable')
+    bounds = np.r_[0, np.cumsum(np.bincount(mi, minlength=len(me.materials)))]
+    out = []
+    for m in range(len(me.materials)):
+        faces = order[bounds[m]:bounds[m + 1]]
+        if not len(faces):
+            continue
+        cnt = lt[faces]
+        loops = np.repeat(ls[faces] - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
+        used, newv = np.unique(lv[loops], return_inverse=True)
+        nm = bpy.data.meshes.new(me.materials[m].name)
+        nm.vertices.add(len(used)); nm.vertices.foreach_set('co', co[used].ravel())
+        nm.loops.add(len(loops)); nm.loops.foreach_set('vertex_index', newv.astype(np.int32).ravel())
+        nm.polygons.add(len(faces))
+        nm.polygons.foreach_set('loop_start', np.r_[0, np.cumsum(cnt)[:-1]].astype(np.int32))
+        nm.polygons.foreach_set('loop_total', cnt.astype(np.int32))
+        for name, b in uvs.items():
+            nm.uv_layers.new(name=name).data.foreach_set('uv', b[loops].ravel())
+        nm.materials.append(me.materials[m])
+        if sharp[faces].any():
+            nm.attributes.new('sharp_face', 'BOOLEAN', 'FACE').data.foreach_set('value', sharp[faces])
+        nm.update()
+        nm.validate(clean_customdata=False)
+        nm.normals_split_custom_set(cn[loops].tolist())
+        o = bpy.data.objects.new(me.materials[m].name, nm)
+        o.matrix_world = src.matrix_world
+        src.users_collection[0].objects.link(o)
+        out.append(o)
+    return out
+
+
+meshes, exported = [], []
+for obj_name, prefix in OBJECTS.items():
+    furn = bpy.data.objects.get(obj_name)
+    if furn is None:
+        continue
+    me = furn.data
+    uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+    me.uv_layers['SimpleBake'].data.foreach_get('uv', uv)
+    uv = uv.reshape(-1, 2)
+    starts = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get('loop_start', starts)
+    # UDIM grid: 10 tiles per row (1001-1010, then 1011-1020 one row up).
+    tu = np.floor(uv[starts, 0]).astype(np.int64)
+    tv = np.floor(uv[starts, 1]).astype(np.int64)
+    face_tile = tu + 10 * tv
+    per_loop = np.diff(np.append(starts, len(me.loops)))
+    uv[:, 0] -= np.repeat(tu, per_loop)
+    uv[:, 1] -= np.repeat(tv, per_loop)
+    me.uv_layers['SimpleBake'].data.foreach_set('uv', uv.ravel())
+    # TEXCOORD_0 = the render (original) UV, TEXCOORD_1 = lightmap UV. A material
+    # that samples another UV map by name (UV Map node, e.g. UVMap.001) gets that
+    # map copied in for its own faces.
+    mat_index = np.empty(len(me.polygons), dtype=np.int32)
+    me.polygons.foreach_get('material_index', mat_index)
+    src_mats = list(me.materials)
+    high = {i: high_material(m) for i, m in enumerate(src_mats)} if HIGH else {}
+    render_uv = next((l for l in me.uv_layers if l.active_render and l.name != 'SimpleBake'),
+                     next((l for l in me.uv_layers if l.name != 'SimpleBake'), None))
+    orig = np.zeros(len(me.loops) * 2, dtype=np.float32)
+    if render_uv is not None:
+        render_uv.data.foreach_get('uv', orig)
+    orig = orig.reshape(-1, 2)
+    loop_mat = np.repeat(mat_index, np.diff(np.append(starts, len(me.loops))))
+    for i, h in high.items():
+        name = h.get('uv_name')
+        if name and name in me.uv_layers and (render_uv is None or name != render_uv.name):
+            other = np.zeros(len(me.loops) * 2, dtype=np.float32)
+            me.uv_layers[name].data.foreach_get('uv', other)
+            sel = loop_mat == i
+            orig[sel] = other.reshape(-1, 2)[sel]
+    for l in list(me.uv_layers):
+        me.uv_layers.remove(l)
+    me.uv_layers.new(name='UVMap').data.foreach_set('uv', orig.ravel())
+    me.uv_layers.new(name='Lightmap').data.foreach_set('uv', uv.ravel())
+    keys = sorted(set(zip(mat_index.tolist(), face_tile.tolist())))
+    key_index = {k: i for i, k in enumerate(keys)}
+    me.materials.clear()
+    for k in keys:
+        me.materials.append(bpy.data.materials.new(f'{prefix}_{k[0]}_{k[1]}'))
+    me.polygons.foreach_set('material_index', np.array([key_index[k] for k in zip(mat_index.tolist(), face_tile.tolist())],
+                                                       dtype=np.int32))
+    me.update()
+    if FAST_SPLIT:
+        split = split_by_material(furn)
+    else:
+        bpy.ops.object.select_all(action='DESELECT')
+        furn.select_set(True)
+        bpy.context.view_layer.objects.active = furn
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.mesh.separate(type='MATERIAL')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        split = list(bpy.context.selected_objects)
+    for o in split:
+        key_name = o.data.materials[o.data.polygons[0].material_index].name
+        mi, ti = map(int, key_name.split('_')[-2:])
+        tile = 1001 + ti
+        o.name = o.data.name = f'{prefix}_m{mi}_t{tile}'
+        o.data.materials.clear()
+        o.scale = [s * UNIT for s in o.scale]
+        o.location = o.location * UNIT
+        exported.append(o)
+        if HIGH:
+            entry = {'name': o.name, 'tile': tile, 'material': prefix, 'high': high[mi],
+                     'light': f'lm/{prefix}_light.{tile}.png', 'shadow': f'lm/{prefix}_shadow.{tile}.png',
+                     'opacity': f'lm/{prefix}_alpha.{tile}.png', 'lamp': f'lm/{prefix}_lamp.{tile}.png',
+                     'ao': f'lm/{prefix}_ao.{tile}.png'}
+            meshes.append(entry)
+            continue
+        entry = {'name': o.name, 'tile': tile, 'material': prefix, 'color': f'lm/{prefix}_albedo.{tile}.png',
+                 'normal': None, 'mapping': None, 'color_factor': [1, 1, 1], 'color_repeat': False,
+                 'light': f'lm/{prefix}_light.{tile}.png', 'shadow': f'lm/{prefix}_shadow.{tile}.png',
+                 'emit': f'lm/{prefix}_emit.{tile}.png', 'lamp': f'lm/{prefix}_lamp.{tile}.png'}
+        if prefix == 'furnsp':
+            entry['special'] = True
+            entry['rome'] = f'lm/{prefix}_rome.{tile}.png'
+        meshes.append(entry)
+bpy.ops.object.select_all(action='DESELECT')
+for o in exported:
+    o.select_set(True)
+glb = web / ('furniture_high.glb' if HIGH else 'furniture.glb')
+bpy.ops.export_scene.gltf(filepath=str(glb), export_format='GLB', use_selection=True,
+                          export_materials='PLACEHOLDER', export_texcoords=True, export_normals=True,
+                          export_tangents=False, export_animations=False, export_cameras=False,
+                          export_lights=False, export_apply=False)
+
+
+# ---------------------------------------------------------------- wall-gap strips
+filters = [o for o in scene.objects if o.type == 'MESH' and (
+    'edge_filter' in o.name or 'side-filter' in o.name or o.name.startswith(('wall-floor', 'wall-ceiling')))]
+fl = []
+dg = bpy.context.evaluated_depsgraph_get()
+for o in filters:
+    m = bpy.data.meshes.new_from_object(o.evaluated_get(dg), depsgraph=dg)
+    m.transform(o.matrix_world)
+    m.transform(__import__('mathutils').Matrix.Scale(UNIT, 4))
+    m.materials.clear()
+    n = bpy.data.objects.new('filter_' + o.name[:40], m)
+    scene.collection.objects.link(n)
+    fl.append(n)
+bpy.ops.object.select_all(action='DESELECT')
+for n in fl:
+    n.select_set(True)
+if fl:
+    bpy.ops.export_scene.gltf(filepath=str(web / 'filters.glb'), export_format='GLB', use_selection=True,
+                              export_materials='NONE', export_texcoords=False, export_normals=True,
+                              export_animations=False, export_cameras=False, export_lights=False, export_apply=False)
+
+manifest_path = web / 'manifest.json'
+manifest = json.loads(manifest_path.read_text())
+if HIGH:
+    # low (one baked sheet) is dropped: high is the furniture model.
+    manifest.pop('furniture', None)
+    manifest['furniture_high'] = {'model': glb.name, 'meshes': sorted(meshes, key=lambda m: m['name'])}
+else:
+    manifest['furniture'] = {'model': 'furniture.glb', 'meshes': sorted(meshes, key=lambda m: m['name'])}
+manifest['env'] = env
+manifest['filters'] = {'model': 'filters.glb', 'color': '#444444', 'count': len(fl)} if fl else None
+manifest_path.write_text(json.dumps(manifest, indent=1))
+print('FURN_WEB done meshes', len(meshes), 'faces', sum(len(o.data.polygons) for o in exported),
+      'glb MB', round(glb.stat().st_size / 1e6, 1), 'high textures', len(saved_tex),
+      'tex MB', round(sum(p.stat().st_size for p in TEX.iterdir()) / 1e6, 1), 'filters', len(fl), flush=True)
