@@ -250,6 +250,7 @@ if { want bake_space || want bake_furniture; } && [ -f "$FW/furn_unwrap_high.ble
 fi
 if want bake_space && fresh bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr"; then
   ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
+  rm -f "$RAW"/Space_Lightmap_combined.*.exr      # new files: never write through a hard link of another run
   step bake_space bake_obj space "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap "$EB_SPACE_SAMPLES" LM_ALPHA_SHEET=0
   done_stage bake_space "$K_BS"
 fi
@@ -284,7 +285,8 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   done_stage post "$K_PO"
 fi
 K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
-  "${EB_DENOISE_FILTER:-rt}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}")
+  "${EB_DENOISE_FILTER:-rt}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
+  "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
   rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
@@ -303,13 +305,15 @@ if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"
   fi
   # EB_ISLAND_SMOOTH: same-UV-island post blur of the denoised sheets (pipeline/island_smooth.py)
   #   space = space sheet only, all = space and furniture; EB_ISM_MODE / EB_ISM_SIGMA / EB_ISM_RANGE pass through
-  ISM_ENV=(env ISM_IDS_CACHE="$R/ism_ids" ISM_MODE="${EB_ISM_MODE:-noisy}" ISM_SIGMA="${EB_ISM_SIGMA:-2}" ISM_RANGE="${EB_ISM_RANGE:-0}")
+  ISM_ENV=(env ISM_IDS_CACHE="$R/ism_ids" ISM_MODE="${EB_ISM_MODE:-noisy}" ISM_SIGMA="${EB_ISM_SIGMA:-2}" ISM_RANGE="${EB_ISM_RANGE:-0}"
+           ISM_T0="${EB_ISM_T0:-0.02}" ISM_T1="${EB_ISM_T1:-0.06}")
   if [ "${EB_ISLAND_SMOOTH:-0}" = space ] || [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then
     step island_smooth "${ISM_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 "$P/space_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
       Space_Lightmap SimpleBake "$DN/Space_Lightmap_combined.1001.exr"
   fi
   if [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then
-    step island_smooth_furniture "${ISM_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
+    step island_smooth_furniture "${ISM_ENV[@]}" ISM_MODE="${EB_FURN_ISM_MODE:-${EB_ISM_MODE:-noisy}}" ISM_SEAM="${EB_ISM_SEAM:-0}" \
+      "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
       Furniture_High SimpleBake "$DN"/Furniture_High_combined.*.exr
   fi
   CMDS=()

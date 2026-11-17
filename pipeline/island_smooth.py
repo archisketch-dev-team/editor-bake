@@ -228,7 +228,82 @@ def island_filter(rgb, ids, guide=None):
     return acc / np.maximum(wsum, 1e-8)[..., None]
 
 
+def seam_pairs():
+    """3D edges cut by a UV seam whose two faces lie in one plane (normals within ~8 deg):
+    the light must be continuous across them, but each side was denoised / smoothed alone."""
+    fn = np.empty(nf * 3, np.float32); me.polygons.foreach_get('normal', fn); fn = fn.reshape(-1, 3)
+    # the islands of a split mesh do not share vertices: pair the edges by their 3D end points
+    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
+    qc = np.round(co.reshape(-1, 3) / 1e-3).astype(np.int64)
+    pa, pb = qc[lv], qc[lv[nxt]]
+    lex_a = (pa[:, 0] * 1_000_003 + pa[:, 1]) * 1_000_033 + pa[:, 2]
+    lex_b = (pb[:, 0] * 1_000_003 + pb[:, 1]) * 1_000_033 + pb[:, 2]
+    s2 = lex_a > lex_b
+    k2 = np.stack([np.where(s2, lex_b, lex_a), np.where(s2, lex_a, lex_b)], 1)
+    o = np.lexsort(k2.T[::-1]); ks2 = k2[o]
+    same_e = np.all(ks2[1:] == ks2[:-1], 1)
+    i0, i1 = o[:-1][same_e], o[1:][same_e]                    # loop pairs on one 3D edge
+    f0, f1 = face_of_loop[i0], face_of_loop[i1]
+    u0a = np.where(s2[i0, None], uv[nxt[i0]], uv[i0]); u1a = np.where(s2[i1, None], uv[nxt[i1]], uv[i1])
+    u0b = np.where(s2[i0, None], uv[i0], uv[nxt[i0]]); u1b = np.where(s2[i1, None], uv[i1], uv[nxt[i1]])
+    seam = ((np.abs(u0a - u1a).max(1) > 1e-6) | (np.abs(u0b - u1b).max(1) > 1e-6)) \
+        & (np.einsum('ij,ij->i', fn[f0], fn[f1]) > 0.99) & (isl[f0] != isl[f1])
+    return i0[seam], i1[seam], f0[seam], f1[seam], s2
+
+
+def stitch_seams(img_by_tile, inside_by_tile):
+    """average the texels on both sides of each flat seam (0.5 texel inside each face), and
+    blend the next texel row 3:1 towards that average, so the light runs on across the cut"""
+    if not SEAM:
+        return {}
+    i0, i1, f0, f1, s2 = seam_pairs()
+    st = {'seam_edges': int(len(i0)), 'diff_before': [], 'diff_after': []}
+    # per side: endpoint UVs ordered by the 3D end point (same order on both sides)
+    def ends(il):
+        a_ = np.where(s2[il, None], uv[nxt[il]], uv[il]); b_ = np.where(s2[il, None], uv[il], uv[nxt[il]])
+        return a_, b_
+    A0, A1 = ends(i0); B0, B1 = ends(i1)
+    C0 = np.stack([cx[f0], cy[f0]], 1); C1 = np.stack([cx[f1], cy[f1]], 1)
+    for e in range(len(i0)):
+        t0 = 1001 + int(np.floor(C0[e, 0])) + 10 * int(np.floor(C0[e, 1])); t1 = 1001 + int(np.floor(C1[e, 0])) + 10 * int(np.floor(C1[e, 1]))
+        if t0 not in img_by_tile or t1 not in img_by_tile:
+            continue
+        I0, I1 = img_by_tile[t0], img_by_tile[t1]
+        h, w = I0.shape[:2]
+        o0 = np.array([(t0 - 1001) % 10, (t0 - 1001) // 10], np.float32); o1 = np.array([(t1 - 1001) % 10, (t1 - 1001) // 10], np.float32)
+        p0a, p0b = (A0[e] - o0) * (w, h), (A1[e] - o0) * (w, h)
+        p1a, p1b = (B0[e] - o1) * (w, h), (B1[e] - o1) * (w, h)
+        n = int(max(np.linalg.norm(p0b - p0a), np.linalg.norm(p1b - p1a), 2))
+        t = (np.arange(n) + 0.5)[:, None] / n
+        q0 = p0a + (p0b - p0a) * t; q1 = p1a + (p1b - p1a) * t
+        def inward(q, c, d):
+            v = (c - o0 if q is q0 else c - o1) * (w, h) - q
+            return q + v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-6) * d
+        c0 = np.broadcast_to(C0[e], q0.shape); c1 = np.broadcast_to(C1[e], q1.shape)
+        rows = []
+        for d in (0.5, 1.5):
+            a_ = np.clip(inward(q0, c0, d).astype(int), 0, (w - 1, h - 1)); b_ = np.clip(inward(q1, c1, d).astype(int), 0, (w - 1, h - 1))
+            rows.append((a_, b_))
+        (a1, b1), (a2, b2) = rows
+        ok = inside_by_tile[t0][a1[:, 1], a1[:, 0]] & inside_by_tile[t1][b1[:, 1], b1[:, 0]]
+        if not ok.any():
+            continue
+        a1, b1, a2, b2 = a1[ok], b1[ok], a2[ok], b2[ok]
+        va_, vb_ = I0[a1[:, 1], a1[:, 0]].copy(), I1[b1[:, 1], b1[:, 0]].copy()
+        avg = (va_ + vb_) / 2
+        st['diff_before'].append(float(np.mean(np.abs(va_ - vb_).mean(1) / np.maximum(avg.mean(1), 1e-4))))
+        I0[a1[:, 1], a1[:, 0]] = avg; I1[b1[:, 1], b1[:, 0]] = avg
+        I0[a2[:, 1], a2[:, 0]] = 0.75 * I0[a2[:, 1], a2[:, 0]] + 0.25 * avg
+        I1[b2[:, 1], b2[:, 0]] = 0.75 * I1[b2[:, 1], b2[:, 0]] + 0.25 * avg
+        st['diff_after'].append(float(np.mean(np.abs(I0[a1[:, 1], a1[:, 0]] - I1[b1[:, 1], b1[:, 0]]).mean(1) / np.maximum(avg.mean(1), 1e-4))))
+    for k in ('diff_before', 'diff_after'):
+        st[k] = round(float(np.median(st[k])), 4) if st[k] else None
+    return st
+
+
+SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 stats = {}
+imgs, insides, handles = {}, {}, {}
 for p in paths:
     tile = int(p.rsplit('.', 2)[-2])
     im = bpy.data.images.load(p)
@@ -238,6 +313,10 @@ for p in paths:
     ids = ID[tile]
     inside = ids >= 0
     tf = time.perf_counter()
+    if MODE == 'none':                                        # seams / margin only
+        imgs[tile], insides[tile], handles[tile] = rgb, inside, (p, im, a)
+        stats[tile] = {'texels_weighted': 0, 'face_texels': int(inside.sum())}
+        continue
     sm = island_filter(rgb, ids)
     if RANGE > 0:                                             # edge-aware second pass, guided by the first
         sm = island_filter(rgb, ids, guide=sm.mean(2))
@@ -256,6 +335,16 @@ for p in paths:
         loc = box(nz, 2) / np.maximum(box(m, 2), 1e-6)
         wgt = np.clip((loc - T0) / (T1 - T0), 0, 1) * m
     out = rgb * (1 - wgt[..., None]) + sm * wgt[..., None]
+    imgs[tile], insides[tile], handles[tile] = out, inside, (p, im, a)
+    stats[tile] = {'texels_weighted': int((wgt > 0).sum()), 'face_texels': int(inside.sum()),
+                   'mean_weight': round(float(wgt[inside].mean()) if inside.any() else 0, 3),
+                   'filter_s': round(time.perf_counter() - tf, 1)}
+ts = time.perf_counter()
+seam_st = stitch_seams(imgs, insides)
+if seam_st:
+    seam_st['sec'] = round(time.perf_counter() - ts, 1)
+for tile, (p, im, a) in handles.items():
+    out, inside = imgs[tile], insides[tile]
     # margin texels next to an island: grown from the smoothed island texels
     if MARGIN:
         v = np.where(inside[..., None], out, 0); k = inside.copy()
@@ -273,10 +362,7 @@ for p in paths:
     im.save_render(p + '.ism.exr', scene=sc)
     bpy.data.images.remove(im)
     os.replace(p + '.ism.exr', p)
-    stats[tile] = {'texels_weighted': int((wgt > 0).sum()), 'face_texels': int(inside.sum()),
-                   'mean_weight': round(float(wgt[inside].mean()) if inside.any() else 0, 3),
-                   'filter_s': round(time.perf_counter() - tf, 1)}
 print('ISLAND_SMOOTH', obj_name, json.dumps({'mode': MODE, 'sigma': SIGMA, 'radius': RADIUS, 'range': RANGE,
                                               't0': T0, 't1': T1, 'islands': n_isl, 'ids': ids_from,
                                               'islands_s': round(t_isl, 1), 'ids_s': round(t_ids, 1), 'tiles': stats,
-                                              'sec': round(time.perf_counter() - t_start, 1)}), flush=True)
+                                              'seams': seam_st, 'sec': round(time.perf_counter() - t_start, 1)}), flush=True)

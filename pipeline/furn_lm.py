@@ -1262,7 +1262,38 @@ def remove_duplicate_faces(obj, coplanar=True, cross_piece_only=False):
         bmesh.ops.delete(bm, geom=[bm.faces[i] for i in drop], context='FACES')
         bm.to_mesh(me)
         bm.free()
+    if cross_piece_only and 'lm_piece' in me.attributes and os.environ.get('LM_CROSS_COPLANAR', '1') == '1':
+        return int(len(drop)) + cross_piece_coplanar(obj)
     return int(len(drop)) + (remove_coplanar_overlaps(obj) if coplanar else 0)
+
+
+def cross_piece_coplanar(obj):
+    """Coplanar overlaps BETWEEN placements (kitchen: upper / lower cabinet sides, worktop and
+    carcass tops of neighbouring units). The per-model clean-up never sees them and the scene
+    step had dropped only exact copies, so they z-fought on the web. Only faces whose centre
+    lies inside another placement's box (+1 mm) are tested, against faces of other placements."""
+    me = obj.data
+    n = len(me.polygons)
+    pid = np.empty(n, np.int32); me.attributes['lm_piece'].data.foreach_get('value', pid)
+    cen = np.empty(n * 3, np.float32); me.polygons.foreach_get('center', cen); cen = cen.reshape(-1, 3)
+    nv = len(me.vertices)
+    co = np.empty(nv * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3)
+    ls_ = np.empty(n, np.int64); me.polygons.foreach_get('loop_start', ls_)
+    lt_ = np.empty(n, np.int64); me.polygons.foreach_get('loop_total', lt_)
+    lv = np.empty(len(me.loops), np.int64); me.loops.foreach_get('vertex_index', lv)
+    vpid = np.zeros(nv, np.int32); vpid[lv] = np.repeat(pid, lt_)
+    pieces = np.unique(pid)
+    lo = {p: co[vpid == p].min(0) - COPLANAR_TOL for p in pieces}
+    hi = {p: co[vpid == p].max(0) + COPLANAR_TOL for p in pieces}
+    cand = np.zeros(n, bool)
+    for p in pieces:
+        inside = np.all((cen >= lo[p]) & (cen <= hi[p]), 1) & (pid != p)
+        cand |= inside
+    t0 = time.perf_counter()
+    k = remove_coplanar_overlaps(obj, only=np.flatnonzero(cand).tolist(), pid=pid)
+    print('FURN_LM cross-piece coplanar: candidates', int(cand.sum()), 'of', n,
+          round(time.perf_counter() - t0, 1), 's', flush=True)
+    return k
 
 
 COPLANAR_TOL = 0.01   # 1 mm in 10 cm scene units
@@ -1311,12 +1342,15 @@ def split_flipped_tiles(prefix, name):
             p.replace(OUT / f'{prefix}_{name}_b.{t - 10 * B_ROWS}.exr')
 
 
-def remove_coplanar_overlaps(obj):
+def remove_coplanar_overlaps(obj, only=None, pid=None):
     """Exact copies were not all of it: the fridge still z-fought. Its doors carry a
     second, differently triangulated skin in the same plane (other face shapes, so the
     exact-copy test missed it). A face is dropped when another face lies within 1 mm of
     its centre, faces the same way and is larger (equal area: the later index goes).
-    The kept face covers it, so nothing visible is lost."""
+    The kept face covers it, so nothing visible is lost.
+    only / pid (joined scene mesh): test only the faces in `only` and compare them only with
+    faces of another placement (pid = lm_piece per face), e.g. a lower cabinet's top under
+    the worktop of the next unit."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     from bmesh.geometry import intersect_face_point
@@ -1364,12 +1398,14 @@ def remove_coplanar_overlaps(obj):
             cand[o] |= ncomp[gid] >= 2
         todo = np.flatnonzero(cand).tolist()
         print('FURN_LM coplanar candidates', len(todo), 'of', n, flush=True)
+    if only is not None:
+        todo = list(only)
     for i in todo:
         c = Vector(cen[i])
         ni = Vector(nrm[i])
         dropped = False
         for loc, _, j, _ in near(c, COPLANAR_TOL):
-            if j == i or float(nrm[i] @ nrm[j]) < 0.99:
+            if j == i or float(nrm[i] @ nrm[j]) < 0.99 or (pid is not None and pid[j] == pid[i]):
                 continue
             # the centre must project INTO face j: a neighbour in the same plane only
             # touches it at an edge (in-plane offset > 0), so tiny cloth triangles survive
@@ -1404,7 +1440,7 @@ def remove_coplanar_overlaps(obj):
         for q in [c] + [v.co + (c - v.co) * 0.25 for v in bm.faces[i].verts]:
             hit = False
             for loc, _, j, _ in near(q, COPLANAR_TOL):
-                if j == i or float(nrm[i] @ nrm[j]) < 0.99:
+                if j == i or float(nrm[i] @ nrm[j]) < 0.99 or (pid is not None and pid[j] == pid[i]):
                     continue
                 off = q - loc
                 if (off - Vector(nrm[j]) * off.dot(Vector(nrm[j]))).length > 1e-5:
@@ -1412,6 +1448,13 @@ def remove_coplanar_overlaps(obj):
                 d = (loc - q).dot(ni)                         # > 0: face j is in front
                 if d > 1e-6 or (abs(d) <= 1e-6 and j < i):
                     push.add(i)
+                    hit = True
+                    break
+                if pid is not None and (d < -1e-6 or abs(d) <= 1e-6):
+                    # scene pass: face j may not be a candidate itself (its centre outside this
+                    # placement's box), so the rear face is pushed from here (z-check: 1231 faces
+                    # in 20 placement pairs were left fighting without this)
+                    push.add(j)
                     hit = True
                     break
             if hit:

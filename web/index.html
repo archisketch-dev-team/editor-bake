@@ -132,7 +132,9 @@ const loader = new THREE.TextureLoader();
 const cache = new Map();
 const DELIV = manifest.delivery || null;
 // Before / After compare (?ab=<other web dir>/) loads the original PNG sheets on both sides
-const KTX = !!DELIV && qs.get('ktx') !== '0' && !qs.get('ab');
+// Before / After compare loads the original PNG sheets on both sides; ?ab=..&ktx=1 compares the
+// delivered KTX2 sheets instead (with ?lm=2k: the 2048 sheets)
+const KTX = !!DELIV && qs.get('ktx') !== '0' && (!qs.get('ab') || qs.get('ktx') === '1');
 const ktx2 = new KTX2Loader().setTranscoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/basis/').detectSupport(renderer);
 const gltfLoader = () => new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 // lm_compress.py stores the sheets as WebP lossless (half the bytes, bit-exact)
@@ -174,6 +176,7 @@ async function upgradeTextures(onProgress) {
     full.colorSpace = prev.colorSpace; full.wrapS = prev.wrapS; full.wrapT = prev.wrapT;
     full.anisotropy = prev.anisotropy; full.channel = prev.channel;
     full.minFilter = full.mipmaps && full.mipmaps.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+    full.userData.path = prev.userData.path; full.userData.ktxRel = prev.userData.ktx;   // A/B swap by path
     for (const u of users.get(prev)) u.value = full;
     prev.dispose();
     done++; onProgress && onProgress(done, list.length);
@@ -1080,8 +1083,9 @@ if (COMB) {
 syncLightMode();
 if (KTX) {
   const t0 = performance.now();
-  upgradeTextures((d, n) => { $('perf').dataset.tex = `텍스처 KTX2 ${d}/${n}`; })
+  const up = upgradeTextures((d, n) => { $('perf').dataset.tex = `텍스처 KTX2 ${d}/${n}`; })
     .then(() => { $('perf').dataset.tex = `텍스처 KTX2 완료 ${((performance.now() - t0) / 1000).toFixed(1)}초`; captureRoomsAgain(); });
+  if (qs.get('ab')) await up;                    // A/B on KTX2: B is loaded for the same sheets below
 }
 function captureRoomsAgain() {   // probes again with the full textures
   const cc = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
@@ -1143,8 +1147,15 @@ if (AB) {
     for (const s of slots) {
       if (sideB.tex.has(s.path)) continue;
       if (s.path.includes('_alpha.') && !sideB.alpha) { sideB.tex.set(s.path, null); continue; }
-      const t = loader.load(AB + s.path, undefined, undefined, () => showErr('B 파일 로드 실패: ' + AB + s.path));
-      for (const k of ['colorSpace', 'wrapS', 'wrapT', 'anisotropy', 'generateMipmaps', 'minFilter', 'channel', 'flipY']) t[k] = s.a[k];
+      let t;
+      if (s.a.userData.ktxRel) {                 // KTX2 compare: the same delivered sheet of B
+        t = await ktx2.loadAsync(AB + s.a.userData.ktxRel).catch(() => { showErr('B 파일 로드 실패: ' + AB + s.a.userData.ktxRel); return null; });
+        if (!t) continue;
+        for (const k of ['colorSpace', 'wrapS', 'wrapT', 'anisotropy', 'minFilter', 'channel']) t[k] = s.a[k];
+      } else {
+        t = loader.load(AB + s.path, undefined, undefined, () => showErr('B 파일 로드 실패: ' + AB + s.path));
+        for (const k of ['colorSpace', 'wrapS', 'wrapT', 'anisotropy', 'generateMipmaps', 'minFilter', 'channel', 'flipY']) t[k] = s.a[k];
+      }
       t.userData.path = s.path;
       sideB.tex.set(s.path, t);
     }
