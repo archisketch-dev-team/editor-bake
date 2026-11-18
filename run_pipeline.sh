@@ -110,8 +110,15 @@ if want space_unwrap && fresh space_unwrap "$K_SU" "$SW/space_unwrap.blend"; the
   require_file "$SW/space_unwrap.blend" "space unwrap"
   done_stage space_unwrap "$K_SU"
 fi
-K_SP=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code space_lm.py white_materials.py space_repack.py)" "$EB_SPACE_WHITE_GROUP")
+K_SP=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code space_lm.py white_materials.py space_repack.py)" "$EB_SPACE_WHITE_GROUP" \
+  "${EB_SPACE_PACK:-grid}" "${EB_SPACE_TEXEL_SCALE:-2.2}" "${EB_SPACE_WHITE_NO_AO:-0}")
+export WHITE_NO_AO="${EB_SPACE_WHITE_NO_AO:-0}"         # 1: space BAKE_WHITE without the AO node (plain white), A/B test
+# EB_SPACE_PACK=udim: space islands x EB_SPACE_TEXEL_SCALE over several 4096 tiles (pipeline/space_repack.py);
+# the layout is saved once in space_uv_pack.npz and reused by the furniture prebake and space.glb
+export SPACE_PACK="${EB_SPACE_PACK:-grid}" SPACE_TEXEL_SCALE="${EB_SPACE_TEXEL_SCALE:-2.2}" SPACE_UV_CACHE="$P/space_uv_pack.npz"
+export ATLAS_INSET_PX="${EB_LM_UV_INSET_PX:-0}"           # qa/glb_atlas_check.py allows the web UV inset
 if want space_prebake && fresh space_prebake "$K_SP" "$P/space_prebake_4k_white.blend"; then
+  rm -f "$SPACE_UV_CACHE"
   step space_prebake env LM_PREBAKE_ONLY=1 "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/space_lm.py" -- \
     bake - "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT"
   step space_white blender --python "$EB_PIPE/white_materials.py" -- "$SW/space_bake_working.blend" "$P/space_prebake_white.blend" \
@@ -140,10 +147,13 @@ if want furn_unwrap && fresh furn_unwrap "$K_FU" "$FW/furn_unwrap_high.blend"; t
   fi
   done_stage furn_unwrap "$K_FU"
 fi
-K_RP=$(key "$K_FU" "$(code lm_repack.py)")
+K_RP=$(key "$K_FU" "$(code lm_repack.py)" "${EB_FURN_PX_PER_CM:-1.0}" "${EB_FURN_MAX_TILES:-4}" "${EB_FURN_MIN_ISLAND_PX:-6}" "${EB_FURN_MIN_SIDE_PX:-16}")
 if want repack && fresh repack "$K_RP" "$FW/furn_unwrap_high_base.blend" "$FW/furn_unwrap_high.blend"; then
   cp "$FW/furn_unwrap_high.blend" "$FW/furn_unwrap_high_base.blend"
-  step repack env LM_TILE=4096 LM_MAX_TILES=4 LM_MAX_BOOST=2 "$EB_BLENDER" -b --python-exit-code 1 \
+  # EB_FURN_PX_PER_CM / EB_FURN_MAX_TILES: furniture atlas texel density (UV3 scale only, UV2 kept) and page limit;
+  # EB_FURN_MIN_ISLAND_PX: thin-part boost target, scale it with the density (6 x k) or boosted parts grow less than k
+  step repack env LM_TILE=4096 LM_MAX_TILES="${EB_FURN_MAX_TILES:-4}" LM_PX_PER_CM="${EB_FURN_PX_PER_CM:-1.0}" \
+    LM_MIN_ISLAND_PX="${EB_FURN_MIN_ISLAND_PX:-6}" LM_MIN_SIDE_PX="${EB_FURN_MIN_SIDE_PX:-16}" LM_MAX_BOOST=2 "$EB_BLENDER" -b --python-exit-code 1 \
     --python "$EB_PIPE/lm_repack.py" -- "$FW/furn_unwrap_high_base.blend" "$FW/furn_unwrap_high.blend"
   done_stage repack "$K_RP"
 fi
@@ -158,15 +168,24 @@ web_prepare() {
   rsync -a --delete --exclude glbtest --exclude plannertest --exclude lm_fast --exclude lmc --exclude 'furniture*.glb' \
     --exclude '*_before*' --exclude 'debug_*' --exclude bake_status.json "$EB_WEB_BASE/" "$WEB/"
   cp "$EB_REPO/web/index.html" "$WEB/index.html"          # the viewer of this repository version
+  if [ "$SPACE_PACK" = udim ]; then                        # space.glb / manifest: one mesh per space lightmap tile
+    step space_glb_udim python3 "$EB_PIPE/space_glb_udim.py" "$WEB" "$SPACE_UV_CACHE"
+  fi
+  if [ "${EB_LM_UV_INSET_PX:-0}" != 0 ]; then              # lightmap UV islands pulled in after the bake (web only)
+    step space_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/space.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
+  fi
   mkdir -p "$WEB/lmc"; find "$WEB/lmc" -type f -delete    # sheets of an earlier bake never mix in
   step web_glb env FURN_MODE=high "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
+  if [ "${EB_LM_UV_INSET_PX:-0}" != 0 ]; then
+    step furn_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/furniture_high.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
+  fi
   step web_manifest python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" "$EB_FURN_SAMPLES" "$EB_SPACE_SAMPLES"
   if [ "${EB_WEB_EARLY_OPT:-1}" = 1 ]; then
     step web_opt_early env EB_WEBOPT_TOOLS="$EB_WEBOPT_TOOLS" WEB_ASSET_STORE="$EB_WEB_ASSET_STORE" python3 "$EB_PIPE/web_opt.py" "$WEB"
   fi
   done_stage web_prepare "$K_WG"
 }
-K_WG=$(key "$K_RP" "$(code furn_web.py web_manifest_combined.py web_opt.py)" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html")
+K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py web_manifest_combined.py web_opt.py space_glb_udim.py lm_uv_inset.py)" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
   if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
@@ -177,7 +196,7 @@ if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifes
   fi
 fi
 
-K_FP=$(key "$K_RP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)")
+K_FP=$(key "$K_RP" "$K_SP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)")
 if want furn_prebake && fresh furn_prebake "$K_FP" "$P/furniture_prebake_nf.blend"; then
   step furn_prebake env FURN_MODE=high LM_TILE=4096 LM_SAVE_PREBAKE="$P/furniture_prebake.blend" LM_PREBAKE_ONLY=1 \
     "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_lm.py" -- bake "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY"
@@ -268,14 +287,22 @@ fi
 
 # ---------------------------------------------------------------- fill, denoise, PNG (one process per sheet)
 par() {  # run the given commands (one per argument, bash -c strings) side by side, fail if any fails
+  # EB_PAR_MAX: at most this many at once (0 = all; many atlas pages x one Blender each can exhaust RAM)
   local pids=() rc=0 c
-  for c in "$@"; do bash -c "$c" & pids+=($!); done
-  for c in "${pids[@]}"; do wait "$c" || rc=$?; done
+  for c in "$@"; do
+    if [ "${EB_PAR_MAX:-0}" -gt 0 ]; then
+      while [ "$(jobs -rp | wc -l)" -ge "$EB_PAR_MAX" ]; do wait -n || rc=$?; done
+    fi
+    bash -c "$c" & pids+=($!)
+  done
+  for c in "${pids[@]}"; do wait "$c" 2>/dev/null || { s=$?; [ $s -ne 127 ] && rc=$s; }; done
   return $rc
 }
-K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py)")
+K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py)" "${EB_LM_ZERO:-fill}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
 if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; then
   rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
+  # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
+  export LM_ZERO="${EB_LM_ZERO:-fill}" LM_FILL_SRC="${EB_LM_FILL_SRC:-raw}" LM_EDGE_LEAK="${EB_LM_EDGE_LEAK:-0}"
   CMDS=()
   for t in $(ls "$RAW" | sed -nE 's/^Furniture_High_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
     CMDS+=("LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
@@ -284,17 +311,22 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   step post par "${CMDS[@]}"
   done_stage post "$K_PO"
 fi
-K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py)" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
+K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
   "${EB_DENOISE_FILTER:-rt}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
-  "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}")
+  "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}" \
+  "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
   rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
   ls "$DN"/*.exr > "$DN/list.txt"
-  if [ "${EB_DENOISE_FILTER:-rt}" = rtlm ]; then        # OIDN RTLightmap (lightmap model), OIDN CLI on the CPU
+  if [ "${EB_DENOISE_FILTER:-rt}" = comp ]; then        # compositor graph of assets/comp_denoise.blend (Denoise + masked blur)
+    mapfile -t EXRS < "$DN/list.txt"
+    step denoise "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/comp_denoise.py" -- \
+      "$EB_REPO/assets/comp_denoise.blend" "${EXRS[@]}"
+  elif [ "${EB_DENOISE_FILTER:-rt}" = rtlm ]; then        # OIDN RTLightmap (lightmap model), OIDN CLI on the CPU
     require_file "${EB_OIDN:-}" "oidnDenoise (EB_OIDN) for EB_DENOISE_FILTER=rtlm"
     mapfile -t EXRS < "$DN/list.txt"
-    step denoise "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/oidn_rtlm.py" -- "$EB_OIDN" "${EXRS[@]}"
+    step denoise env OIDN_DEVICE="${EB_OIDN_DEVICE:-cpu}" "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/oidn_rtlm.py" -- "$EB_OIDN" "${EXRS[@]}"
   elif is_windows_exe "$EB_DENOISE_BLENDER"; then        # WSL -> Windows Blender (GPU compositor): Windows paths
     while read -r f; do to_windows "$f"; done < "$DN/list.txt" > "$DN/list_win.txt"
     step denoise "$EB_DENOISE_BLENDER" -b --factory-startup --python-exit-code 1 --python "$(to_windows "$EB_PIPE/gpu_dn_win.py")" -- \
@@ -304,17 +336,34 @@ if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"
       "$EB_DENOISE_DEVICE" "@$DN/list.txt"
   fi
   # EB_ISLAND_SMOOTH: same-UV-island post blur of the denoised sheets (pipeline/island_smooth.py)
-  #   space = space sheet only, all = space and furniture; EB_ISM_MODE / EB_ISM_SIGMA / EB_ISM_RANGE pass through
+  #   space = space sheet only, furniture = furniture sheets only, all = space and furniture; EB_ISM_MODE / EB_ISM_SIGMA / EB_ISM_RANGE pass through
   ISM_ENV=(env ISM_IDS_CACHE="$R/ism_ids" ISM_MODE="${EB_ISM_MODE:-noisy}" ISM_SIGMA="${EB_ISM_SIGMA:-2}" ISM_RANGE="${EB_ISM_RANGE:-0}"
-           ISM_T0="${EB_ISM_T0:-0.02}" ISM_T1="${EB_ISM_T1:-0.06}")
+           ISM_T0="${EB_ISM_T0:-0.02}" ISM_T1="${EB_ISM_T1:-0.06}" ISM_SELECT="${EB_ISM_SELECT:-all}" ISM_NARROW_PX="${EB_ISM_NARROW_PX:-6}"
+           ISM_EDGE_LOG="${EB_ISM_EDGE_LOG:-0}")
   if [ "${EB_ISLAND_SMOOTH:-0}" = space ] || [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then
     step island_smooth "${ISM_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 "$P/space_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
       Space_Lightmap SimpleBake "$DN/Space_Lightmap_combined.1001.exr"
   fi
-  if [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then
-    step island_smooth_furniture "${ISM_ENV[@]}" ISM_MODE="${EB_FURN_ISM_MODE:-${EB_ISM_MODE:-noisy}}" ISM_SEAM="${EB_ISM_SEAM:-0}" \
+  if [ "${EB_ISLAND_SMOOTH:-0}" = all ] || [ "${EB_ISLAND_SMOOTH:-0}" = furniture ]; then
+    # one Blender per sheet, EB_ISM_PAR at a time. Default 1 (all sheets in one process): measured 2026-11-18,
+    # 8 sheets 525 s in one process, 736 s with 2 at a time (RAM 24 of 29 GB, CPU shared), 3 at a time ran out of RAM
+    ism_one() { "${ISM_ENV[@]}" ISM_MODE="${EB_FURN_ISM_MODE:-${EB_ISM_MODE:-noisy}}" ISM_SEAM="${EB_ISM_SEAM:-0}" \
       "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/island_smooth.py" -- \
-      Furniture_High SimpleBake "$DN"/Furniture_High_combined.*.exr
+      Furniture_High SimpleBake "$@"; }
+    ism_par() {
+      local f rc=0 pids=() n="${EB_ISM_PAR:-1}"
+      if [ "${EB_ISM_SEAM:-0}" = 1 ] || [ "$n" -le 1 ]; then ism_one "$DN"/Furniture_High_combined.*.exr; return; fi
+      # tile 1001 first and alone: it bakes / caches the island ids the other sheets read (ISM_IDS_CACHE)
+      ism_one "$DN"/Furniture_High_combined.1001.exr || return $?
+      for f in "$DN"/Furniture_High_combined.*.exr; do      # seam stitch needs all sheets in one process (above)
+        [ "${f##*.1001.}" = exr ] && continue
+        while [ "$(jobs -rp | wc -l)" -ge "$n" ]; do wait -n || rc=$?; done
+        ism_one "$f" & pids+=($!)
+      done
+      for f in "${pids[@]}"; do wait "$f" 2>/dev/null || { s=$?; [ $s -ne 127 ] && rc=$s; }; done
+      return $rc
+    }
+    step island_smooth_furniture ism_par
   fi
   CMDS=()
   while read -r f; do

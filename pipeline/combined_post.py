@@ -6,6 +6,7 @@ furn_web.py (a per-texel max flips between neighbours: salt and pepper). Texels 
 (alpha 0 in the bake; older bakes without coverage alpha: RGB 0) and written texels at exactly
 0 (sample point buried in other geometry; sub-texel faces, faces closed on both sides, UV gaps) are
 filled from their written neighbours (furn_web.fill, 4-neighbour average, repeated).
+A/B switches LM_ZERO, LM_FILL_SRC, LM_EDGE_LEAK: see below (defaults = the behaviour above).
 Run: blender -b --factory-startup --python combined_post.py -- <in_dir> <out_dir> <prefix> [b_rows]
 """
 import json, os, re, sys
@@ -77,6 +78,74 @@ def _fill_flood(values, known, w, h, iterations=64, return_mask=False):
     return v.reshape(values.shape)
 
 
+# Each switch below is one A/B factor; the defaults are the behaviour before they were added.
+# LM_ZERO: fill (default) = written texels at exactly 0 are filled like unwritten ones (see the loop);
+# keep = the alpha coverage is used as is, a written 0 stays 0; classify = only zeros inside solid zero
+# areas are filled (known_mask). lp1 64 spp space sheet: 21.5 % of the island texels are 0, 92 % of them in
+# zero areas > 2000 texels (buried), but in dim light (neighbours 0.003-0.03) 32-38 % of the texels are
+# scattered zeros of the 1-bounce light itself; filling those raised the dim areas 1.8x (15x15 means).
+ZERO = os.environ.get('LM_ZERO', 'fill')
+# LM_FILL_SRC: what the fill grows from. raw (default): the written texels as baked. smooth: their 5x5 mean
+# over written texels, so the margin is not a streak of single noisy rim texels (OIDN reads those streaks as
+# structure; lp1 space sheet, border band roughness after RTLightmap 0.082 -> 0.052).
+FILL_SRC = os.environ.get('LM_FILL_SRC', 'raw')
+# LM_EDGE_LEAK: rim texels (<= 1 texel from the unwritten area) darker than this x the written texels 3+
+# texels further in are filled like unwritten ones (sample points touching other geometry). 0 (default) = off.
+EDGE_LEAK = float(os.environ.get('LM_EDGE_LEAK', '0'))
+LUM = np.array([.2126, .7152, .0722], np.float32)
+
+
+def box(x, r):
+    k = 2 * r + 1
+    pad = [(r + 1, r), (r + 1, r)] + [(0, 0)] * (x.ndim - 2)
+    c = np.cumsum(np.cumsum(np.pad(x, pad), 0, dtype=np.float64), 1)
+    return ((c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]) / (k * k)).astype(np.float32)
+
+
+def masked_mean(v, m, r):
+    mm = m.astype(np.float32)
+    return box(v * mm[..., None], r) / np.maximum(box(mm, r), 1e-6)[..., None]
+
+
+def drop_leaks(v, m):
+    """written mask without the dark rim texels (EDGE_LEAK)"""
+    deep, rim = m.copy(), np.zeros_like(m)
+    for i in range(2):                                         # 8-neighbour erosion: deep = 3+ texels in
+        e = deep.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                e &= np.roll(deep, (dy, dx), (0, 1))
+        if i == 0:
+            rim = m & ~e
+        deep = e
+    near_deep = box(deep.astype(np.float32), 3) > 0
+    y_in = masked_mean(v, deep, 3) @ LUM
+    y_rim = masked_mean(v, m, 1) @ LUM
+    leak = rim & near_deep & (y_rim < EDGE_LEAK * y_in)
+    return m & ~leak, int(leak.sum())
+
+
+def known_mask(rgb, cov, w, h):
+    """texels the fill keeps (the rest is filled from them). LM_ZERO=fill: written and not 0. keep: written
+    (alpha coverage as is). classify: written, except zeros inside a solid zero area (>= 96 % of the written
+    texels of their 5x5 are 0, grown 2 texels through zeros): buried sample points; scattered zeros in dim light are kept."""
+    nzm = cov & (rgb.max(1) > 0)
+    if ZERO == 'fill':
+        return nzm, int((cov & ~nzm).sum())
+    if ZERO == 'keep':
+        return cov.copy(), 0
+    zr = (cov & ~nzm).reshape(h, w)
+    # share of zeros among the written texels of the 5x5 (an island border does not make a buried area look scattered)
+    share = box(zr.astype(np.float32), 2) / np.maximum(box(cov.reshape(h, w).astype(np.float32), 2), 1e-6)
+    bur = zr & (share >= 0.96 - 1e-6)
+    for _ in range(2):
+        g = bur.copy()
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            g |= np.roll(bur, (dy, dx), (0, 1))
+        bur = zr & g
+    return cov & ~bur.ravel(), int(bur.sum())
+
+
 def load(p):
     """RGB and the written mask. Bakes from combined_setup.py carry coverage in alpha
     (0 = never written); older bakes have alpha 1 everywhere and fall back to RGB > 0."""
@@ -114,11 +183,12 @@ for t in base:
     st = {'coverage': 'alpha' if cov_a else 'rgb>0 (legacy bake)', 'unwritten': round(float((~wa).mean()), 4),
           'written_zero': round(float((wa & (a.max(1) <= 0)).mean()), 4),
           'written_below_1e-3': round(float((wa & (a.max(1) > 0) & (a.max(1) < 1e-3)).mean()), 4)}
-    wa &= a.max(1) > 0
+    wa_cov = wa.copy()
+    wa, st['zero_buried'] = known_mask(a, wa_cov, w, h)
     st['front_zero'] = round(float((~wa).mean()), 4)
     if tb in tiles:
         b, wb, _, _, _ = load(os.path.join(src, f'{prefix}.{tb}.exr'))
-        wb &= b.max(1) > 0
+        wb, _ = known_mask(b, wb, w, h)
         known = wa | wb
         pick_b = box3(b.mean(1)[:, None], wb, w, h)[:, 0] > box3(a.mean(1)[:, None], wa, w, h)[:, 0]
         pick_b &= wb                                   # never pick an unwritten back texel
@@ -129,7 +199,12 @@ for t in base:
                   both_zero=round(float((~known).mean()), 4))
     else:
         v, written = a, wa
-    out = fill(v, written, w, h)
+    v3, m2 = v.reshape(h, w, 3), written.reshape(h, w)
+    if EDGE_LEAK > 0:
+        m2, st['rim_leak_filled'] = drop_leaks(v3, m2)
+    src_v = masked_mean(v3, m2, 2) if FILL_SRC == 'smooth' else v3
+    filled = fill(src_v.reshape(-1, 3), m2.ravel(), w, h)
+    out = np.where(m2.ravel()[:, None], v, filled)
     st['zero_after_fill'] = round(float((out.max(1) <= 0).mean()), 6)
     save(os.path.join(dst, f'{prefix}.{t}.exr'), out, w, h)
     stats[t] = st

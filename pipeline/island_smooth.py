@@ -22,7 +22,7 @@ Island id per texel: Python rasterisation for small meshes, a 1-sample Cycles EM
 Run: blender -b <prebake_combined.blend> --python island_smooth.py -- <object> <uv_layer> <dn_exr> [<dn_exr> ...]
      (in place; tile number from the file name, <name>.<tile>.exr)
 Env: ISM_MODE (noisy), ISM_SIGMA (2.0), ISM_RADIUS (2.5 x sigma), ISM_RANGE (0), ISM_T0 (0.02), ISM_T1 (0.06),
-     ISM_MARGIN (4), ISM_BAKE_IDS (auto)"""
+     ISM_MARGIN (4), ISM_BAKE_IDS (auto), ISM_SELECT (all | narrow), ISM_NARROW_PX (6), ISM_EDGE_LOG (0 = off)"""
 import bpy, sys, os, json, time, tempfile
 import numpy as np
 
@@ -119,9 +119,12 @@ def bake_ids():
     col = np.zeros((nf, 4), np.float32); col[:, 0] = isl + 1; col[:, 3] = 1
     att.data.foreach_set('color', col.ravel())
     w, h = SIZES[tiles[0]]
+    # all atlas tiles of the mesh, not only the sheets passed: one process per sheet (EB_ISM_PAR) reads
+    # the ids of its tile from the cache the first (tile 1001) process wrote
+    bake_tiles = sorted(set(ftile.tolist()) | set(tiles))
     img = bpy.data.images.new('_ism_ids', w, h, float_buffer=True, alpha=False, tiled=True)
     img.colorspace_settings.name = 'Non-Color'
-    for t in tiles:
+    for t in bake_tiles:
         if t != 1001:
             img.tiles.new(t)
     for t in img.tiles:
@@ -155,7 +158,7 @@ def bake_ids():
     d = tempfile.mkdtemp()
     img.filepath_raw = os.path.join(d, 'ids.<UDIM>.exr'); img.file_format = 'OPEN_EXR'; img.save()
     res = {}
-    for t in tiles:
+    for t in bake_tiles:
         im = bpy.data.images.load(os.path.join(d, f'ids.{t}.exr'))
         a = np.empty(w * h * 4, np.float32); im.pixels.foreach_get(a)
         res[t] = np.rint(a.reshape(h, w, 4)[..., 0]).astype(np.int32) - 1
@@ -172,7 +175,7 @@ import hashlib
 hk = hashlib.sha1()
 for arr in (uv, ls, lt, lv):
     hk.update(np.ascontiguousarray(arr).tobytes())
-hk.update(json.dumps(sorted(SIZES.items())).encode())
+hk.update(json.dumps(sorted(set(SIZES.values()))).encode())   # sheet size only: one id cache for any subset of sheets
 CACHE = os.environ.get('ISM_IDS_CACHE')
 cfile = os.path.join(CACHE, f'{obj_name}_{hk.hexdigest()[:16]}.npz') if CACHE else None
 ids_from = 'bake' if use_bake else 'raster'
@@ -301,6 +304,46 @@ def stitch_seams(img_by_tile, inside_by_tile):
     return st
 
 
+SELECT = os.environ.get('ISM_SELECT', 'all')
+NARROW_PX = int(os.environ.get('ISM_NARROW_PX', '6'))
+EDGE_LOG = float(os.environ.get('ISM_EDGE_LOG', '0'))
+
+
+def select_mask(rgb, ids, inside):
+    """ISM_SELECT=narrow: only islands whose half width (largest distance to the island border, 4-neighbour
+    erosion steps) is at most ISM_NARROW_PX texels: the narrow strips OIDN leaves noisy; big walls and floors
+    keep the OIDN result. ISM_EDGE_LOG > 0: no smoothing within 2 texels of a shading edge (log light contrast
+    across 4 texels of the same island above it: contact shadows, wall / ceiling corners, window shadows).
+    The noise measure of ISM_MODE=noisy alone also fires on such edges (lp1 space sheet, T0/T1 0.006/0.02:
+    84 % of the shading-edge texels weighted)."""
+    keep = inside.astype(np.float32)
+    if SELECT == 'narrow':
+        cur = inside.copy(); level = np.zeros(ids.shape, np.int32)
+        for k in range(1, NARROW_PX + 2):
+            nxt_ = cur.copy()
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nxt_ &= np.roll(cur, (dy, dx), (0, 1)) & (np.roll(ids, (dy, dx), (0, 1)) == ids)
+            cur = nxt_; level[cur] = k
+            if not cur.any():
+                break
+        hw = np.zeros(int(ids.max()) + 1, np.int32)
+        np.maximum.at(hw, ids[inside], level[inside])
+        keep *= (hw[np.maximum(ids, 0)] <= NARROW_PX)
+    if EDGE_LOG > 0:
+        L = np.log(np.maximum(rgb.mean(2), 1e-4))
+        e = np.zeros(ids.shape, bool)
+        for ax in (0, 1):
+            ok = (np.roll(ids, 2, ax) == ids) & (np.roll(ids, -2, ax) == ids) & inside
+            e |= ok & (np.abs(np.roll(L, 2, ax) - np.roll(L, -2, ax)) > EDGE_LOG)
+        for _ in range(2):
+            g = e.copy()
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                g |= np.roll(e, (dy, dx), (0, 1))
+            e = g
+        keep *= ~e
+    return keep
+
+
 SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 stats = {}
 imgs, insides, handles = {}, {}, {}
@@ -334,6 +377,8 @@ for p in paths:
         nz = np.abs(lum - b3) / np.maximum(b3, 1e-4) * m
         loc = box(nz, 2) / np.maximum(box(m, 2), 1e-6)
         wgt = np.clip((loc - T0) / (T1 - T0), 0, 1) * m
+    if SELECT == 'narrow' or EDGE_LOG > 0:
+        wgt = wgt * select_mask(rgb, ids, inside)
     out = rgb * (1 - wgt[..., None]) + sm * wgt[..., None]
     imgs[tile], insides[tile], handles[tile] = out, inside, (p, im, a)
     stats[tile] = {'texels_weighted': int((wgt > 0).sum()), 'face_texels': int(inside.sum()),

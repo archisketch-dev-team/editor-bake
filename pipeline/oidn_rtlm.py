@@ -19,7 +19,7 @@ for p in paths:
     with open(src, 'wb') as f:                                   # PFM rows bottom to top = Blender order
         f.write(f'PF\n{w} {h}\n-1.0\n'.encode()); f.write(rgb.astype('<f4').tobytes())
     tf = time.perf_counter()
-    r = subprocess.run([exe, '-d', 'cpu', '-f', 'RTLightmap', '--hdr', src, '-o', dst], capture_output=True, text=True)
+    r = subprocess.run([exe, '-d', os.environ.get('OIDN_DEVICE', 'cpu'), '-f', 'RTLightmap', '--hdr', src, '-o', dst], capture_output=True, text=True)
     if r.returncode != 0 or not os.path.exists(dst):
         raise SystemExit(f'oidnDenoise failed on {p}: {r.stdout[-400:]} {r.stderr[-400:]}')
     with open(dst, 'rb') as f:

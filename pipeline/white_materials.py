@@ -15,6 +15,7 @@ from an AO node (Distance 7), roughness RO, windows / holes through the engine T
 Furniture keeps the plain group built here. Do not merge the two or change the AO settings
 without an image A/B against the current result.
 """
+import os
 import sys
 import bpy
 
@@ -32,6 +33,16 @@ def load_group(path):
         b.node_groups = ['BAKE_WHITE']
     g = b.node_groups[0]
     g.name = 'BAKE_WHITE'
+    if os.environ.get('WHITE_NO_AO', '0') == '1':
+        # A/B 2026-11-18 (EB_SPACE_WHITE_NO_AO=1): plain white base colour instead of the AO node (Distance 7)
+        bsdf = next(n for n in g.nodes if n.type == 'BSDF_PRINCIPLED')
+        sock = bsdf.inputs['Base Color']
+        for l in list(sock.links):
+            g.links.remove(l)
+        sock.default_value = (1.0, 1.0, 1.0, 1.0)
+        for n in [n for n in g.nodes if n.type == 'AMBIENT_OCCLUSION']:
+            g.nodes.remove(n)
+        print('WHITE_MATERIALS group from library: AO removed, base colour white', flush=True)
     return g
 
 

@@ -1267,6 +1267,92 @@ def remove_duplicate_faces(obj, coplanar=True, cross_piece_only=False):
     return int(len(drop)) + (remove_coplanar_overlaps(obj) if coplanar else 0)
 
 
+def push_regions(bm, pid, pairs):
+    """Scene pass: move whole flat panels back so no two overlapping panels share a depth.
+    pairs: (back_face, front_face) of coplanar overlaps between placements.
+    No split: splitting one triangle off a flat door and moving it opened a crack along the
+    triangle edge (a dark diagonal on mesh_38 / archi_7.001); a panel (same placement, same plane,
+    connected by shared vertex positions; models split by Edge Split meet only by position) moves
+    by moving its vertices, so neighbouring side faces just stretch.
+    Layers (2026-11-18): the old rule pushed every 'back' panel by the same 0.5 mm. A panel that was
+    the back of one overlap and a neighbour that was the back of ANOTHER overlap both moved 0.5 mm
+    and stayed coplanar with each other (upper cabinet archi_7.001 / archi_22.001 0.01 mm apart,
+    corner units). Now every panel gets depth = 1 + depth of the panels in front of it (longest path;
+    a cycle is broken at the edge whose back panel has the higher placement id) and moves back by
+    depth x PUSH_BACK, so every overlapping pair ends at least PUSH_BACK apart."""
+    bm.faces.ensure_lookup_table(); bm.verts.ensure_lookup_table()
+    vkey = lambda v: (round(v.co.x / 1e-3), round(v.co.y / 1e-3), round(v.co.z / 1e-3))
+    seeds = {f for pr in pairs for f in pr}
+    at_pos = {}
+    cand_p = {int(pid[s]) for s in seeds}
+    for f in bm.faces:
+        if int(pid[f.index]) in cand_p:
+            for v in f.verts:
+                at_pos.setdefault(vkey(v), []).append(f)
+    panel = {}                                   # face -> panel id
+    members = []
+    for s in seeds:
+        if s in panel:
+            continue
+        k = len(members); members.append([s]); panel[s] = k
+        f0 = bm.faces[s]; n0 = f0.normal.copy(); c0 = f0.verts[0].co.copy()
+        stack = [f0]
+        while stack:
+            f = stack.pop()
+            for v in f.verts:
+                for g in at_pos.get(vkey(v), ()):
+                    if g.index in panel or pid[g.index] != pid[s]:
+                        continue
+                    if g.normal.dot(n0) < 0.999 or abs((g.verts[0].co - c0).dot(n0)) > COPLANAR_TOL:
+                        continue
+                    panel[g.index] = k; members[k].append(g.index); stack.append(g)
+    front_of = {}                                # back panel -> set of panels in front of it
+    for b, f in pairs:
+        pb, pf = panel[b], panel[f]
+        if pb != pf:
+            front_of.setdefault(pb, set()).add(pf)
+    ppid = [int(pid[m[0]]) for m in members]
+    depth = {}
+    state = {}
+    def dep(p):                                  # iterative longest path, cycle-safe
+        stack = [(p, iter(sorted(front_of.get(p, ()))))]
+        state[p] = 1
+        best = {p: 0}
+        while stack:
+            q, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                stack.pop(); state[q] = 2; depth[q] = best[q]
+                if stack:
+                    par = stack[-1][0]; best[par] = max(best[par], depth[q] + 1)
+                continue
+            if state.get(nxt) == 2:
+                best[q] = max(best[q], depth[nxt] + 1)
+            elif state.get(nxt) == 1:            # cycle: keep the edge only if q has the higher placement id
+                if ppid[q] > ppid[nxt]:
+                    best[q] = max(best[q], 1)
+            else:
+                state[nxt] = 1; best[nxt] = 0; stack.append((nxt, iter(sorted(front_of.get(nxt, ())))))
+    for p in range(len(members)):
+        if p not in depth:
+            dep(p)
+    vmove = {}
+    moved = 0
+    for p, fs in enumerate(members):
+        if depth.get(p, 0) <= 0:
+            continue
+        moved += len(fs)
+        for i in fs:
+            for v in bm.faces[i].verts:
+                if v.index not in vmove or vmove[v.index][0] < depth[p]:
+                    vmove[v.index] = (depth[p], bm.faces[i].normal.copy())
+    for vi, (k, n) in vmove.items():
+        bm.verts[vi].co -= n.normalized() * (PUSH_BACK * k)
+    report['coplanar_pushed'] = moved
+    report['coplanar_layers'] = max(depth.values()) if depth else 0
+    return moved
+
+
 def cross_piece_coplanar(obj):
     """Coplanar overlaps BETWEEN placements (kitchen: upper / lower cabinet sides, worktop and
     carcass tops of neighbouring units). The per-model clean-up never sees them and the scene
@@ -1365,6 +1451,7 @@ def remove_coplanar_overlaps(obj, only=None, pid=None):
     area = np.empty(n, np.float32); me.polygons.foreach_get('area', area)
     drop = []
     push = set()
+    pairs = []                                    # scene pass: (back face, front face)
     near = tree.find_nearest_range
     todo = range(n)
     if os.environ.get('LM_COPLANAR_FAST', '0') == '1':
@@ -1446,21 +1533,38 @@ def remove_coplanar_overlaps(obj, only=None, pid=None):
                 if (off - Vector(nrm[j]) * off.dot(Vector(nrm[j]))).length > 1e-5:
                     continue
                 d = (loc - q).dot(ni)                         # > 0: face j is in front
-                if d > 1e-6 or (abs(d) <= 1e-6 and j < i):
-                    push.add(i)
+                if pid is not None:
+                    # scene pass: one rule per placement pair, so a whole skin moves together.
+                    # Rear face goes back; exactly coplanar (|d| <= 1 um): the higher placement id
+                    # goes back. Face j may not be a candidate itself (centre outside this
+                    # placement's box), so it is pushed from here. The old tie rule (face index)
+                    # pushed some triangles of each skin: the door showed front and rear skins
+                    # in a diagonal patchwork (mesh_38, archi_7.001).
+                    if abs(d) <= 1e-6:
+                        back, front = (i, j) if pid[i] > pid[j] else (j, i)
+                    else:
+                        back, front = (i, j) if d > 0 else (j, i)
+                    push.add(back); pairs.append((back, front))
                     hit = True
                     break
-                if pid is not None and (d < -1e-6 or abs(d) <= 1e-6):
-                    # scene pass: face j may not be a candidate itself (its centre outside this
-                    # placement's box), so the rear face is pushed from here (z-check: 1231 faces
-                    # in 20 placement pairs were left fighting without this)
-                    push.add(j)
+                if d > 1e-6 or (abs(d) <= 1e-6 and j < i):
+                    push.add(i)
                     hit = True
                     break
             if hit:
                 break
     push -= set(drop)
     drop_f = [bm.faces[i] for i in drop]          # refs before split() changes the table
+    if push and pid is not None:
+        dropped_set = set(drop)
+        push_regions(bm, pid, [(b_, f_) for b_, f_ in pairs if b_ not in dropped_set and f_ not in dropped_set])
+        print('FURN_LM coplanar dropped', len(drop), 'overlap pairs', len(pairs), '-> panel faces moved', report['coplanar_pushed'],
+              'layers', report['coplanar_layers'], flush=True)
+        if drop_f:
+            bmesh.ops.delete(bm, geom=drop_f, context='FACES')
+        bm.to_mesh(me)
+        bm.free()
+        return len(drop)
     if push:
         pf = [bm.faces[i] for i in push]
         out = bmesh.ops.split(bm, geom=pf, use_only_faces=False)

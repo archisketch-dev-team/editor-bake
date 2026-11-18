@@ -51,7 +51,14 @@ def run(cmd):
 
 # ---- geometry ----
 src = WEB / man['furniture_high']['model']
-GP = [GLTFPACK, '-kn', '-km', '-ke', '-kv', '-vtf', '-cc']   # keep names / materials / unused UV2, float UVs
+GP = [GLTFPACK, '-kn', '-km', '-ke', '-kv', '-vtf', '-vpf', '-vp', '16', '-cc']   # keep names / materials / unused UV2, float UVs
+# -vpf -vp 16: float positions with a 16-bit mantissa. -vpf alone keeps the default 14 bits: positions
+# ~145 scene units snapped to a 1.56 mm grid on the web (measured 2026-11-18, kitchen upper cabinet
+# archi_7.001 / archi_22.001 0.65 mm apart in Blender, 0 or 1.56 mm on the web) and z-fought again.
+# 16 bits: 0.2 mm grid.
+# -vpf: float positions. The default 14-bit position grid over the whole flat (~25 m) is ~1.5 mm, so the
+# 0.5 mm rear push of coplanar furniture skins (furn_lm) snapped back to 0 and z-fought on the web
+# (kitchen worktop archi_77 / archi_11, plinth archi_7 / archi_22); Blender showed them apart.
 run(GP + ['-i', str(src), '-o', str(WEB / 'furniture_high.opt.glb')])
 run(GP + ['-si', str(MOBILE_RATIO), '-i', str(src), '-o', str(WEB / 'furniture_mobile.glb')])
 for nm in ('furniture_high.opt.glb', 'furniture_mobile.glb'):
@@ -61,6 +68,7 @@ print('WEB_OPT geometry', rep, round(time.perf_counter() - t0, 1), 's', flush=Tr
 
 # ---- textures: which are colour (sRGB, ETC1S) and which are data (linear, UASTC) ----
 kind = {}
+alpha_a = set()       # textures whose A channel is the material alpha: must keep RGBA (was dropped to RGB -> glass opaque)
 for e in man['furniture_high']['meshes']:
     h = e.get('high') or {}
     for k in ('color', 'emit'):
@@ -69,6 +77,8 @@ for e in man['furniture_high']['meshes']:
     for k in ('normal', 'rome', 'alpha_tex'):
         if h.get(k):
             kind.setdefault(h[k], 'data')
+    if h.get('alpha_tex') and h.get('alpha_ch', 'a') == 'a':
+        alpha_a.add(h['alpha_tex'])
 for e in man['meshes']:                       # space materials
     for k in ('color',):
         if e.get(k):
@@ -106,7 +116,7 @@ def encode(rel):
     # bake only copies. Lightmaps change every bake and are always encoded.
     key = None
     if kind[rel] not in ('lightmap', 'combined'):
-        key = hashlib.sha1(srcp.read_bytes() + (kind[rel] + ENC_VERSION).encode()).hexdigest()
+        key = hashlib.sha1(srcp.read_bytes() + (kind[rel] + ENC_VERSION + ('|rgba' if rel in alpha_a else '')).encode()).hexdigest()
         sd = STORE / key[:2] / key
         names = {'full.ktx2': out, 'm.ktx2': mob, 'p' + prev.suffix: prev}
         if all((sd / n).exists() for n in names):
@@ -118,7 +128,7 @@ def encode(rel):
     im = Image.open(srcp)
     im.load()
     tmp = srcp.with_name(srcp.stem + '_ktxsrc.png')
-    mode = 'RGBA' if im.mode in ('RGBA', 'LA', 'P') and 'shade' in rel else ('RGB' if kind[rel] != 'lightmap' or im.mode != 'L' else 'L')
+    mode = 'RGBA' if im.mode in ('RGBA', 'LA', 'P') and ('shade' in rel or rel in alpha_a) else ('RGB' if kind[rel] != 'lightmap' or im.mode != 'L' else 'L')
     im.convert(mode).save(tmp)
     w, h = im.size
     if w % 4 or h % 4:

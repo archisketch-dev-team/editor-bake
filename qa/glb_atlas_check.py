@@ -16,7 +16,7 @@ out_json = args[3] if len(args) > 3 else None
 TILE_OF = {e['name']: int(e['tile']) for e in json.load(open(manifest))['furniture_high']['meshes']}
 UNIT = 0.1          # furn_web.py: scene units (10 cm) -> metres
 Q = 1e4             # 0.1 mm position grid
-TOL = 1e-4          # UV tolerance (0.4 texel of a 4096 tile)
+TOL = 1e-4 + float(os.environ.get('ATLAS_INSET_PX', '0')) / 4096.0   # UV tolerance (0.4 texel of a 4096 tile) + the web UV inset (lm_uv_inset.py)
 
 CT = {5126: np.float32, 5125: np.uint32, 5123: np.uint16, 5121: np.uint8}
 NC = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}

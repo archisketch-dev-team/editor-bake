@@ -23,6 +23,7 @@ MIN_TEXELS = float(os.environ.get('LM_MIN_TEXELS_PER_FACE', 4))
 MIN_ISLAND_PX = float(os.environ.get('LM_MIN_ISLAND_PX', 6))
 MAX_BOOST = float(os.environ.get('LM_MAX_BOOST', 4))
 MAX_TILES = int(os.environ.get('LM_MAX_TILES', 8))
+MIN_SIDE = int(os.environ.get('LM_MIN_SIDE_PX', 16))   # smallest block; scale with LM_PX_PER_CM like LM_MIN_ISLAND_PX
 GAP = 8
 UNIT_CM = 10.0
 t0 = time.perf_counter()
@@ -122,7 +123,7 @@ for p in range(npc):
         boost[p] = min(MAX_BOOST, max(1.0, MIN_ISLAND_PX / thin_px[p]))
 density = 1.0
 while True:
-    sides = np.clip(side0 * boost * density, 16, TILE - 2 * GAP).astype(int)
+    sides = np.clip(side0 * boost * density, MIN_SIDE, TILE - 2 * GAP).astype(int)
     order = np.argsort(-sides, kind='stable')
     shelves, place = [], {}
     for i in order:
