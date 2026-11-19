@@ -17,6 +17,8 @@ args = sys.argv[sys.argv.index('--') + 1:]
 src, dst, prefix = args[:3]
 b_rows = int(args[3]) if len(args) > 3 else 3
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from texel_flood import grow_neighbours
+
 os.makedirs(dst, exist_ok=True)
 
 
@@ -64,15 +66,7 @@ def fill(values, known, w, h, iterations=64):
 def _fill_flood(values, known, w, h, iterations=64, return_mask=False):
     """furn_web.fill: push known texels into empty neighbours."""
     v = values.reshape(h, w, -1).copy(); m = known.reshape(h, w).copy()
-    for _ in range(iterations):
-        if m.all():
-            break
-        acc = np.zeros_like(v); cnt = np.zeros((h, w, 1), np.float32)
-        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            sm = np.roll(m, (dy, dx), (0, 1))[..., None]
-            acc += np.roll(v, (dy, dx), (0, 1)) * sm; cnt += sm
-        grow = (~m) & (cnt[..., 0] > 0)
-        v[grow] = acc[grow] / cnt[grow]; m |= grow
+    grow_neighbours(v, m, iterations)
     if return_mask:
         return v.reshape(values.shape), m.ravel()
     return v.reshape(values.shape)

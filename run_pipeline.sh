@@ -298,7 +298,7 @@ par() {  # run the given commands (one per argument, bash -c strings) side by si
   for c in "${pids[@]}"; do wait "$c" 2>/dev/null || { s=$?; [ $s -ne 127 ] && rc=$s; }; done
   return $rc
 }
-K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py)" "${EB_LM_ZERO:-fill}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
+K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
 if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; then
   rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
   # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
@@ -311,7 +311,7 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   step post par "${CMDS[@]}"
   done_stage post "$K_PO"
 fi
-K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
+K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
   "${EB_DENOISE_FILTER:-rt}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
   "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}" \
   "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}")

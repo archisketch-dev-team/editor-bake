@@ -79,13 +79,14 @@ for t in img.tiles:  # new UDIM tiles have no pixel buffer until filled
     with bpy.context.temp_override(edit_image=img):
         bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
 img.file_format = 'OPEN_EXR'
-# The file has auto-pack on and a UDIM image packs only from files: write the blank
-# tiles next to the output blend first, then pack them.
-blank_dir = os.path.join(os.path.dirname(os.path.abspath(dst)), 'bake_blank')
-os.makedirs(blank_dir, exist_ok=True)
-img.filepath_raw = os.path.join(blank_dir, f'{img_name}.<UDIM>.exr')
-img.save()
-img.pack()
+# Pack the blank UDIMs only when a setup blend will be saved. Page workers
+# already have initialized buffers and write their baked EXRs directly.
+if os.environ.get('LM_NO_SAVE') != '1':
+    blank_dir = os.path.join(os.path.dirname(os.path.abspath(dst)), 'bake_blank')
+    os.makedirs(blank_dir, exist_ok=True)
+    img.filepath_raw = os.path.join(blank_dir, f'{img_name}.<UDIM>.exr')
+    img.save()
+    img.pack()
 img.filepath_raw = f'//bake/{img_name}.<UDIM>.exr'
 
 # One Image Texture node per material of the bake object, active, unlinked from the shader.

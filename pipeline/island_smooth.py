@@ -26,6 +26,9 @@ Env: ISM_MODE (noisy), ISM_SIGMA (2.0), ISM_RADIUS (2.5 x sigma), ISM_RANGE (0),
 import bpy, sys, os, json, time, tempfile
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from texel_flood import grow_neighbours
+
 args = sys.argv[sys.argv.index('--') + 1:]
 obj_name, uv_name, paths = args[0], args[1], args[2:]
 MODE = os.environ.get('ISM_MODE', 'noisy')
@@ -47,26 +50,30 @@ nxt = np.arange(nl) + 1
 nxt[ls + lt - 1] = ls                                         # next loop in the same face
 
 # ---- UV islands (edge with identical vertices and identical UVs on both faces -> same island)
-q = np.round(uv * 2 ** 20).astype(np.int64)
-a, b = lv, lv[nxt]
-swap = a > b
-va, vb = np.where(swap, b, a), np.where(swap, a, b)
-ua = np.where(swap[:, None], q[nxt], q); ub = np.where(swap[:, None], q, q[nxt])
-key = np.stack([va, vb, ua[:, 0], ua[:, 1], ub[:, 0], ub[:, 1]], 1)
-order = np.lexsort(key.T[::-1])
-ks = key[order]
-same = np.all(ks[1:] == ks[:-1], 1)
-fa, fb = face_of_loop[order[:-1][same]], face_of_loop[order[1:][same]]
-lab = np.arange(nf)
-for _ in range(200):                                          # min-label propagation + pointer jumping
-    m = np.minimum(lab[fa], lab[fb])
-    old = lab.copy()
-    np.minimum.at(lab, fa, m); np.minimum.at(lab, fb, m)
-    for _ in range(4):
-        lab = lab[lab]
-    if np.array_equal(lab, old):
-        break
-_, isl = np.unique(lab, return_inverse=True)
+def island_labels():
+    q = np.round(uv * 2 ** 20).astype(np.int64)
+    a, b = lv, lv[nxt]
+    swap = a > b
+    va, vb = np.where(swap, b, a), np.where(swap, a, b)
+    ua = np.where(swap[:, None], q[nxt], q); ub = np.where(swap[:, None], q, q[nxt])
+    key = np.stack([va, vb, ua[:, 0], ua[:, 1], ub[:, 0], ub[:, 1]], 1)
+    order = np.lexsort(key.T[::-1])
+    ks = key[order]
+    same = np.all(ks[1:] == ks[:-1], 1)
+    fa, fb = face_of_loop[order[:-1][same]], face_of_loop[order[1:][same]]
+    lab = np.arange(nf)
+    for _ in range(200):                                          # min-label propagation + pointer jumping
+        m = np.minimum(lab[fa], lab[fb])
+        old = lab.copy()
+        np.minimum.at(lab, fa, m); np.minimum.at(lab, fb, m)
+        for _ in range(4):
+            lab = lab[lab]
+        if np.array_equal(lab, old):
+            break
+    return np.unique(lab, return_inverse=True)[1]
+
+
+isl = island_labels()
 n_isl = int(isl.max()) + 1
 t_isl = time.perf_counter() - t_start
 
@@ -231,6 +238,46 @@ def island_filter(rgb, ids, guide=None):
     return acc / np.maximum(wsum, 1e-8)[..., None]
 
 
+def smooth_selected(rgb, ids, wgt):
+    """Apply the same Gaussian in offset order, only where it contributes to the blend."""
+    rows, cols = np.nonzero(wgt)
+    out = rgb.copy()
+    if not rows.size:
+        return out
+
+    radius = RADIUS
+    # Match np.roll at the sheet edges and let each offset use a single flat index.
+    labels = np.pad(ids, radius, mode='wrap')
+    stride = labels.shape[1]
+    labels = labels.ravel()
+    pixels = np.pad(rgb, ((radius, radius), (radius, radius), (0, 0)), mode='wrap').reshape(-1, 3)
+    offsets = []
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            distance_squared = dx * dx + dy * dy
+            if distance_squared <= radius * radius + radius:
+                gaussian = np.exp(-distance_squared / (2 * SIGMA * SIGMA))
+                offsets.append((dy * stride + dx, gaussian))
+
+    # Batch centres so the accumulators and gathered neighbours fit in CPU cache.
+    for start in range(0, rows.size, 65536):
+        y = rows[start:start + 65536]
+        x = cols[start:start + 65536]
+        centre = (y + radius) * stride + x + radius
+        centre_label = labels[centre]
+        acc = np.zeros((y.size, 3), np.float32)
+        wsum = np.zeros(y.size, np.float32)
+        for offset, gaussian in offsets:
+            neighbour = centre - offset
+            weight = (labels[neighbour] == centre_label).astype(np.float32) * gaussian
+            acc += pixels[neighbour] * weight[:, None]
+            wsum += weight
+        smoothed = acc / np.maximum(wsum, 1e-8)[:, None]
+        blend = wgt[y, x, None]
+        out[y, x] = rgb[y, x] * (1 - blend) + smoothed * blend
+    return out
+
+
 def seam_pairs():
     """3D edges cut by a UV seam whose two faces lie in one plane (normals within ~8 deg):
     the light must be continuous across them, but each side was denoised / smoothed alone."""
@@ -347,6 +394,21 @@ def select_mask(rgb, ids, inside):
 SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 stats = {}
 imgs, insides, handles = {}, {}, {}
+def save_tile(p, im, a, out, inside):
+    # margin texels next to an island: grown from the smoothed island texels
+    if MARGIN:
+        v = np.where(inside[..., None], out, 0); k = inside.copy()
+        grow_neighbours(v, k, MARGIN)
+        margin = k & ~inside
+        out[margin] = v[margin]
+    a[..., :3] = out
+    im.pixels.foreach_set(a.ravel()); im.update()
+    sc = bpy.context.scene; f = sc.render.image_settings
+    f.file_format = 'OPEN_EXR'; f.color_depth = '32'; f.color_mode = 'RGB'; f.exr_codec = 'ZIP'
+    im.save_render(p + '.ism.exr', scene=sc)
+    bpy.data.images.remove(im)
+
+
 for p in paths:
     tile = int(p.rsplit('.', 2)[-2])
     im = bpy.data.images.load(p)
@@ -357,55 +419,51 @@ for p in paths:
     inside = ids >= 0
     tf = time.perf_counter()
     if MODE == 'none':                                        # seams / margin only
-        imgs[tile], insides[tile], handles[tile] = rgb, inside, (p, im, a)
+        out = rgb
         stats[tile] = {'texels_weighted': 0, 'face_texels': int(inside.sum())}
-        continue
-    sm = island_filter(rgb, ids)
-    if RANGE > 0:                                             # edge-aware second pass, guided by the first
-        sm = island_filter(rgb, ids, guide=sm.mean(2))
-    if MODE == 'all':
-        wgt = inside.astype(np.float32)
     else:
-        lum = rgb.mean(2)
-        m = inside.astype(np.float32)
-        b3 = np.zeros_like(lum); c3 = np.zeros_like(lum)
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                k = (np.roll(ids, (dy, dx), (0, 1)) == ids) & inside
-                b3 += np.roll(lum, (dy, dx), (0, 1)) * k; c3 += k
-        b3 = b3 / np.maximum(c3, 1)
-        nz = np.abs(lum - b3) / np.maximum(b3, 1e-4) * m
-        loc = box(nz, 2) / np.maximum(box(m, 2), 1e-6)
-        wgt = np.clip((loc - T0) / (T1 - T0), 0, 1) * m
-    if SELECT == 'narrow' or EDGE_LOG > 0:
-        wgt = wgt * select_mask(rgb, ids, inside)
-    out = rgb * (1 - wgt[..., None]) + sm * wgt[..., None]
-    imgs[tile], insides[tile], handles[tile] = out, inside, (p, im, a)
-    stats[tile] = {'texels_weighted': int((wgt > 0).sum()), 'face_texels': int(inside.sum()),
-                   'mean_weight': round(float(wgt[inside].mean()) if inside.any() else 0, 3),
-                   'filter_s': round(time.perf_counter() - tf, 1)}
-ts = time.perf_counter()
-seam_st = stitch_seams(imgs, insides)
-if seam_st:
-    seam_st['sec'] = round(time.perf_counter() - ts, 1)
-for tile, (p, im, a) in handles.items():
-    out, inside = imgs[tile], insides[tile]
-    # margin texels next to an island: grown from the smoothed island texels
-    if MARGIN:
-        v = np.where(inside[..., None], out, 0); k = inside.copy()
-        for _ in range(MARGIN):
-            acc = np.zeros_like(v); cnt = np.zeros(k.shape + (1,), np.float32)
-            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                kk = np.roll(k, (dy, dx), (0, 1))[..., None]; acc += np.roll(v, (dy, dx), (0, 1)) * kk; cnt += kk
-            g = (~k) & (cnt[..., 0] > 0)
-            v[g] = acc[g] / cnt[g]; k |= g
-        out[k & ~inside] = v[k & ~inside]
-    a[..., :3] = out
-    im.pixels.foreach_set(a.ravel()); im.update()
-    sc = bpy.context.scene; f = sc.render.image_settings
-    f.file_format = 'OPEN_EXR'; f.color_depth = '32'; f.color_mode = 'RGB'; f.exr_codec = 'ZIP'
-    im.save_render(p + '.ism.exr', scene=sc)
-    bpy.data.images.remove(im)
+        if MODE == 'all':
+            wgt = inside.astype(np.float32)
+        else:
+            lum = rgb.mean(2)
+            m = inside.astype(np.float32)
+            b3 = np.zeros_like(lum); c3 = np.zeros_like(lum)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    k = (np.roll(ids, (dy, dx), (0, 1)) == ids) & inside
+                    b3 += np.roll(lum, (dy, dx), (0, 1)) * k; c3 += k
+            b3 = b3 / np.maximum(c3, 1)
+            nz = np.abs(lum - b3) / np.maximum(b3, 1e-4) * m
+            loc = box(nz, 2) / np.maximum(box(m, 2), 1e-6)
+            wgt = np.clip((loc - T0) / (T1 - T0), 0, 1) * m
+        if SELECT == 'narrow' or EDGE_LOG > 0:
+            wgt = wgt * select_mask(rgb, ids, inside)
+        if RANGE <= 0 and MODE == 'noisy' and np.isfinite(wgt).all() and np.isfinite(rgb).all():
+            out = smooth_selected(rgb, ids, wgt)
+        else:
+            sm = island_filter(rgb, ids)
+            if RANGE > 0:                                         # edge-aware second pass, guided by the first
+                sm = island_filter(rgb, ids, guide=sm.mean(2))
+            out = rgb * (1 - wgt[..., None]) + sm * wgt[..., None]
+        stats[tile] = {'texels_weighted': int((wgt > 0).sum()), 'face_texels': int(inside.sum()),
+                       'mean_weight': round(float(wgt[inside].mean()) if inside.any() else 0, 3),
+                       'filter_s': round(time.perf_counter() - tf, 1)}
+    if SEAM:
+        imgs[tile], insides[tile], handles[tile] = out, inside, (p, im, a)
+    else:
+        save_tile(p, im, a, out, inside)
+        del a, rgb, out
+
+seam_st = {}
+if SEAM:
+    ts = time.perf_counter()
+    seam_st = stitch_seams(imgs, insides)
+    if seam_st:
+        seam_st['sec'] = round(time.perf_counter() - ts, 1)
+    for tile, (p, im, a) in handles.items():
+        save_tile(p, im, a, imgs[tile], insides[tile])
+# Publish only after every sheet has been processed successfully.
+for p in paths:
     os.replace(p + '.ism.exr', p)
 print('ISLAND_SMOOTH', obj_name, json.dumps({'mode': MODE, 'sigma': SIGMA, 'radius': RADIUS, 'range': RANGE,
                                               't0': T0, 't1': T1, 'islands': n_isl, 'ids': ids_from,
