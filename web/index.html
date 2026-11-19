@@ -41,7 +41,7 @@
   <label>바닥·벽 기본 반사 <input type="range" id="baseRefl" min="0" max="3" step="0.05" value="1"><span id="baseReflVal">1.00</span></label>
   <label>바닥·벽 거칠기 <input type="range" id="spaceRough" min="0.02" max="1" step="0.01" value="0.55"><span id="spaceRoughVal">0.55</span></label>
   <label>가구 roughness (원본과 0.5 믹스) <input type="range" id="roughGain" min="0" max="1" step="0.01" value="0.7"><span id="roughGainVal">0.70</span></label>
-  <label>normal 세기 (가구 포함) <input type="range" id="normalStr" min="0" max="5" step="0.05" value="1"><span id="normalStrVal">1.00</span></label>
+  <label>normal 세기 (가구 포함) <input type="range" id="normalStr" min="0" max="5" step="0.05" value="0.8"><span id="normalStrVal">0.80</span></label>
   <label><input type="checkbox" id="useTrans" checked> transmission (커튼·등갓)</label>
   <label>transmission 세기 <input type="range" id="transGain" min="0" max="5" step="0.05" value="1"><span id="transGainVal">1.00</span></label>
   <label>발광 세기 <input type="range" id="emitGain" min="0" max="6" step="0.1" value="2"><span id="emitVal">2.0</span></label>
@@ -58,7 +58,7 @@
   <label><input type="checkbox" id="useCurve"> shadow에 RGB Curves 곡선 적용</label>
   <label><input type="checkbox" id="useNormal" checked> normal (overlay)</label>
   <label>normal overlay 세기 <input type="range" id="normalOv" min="0" max="3" step="0.05" value="1"><span id="normalOvVal">1.00</span></label>
-  <label><input type="checkbox" id="useBump" checked> bump (bump_mix: normal→흑백 범프)</label>
+  <label><input type="checkbox" id="useBump"> bump (bump_mix: normal→흑백 범프)</label>
   <label>bump 세기 <input type="range" id="bumpStr" min="0" max="10" step="0.05" value="0.8"><span id="bumpStrVal">0.80</span></label>
   <label><input type="checkbox" id="baseOnly"> 베이크 없이 base color만</label>
   <label><input type="checkbox" id="useFurn" checked> 가구 보이기</label>
@@ -209,7 +209,7 @@ const shared = {
   uUseLight: { value: 1 }, uUseShadow: { value: 1 }, uUseNormal: { value: 1 }, uBaseOnly: { value: 0 }, uUseCurve: { value: 0 },
   uLightMode: { value: 6 }, uOverlay: { value: 1.2 }, uLightSat: { value: 1 }, uEdgeGain: { value: 1.0 }, uEmitGain: { value: 2 },
   uShadowMode: { value: 0 }, uShadowStr: { value: 6.0 }, uShadowMix: { value: 0.65 },
-  uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 1 }, uRoughGain: { value: 0.7 }, uNormalStr: { value: 1 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
+  uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 0 }, uRoughGain: { value: 0.7 }, uNormalStr: { value: 0.8 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
   uCurve: { value: curveTex },
   uEnvCube: { value: cubeRTs[1].texture }, uEnvRoom: { value: 1 }, uNormalSpec: { value: 1 },
   uEnv: { value: envEqui }, uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 },
@@ -259,13 +259,14 @@ const mergeCore = /* glsl */`
   //   g = mix(R, G, 0.5); bump = overlay(g, B) (Blender MIX OVERLAY, factor 1);
   //   result = mix(diffuse, diffuse * bump, Factor). A flat normal (0.5, 0.5, 1) gives 1.
   vec3 bumpMix(vec3 diffuse, vec2 uv) {
+    if (uUseBump < 0.5 || uBumpStr <= 0.0) return diffuse;
     vec3 n = texture2D(uNormal, uv).rgb;
     float g = mix(n.r, n.g, 0.5);
     float bump = g < 0.5 ? 2.0 * g * n.b : 1.0 - 2.0 * (1.0 - g) * (1.0 - n.b);
     // 0..1 = the node's Factor; above 1 the bump contrast is amplified (tangent normal maps
     // have B close to 1, so the node's own result stays within a few % of 1)
     bump = max(1.0 - (1.0 - bump) * max(uBumpStr, 1.0), 0.0);
-    return mix(diffuse, diffuse * bump, clamp(uBumpStr, 0.0, 1.0) * uUseBump);
+    return mix(diffuse, diffuse * bump, clamp(uBumpStr, 0.0, 1.0));
   }
   uniform sampler2D uShade; uniform float uUseShade; uniform float uShadeScale; uniform float uShadeEdge;
   uniform vec3 uProbePos; uniform vec3 uBoxMin; uniform vec3 uBoxMax; uniform float uUseBox;
@@ -1049,17 +1050,21 @@ const nProbes = buildProbes();
 window.__mirrors = mirrorCaps.map(m => [m.o.name, +m.area.toFixed(3)]);
 window.__reflectors = reflectors;
 if (LOW) { bloom.enabled = false; $('useBloom').checked = false; }
-// distance culling for small cells + planar mirrors (re-render cost) and a perf readout
-const MAX_SMALL = LOW ? 7 : 14, MAX_MIRROR = LOW ? 4 : 8;
+// small-cell culling by projected size + planar mirrors (re-render cost) and a perf readout
+// 2026-11-18: a fixed 14 m distance hid every small object when zoomed out (top view), leaving only its
+// baked shadow on the floor. Now a cell stays while it covers >= MIN_PX pixels on screen; cells outside
+// the view are skipped by three.js frustum culling anyway (frustumCulled), so nothing in view disappears.
+const MIN_PX = LOW ? 2.0 : 1.0, MAX_MIRROR = LOW ? 4 : 8;
 const _v = new THREE.Vector3();
 let frame = 0, lastT = performance.now(), fps = 0;
 function cullFar() {
+  const k = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));   // px per unit at distance 1
   for (const o of cullList) {
     const s = o.geometry.boundingSphere; if (!s) continue;
     const r = s.radius * o.matrixWorld.getMaxScaleOnAxis();
     if (r > 0.4) { o.visible = true; continue; }
     _v.copy(s.center).applyMatrix4(o.matrixWorld);
-    o.visible = camera.position.distanceTo(_v) < MAX_SMALL + r * 20;
+    o.visible = 2 * r * k / Math.max(camera.position.distanceTo(_v), 1e-3) >= MIN_PX;
   }
   for (const r of reflectors) r.visible = camera.position.distanceTo(r.position) < MAX_MIRROR;
 }
@@ -1077,12 +1082,10 @@ $('useNormalSpec').onchange = e => { shared.uNormalSpec.value = e.target.checked
 // gap strips and bloom stay on. The view starts at AgX - High Contrast: light strength turns
 // the AgX PNG back into linear light, so AgX is applied once (the legacy modes apply it twice).
 if (COMB) {
-  for (const id of ['useTrans', 'useBump']) {
-    const el = $(id); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); }
-  }
+  { const el = $('useTrans'); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); } }
   { const el = $('useNormalSpec'); if (el && !el.checked) { el.checked = true; el.dispatchEvent(new Event('change')); } }
   for (const [id, v] of [['edgeGain', 0], ['specGain', 2.0], ['baseRefl', 3.0], ['emitGain', 0], ['bloomStr', 0.15], ['bloomThr', 6.0],
-                         ['lmStr', 1.5], ['shadowMix', 0], ['spaceRough', 0.3], ['roughGain', 0.7], ['normalStr', 1.5], ['shadowDepth', 0.5]]) {
+                         ['lmStr', 1.5], ['shadowMix', 0], ['spaceRough', 0.3], ['roughGain', 0.7], ['shadowDepth', 0.5]]) {
     $(id).value = v; $(id).dispatchEvent(new Event('input'));
   }
   sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - High Contrast')));
