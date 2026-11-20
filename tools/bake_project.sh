@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# One project: scene -> catalog LOD cache (dev) -> bake -> scene LOD -> dev S3 viewer.
+#
+# Usage: tools/bake_project.sh <dev|prod> <projectId> [renderUuid] [name]
+#   dev | prod   where the project lives. prod is read only (public project API + the render engine in
+#                DEBUG mode, which uploads nothing); the result always goes to the DEV bucket.
+#   renderUuid   a finished render shot of the project (default: the newest one); the render engine builds
+#                the scene from it, so it is the floorplan state of that shot
+#   name         run folder name (default <env>-<projectId>)
+#
+# Env: BAKE_BASE_ENV  pipeline settings (default $BAKE_ROOT/base.env, the stage-1 quality settings)
+#      BAKE_ROOT      work folder (default /home/archi/bake-runs/scene-bake-dev)
+#      RENDER_RUNNER  render engine runner (default /home/archi/workspace/render_blender_ab.sh)
+#      RENDER_REPO    render-package-fast checkout with Blender 5.3 support (required)
+#      AWS_PROFILE    profile that can write the dev bucket (default: default)
+#      EB_LOD_TOOL    glb-lod-optimizer checkout (same default as run_pipeline.sh)
+#      BAKE_JOB_ID / BAKE_EXPECTED_FLOORPLAN  fixed result and source IDs for queued dev jobs
+# Output: $BAKE_ROOT/runs/<name>/ (logs/steps.tsv = seconds per stage, publish.json = viewer URL),
+#         $BAKE_ROOT/projects.tsv (one line per run)
+set -Eeuo pipefail
+[ $# -ge 2 ] || { sed -n 2,16p "$0"; exit 64; }
+ENV_NAME="$1"; PROJECT="$2"; UUID="${3:-}"
+case "$ENV_NAME" in dev) API=https://dev-api.archisketch.com ;; prod) API=https://api.archisketch.com ;;
+  *) echo "env must be dev or prod" >&2; exit 64 ;; esac
+[[ "$PROJECT" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "invalid projectId" >&2; exit 64; }
+[ -z "$UUID" ] || [[ "$UUID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || { echo "invalid renderUuid" >&2; exit 64; }
+NAME="${4:-$ENV_NAME-$PROJECT}"
+[[ "$NAME" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "invalid name" >&2; exit 64; }
+if [ -n "${BAKE_JOB_ID:-}" ]; then
+  [[ "$ENV_NAME" = dev && -n "$UUID" && -n "${BAKE_EXPECTED_FLOORPLAN:-}" && "$BAKE_JOB_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || {
+    echo "queued bakes require dev, bakeId, renderUuid and floorplanId" >&2; exit 64;
+  }
+fi
+EB="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="${BAKE_ROOT:-/home/archi/bake-runs/scene-bake-dev}"
+BASE_ENV="${BAKE_BASE_ENV:-$ROOT/base.env}"
+RUNNER="${RENDER_RUNNER:-/home/archi/workspace/render_blender_ab.sh}"
+: "${RENDER_REPO:?set RENDER_REPO to a render-package-fast checkout with Blender 5.3 (common/setting/local.py present)}"
+if [ -z "${BAKE_JOB_ID:-}" ]; then export AWS_PROFILE="${AWS_PROFILE:-default}"; fi
+RUN="$ROOT/runs/$NAME"
+mkdir -p "$ROOT/runs" "$ROOT/scenes"
+t0=$(date +%s)
+
+# 1) Load the saved render version. Queued jobs pin a UUID even when the recent list changes.
+ids=$(python3 - "$API" "$PROJECT" "$UUID" <<'PY'
+import json, os, sys, urllib.request
+api, pid, uuid = sys.argv[1:4]
+def get(path):
+    with urllib.request.urlopen(f'{api}/v1{path}', timeout=60) as r:
+        return json.load(r)
+expected_floorplan = os.environ.get('BAKE_EXPECTED_FLOORPLAN')
+if expected_floorplan:
+    shot = get(f'/image/byUuid/{uuid}').get('image') or {}
+    if (shot.get('uuid') != uuid or shot.get('projectId') != pid
+            or shot.get('floorplanId') != expected_floorplan or shot.get('status') != 2):
+        print('queued render shot does not match the completed project version', file=sys.stderr)
+        sys.exit(65)
+else:
+    shots = get(f'/public/projects/{pid}/renderings?limit=20')
+    shots = shots if isinstance(shots, list) else (shots.get('renderings') or shots.get('images') or [])
+    shot = next((s for s in shots if not uuid or s.get('uuid') == uuid), None)
+if shot is None:
+    sys.exit(f'no finished render shot{" " + uuid if uuid else ""} in project {pid}')
+fid = shot.get('floorplanId')
+if not fid:
+    fps = (get(f'/public/projects/{pid}/detail').get('project') or {}).get('floorplans') or []
+    fid = fps[0].get('id') if fps else None
+if not fid:
+    sys.exit('no floorplan id')
+print(shot['uuid'], fid)
+PY
+)
+read -r UUID FLOORPLAN <<< "$ids"
+if [ -n "${BAKE_EXPECTED_FLOORPLAN:-}" ] && [ "$FLOORPLAN" != "$BAKE_EXPECTED_FLOORPLAN" ]; then
+  echo "render shot belongs to a different floorplan" >&2; exit 65
+fi
+SCENE="$ROOT/scenes/$NAME-$UUID.blend"
+PRODUCT_SOURCES="$ROOT/scenes/$NAME-$UUID.products.json"
+echo "project $PROJECT ($ENV_NAME) shot $UUID floorplan $FLOORPLAN"
+
+# 2) scene blend with the render engine (DEBUG: renders locally, uploads nothing)
+if [ ! -f "$SCENE" ] || { [ "$ENV_NAME" = dev ] && [ ! -f "$PRODUCT_SOURCES" ]; }; then
+  source_file=
+  if [ "$ENV_NAME" = dev ]; then source_file="$PRODUCT_SOURCES.pending.$$"; fi
+  if [ -n "${BAKE_JOB_ID:-}" ] && [ -n "${BAKE_ENGINE_BLEND:-}" ]; then
+    data_dir="$ROOT/runs/$NAME.scene-data"
+    mkdir -p "$data_dir"
+    (
+      cd "$RENDER_REPO"
+      ENV=development DEPLOYMENT=dev DEBUG=true DATA_DIR="$data_dir" \
+        API_HOST=https://dev-api.archisketch.com CDN_URL=https://dev-resources.archisketch.com \
+        BUCKET_NAME=dev-archisketch-resources \
+        BAKE_PRODUCT_LOD_SOURCES="$source_file" SCENE_BAKE_OUTPUT="$data_dir/space.blend" \
+        "${BLENDER_BIN:?set BLENDER_BIN for queued bakes}" --background --python-exit-code 1 \
+        "$BAKE_ENGINE_BLEND" --python render/script/render_script.py -- \
+        "--uuid=$UUID" "--projectId=$PROJECT" --env=dev
+    ) > "$ROOT/runs/$NAME.scene.log" 2>&1
+  else
+  data_dir=$(python3 - "$RENDER_REPO/common/setting/local.py" <<'PY'
+import re, sys
+m = re.search(r'^\s*DATA_DIR: ClassVar\[str\] = "([^"]+)"', open(sys.argv[1]).read(), re.M)
+print(m.group(1) if m else '')
+PY
+)
+  [ -n "$data_dir" ] || { echo "DATA_DIR not found in $RENDER_REPO/common/setting/local.py" >&2; exit 1; }
+  rm -f "$data_dir/space.blend"
+  RUN_BLENDER_VERSION=5.3.0 RUN_REPO_ROOT="$RENDER_REPO" DATA_DIR="$data_dir" BAKE_PRODUCT_LOD_SOURCES="$source_file" \
+    "$RUNNER" "$UUID" "$PROJECT" "$ENV_NAME" > "$ROOT/runs/$NAME.scene.log" 2>&1
+  fi
+  [ -f "$data_dir/space.blend" ] || { echo "scene not created, see $ROOT/runs/$NAME.scene.log" >&2; exit 1; }
+  if [ -n "$source_file" ]; then
+    [ -f "$source_file" ] || { echo "product sources not collected; use the updated render checkout" >&2; exit 1; }
+    mv "$source_file" "$PRODUCT_SOURCES"
+  fi
+  mv "$data_dir/space.blend" "$SCENE"
+fi
+t_scene=$(( $(date +%s) - t0 ))
+
+# Cache registered product assets separately from scene-specific lightmaps. The prod test stays read-only.
+if [ "$ENV_NAME" = dev ]; then
+  python3 "$EB/pipeline/product_lod_s3.py" dev "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json"
+fi
+
+# 3) bake -> LOD (one job at a time on this PC)
+{ cat "$BASE_ENV"; echo "EB_INPUT_BLEND=$SCENE"; echo "EB_RUN_ROOT=$RUN"; } > "$ROOT/runs/$NAME.env"
+t1=$(date +%s)
+/usr/bin/time -v -o "$ROOT/runs/$NAME.time" "$EB/run_pipeline.sh" --config "$ROOT/runs/$NAME.env" \
+  > "$ROOT/runs/$NAME.run.out" 2>&1 || { echo "pipeline failed, see $ROOT/runs/$NAME.run.out" >&2; exit 1; }
+t_bake=$(( $(date +%s) - t1 ))
+peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs/$NAME.time")
+
+# 4) dev S3 + viewer URL
+bake_id="${BAKE_JOB_ID:-$(date +%Y%m%d%H%M%S)-$ENV_NAME}"
+publish_args=()
+if [ -n "${BAKE_JOB_ID:-}" ]; then
+  publish_args=(--bucket dev-archisketch-resources --cdn https://dev-resources.archisketch.com --no-latest)
+fi
+python3 "$EB/pipeline/publish_s3.py" "$RUN" "$PROJECT" "$FLOORPLAN" "$bake_id" "${publish_args[@]}" | tail -1
+viewer=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['viewer'])" "$RUN/publish.json")
+printf '%s\t%s\t%s\t%s\tscene %ss\tbake %ss\tpeak %sGB\t%s\n' "$(date -Is)" "$ENV_NAME" "$PROJECT" "$UUID" \
+  "$t_scene" "$t_bake" "$peak_gb" "$viewer" >> "$ROOT/projects.tsv"
+echo "scene ${t_scene}s, bake ${t_bake}s, peak ${peak_gb} GB"
+echo "viewer $viewer"
