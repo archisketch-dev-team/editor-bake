@@ -25,6 +25,8 @@ RUNNER = Path(__file__).with_name('bake_project.sh').resolve()
 JOB_FIELDS = ('projectId', 'floorplanId', 'bakeId', 'renderUuid')
 MAX_JOB_SECONDS = 6600
 CLAIM_SECONDS = 7000
+MAX_DELIVERIES = 3   # quorum queue x-delivery-count: give up after the third failed delivery
+PERMANENT_S3 = {'AccessDenied', 'AllAccessDisabled', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', '403'}
 log = logging.getLogger(__name__)
 
 
@@ -116,8 +118,23 @@ def handle_job(s3, job, run=run_bake):
     log.error('Bake %s failed (exit %s)', job['bakeId'], exit_code)
 
 
+def permanent(error):
+    """Errors that fail the same way on every retry (missing S3 permission, bad credentials)."""
+    return isinstance(error, ClientError) and error.response.get('Error', {}).get('Code') in PERMANENT_S3
+
+
+def mark_failed(s3, job, reason):
+    # Best effort: with no S3 access this fails too, and the log is the only record.
+    key = f"bake/{job['projectId']}/{job['bakeId']}/status.json"
+    try:
+        _, etag = read_status(s3, key)
+        set_status(s3, key, job, 'failed', previous_etag=etag, reason=reason)
+    except Exception:
+        log.exception('Cannot record failed state for %s', job['bakeId'])
+
+
 def consume_once(connection, channel, s3, run=run_bake):
-    method, _, body = channel.basic_get(queue=QUEUE, auto_ack=False)
+    method, properties, body = channel.basic_get(queue=QUEUE, auto_ack=False)
     if method is None:
         return False
     try:
@@ -132,9 +149,21 @@ def consume_once(connection, channel, s3, run=run_bake):
             while not future.done():
                 connection.process_data_events(time_limit=1)
             future.result()
-    except Exception:
+    except Exception as error:
+        # Requeue only errors that can pass on a later try, at most MAX_DELIVERIES times.
+        # A requeued delivery starts a new Job, so a permanent error used to fail Job after Job.
+        headers = getattr(properties, 'headers', None) or {}
+        deliveries = int(headers.get('x-delivery-count') or 0) + 1
+        retry = not permanent(error) and deliveries < MAX_DELIVERIES
+        if not retry:
+            reason = 's3_access_denied' if permanent(error) else 'worker_error'
+            log.error('Giving up on scene bake %s after %d deliveries (%s)', job['bakeId'], deliveries, reason)
+            mark_failed(s3, job, reason)
         if channel.is_open:
-            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+            if retry:
+                channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+            else:
+                channel.basic_ack(delivery_tag=method.delivery_tag)
         raise
     channel.basic_ack(delivery_tag=method.delivery_tag)
     return True
