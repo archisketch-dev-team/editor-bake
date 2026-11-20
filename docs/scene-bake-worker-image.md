@@ -29,10 +29,11 @@ docker buildx build --platform linux/amd64 --load \
   --build-context "optimizer=$LOD_OPTIMIZER_DIR" \
   --build-context "webtools=$WEB_TOOL_DIR" \
   --build-context "bake_luts=$LUT_DIR" \
-  --secret "id=uvpackmaster_addon,src=$UVPACKMASTER_ADDON_ZIP" \
-  --secret "id=uvpackmaster_engine,src=$UVPACKMASTER_LINUX_INSTALLER" \
+  --build-context "uvpackmaster=$UVPACKMASTER_DIR" \
   -t scene-bake-worker:dev .
 ```
+
+`UVPACKMASTER_DIR`에는 구매한 `uvpackmaster4-addon-4.1.4.zip`과 `uvpm-engine-pro-4.1.4-linux-x86_64.run`이 있어야 합니다. 엔진 설치 파일이 약 15MB라서 `--secret`(500KB 제한)은 실패합니다. 이름 붙인 빌드 컨텍스트를 bind mount로 읽기 때문에 설치 파일 자체는 이미지 층에 남지 않습니다.
 
 설치 파일은 빌드 시에만 주입합니다. 설치된 애드온이 포함된 이미지는 사내에서 사용합니다. 빌드 중 Blender 버전, 애드온 활성화, UVPackmaster 엔진, 압축 도구와 Optimizer 실행을 검사합니다.
 

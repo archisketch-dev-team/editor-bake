@@ -54,10 +54,12 @@ RUN mkdir -p /opt/scene-bake-blender/config \
     && cp "${config_dir}/userpref.blend" /opt/scene-bake-blender/config/userpref.blend
 
 # The licensed UVPackmaster archive and engine are supplied by the build operator.
-RUN --mount=type=secret,id=uvpackmaster_addon,required=true \
-    --mount=type=secret,id=uvpackmaster_engine,required=true \
-    unzip -q /run/secrets/uvpackmaster_addon -d "${BLENDER_USER_SCRIPTS}/addons" \
-    && bash /run/secrets/uvpackmaster_engine --accept --noexec --nox11 --target /opt/uvpackmaster4 \
+# BuildKit secrets are capped at 500 KiB (engine installer is ~15 MB), so the
+# operator passes a named build context instead. A bind mount is never written
+# to an image layer: only the installed add-on and engine are.
+RUN --mount=type=bind,from=uvpackmaster,target=/tmp/uvpackmaster \
+    unzip -q /tmp/uvpackmaster/uvpackmaster4-addon-4.1.4.zip -d "${BLENDER_USER_SCRIPTS}/addons" \
+    && bash /tmp/uvpackmaster/uvpm-engine-pro-4.1.4-linux-x86_64.run --accept --noexec --nox11 --target /opt/uvpackmaster4 \
     && /opt/scene-bake-blender/blender --background --python-exit-code 1 \
         --python /opt/scene-bake-blender/check-addons.py
 
