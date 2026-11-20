@@ -24,6 +24,7 @@ Run: blender -b <prebake_combined.blend> --python island_smooth.py -- <object> <
 Env: ISM_MODE (noisy), ISM_SIGMA (2.0), ISM_RADIUS (2.5 x sigma), ISM_RANGE (0), ISM_T0 (0.02), ISM_T1 (0.06),
      ISM_MARGIN (4), ISM_BAKE_IDS (auto), ISM_SELECT (all | narrow), ISM_NARROW_PX (6), ISM_EDGE_LOG (0 = off)"""
 import bpy, sys, os, json, time, tempfile
+from zipfile import BadZipFile
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +38,7 @@ RADIUS = int(round(float(os.environ.get('ISM_RADIUS', str(2.5 * SIGMA)))))
 RANGE = float(os.environ.get('ISM_RANGE', '0'))
 T0, T1 = float(os.environ.get('ISM_T0', '0.02')), float(os.environ.get('ISM_T1', '0.06'))
 MARGIN = int(os.environ.get('ISM_MARGIN', '4'))
+SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 t_start = time.perf_counter()
 obj = bpy.data.objects[obj_name]
 me = obj.data
@@ -45,9 +47,6 @@ ls = np.empty(nf, np.int64); me.polygons.foreach_get('loop_start', ls)
 lt = np.empty(nf, np.int64); me.polygons.foreach_get('loop_total', lt)
 lv = np.empty(nl, np.int64); me.loops.foreach_get('vertex_index', lv)
 uv = np.empty(nl * 2, np.float32); me.uv_layers[uv_name].data.foreach_get('uv', uv); uv = uv.reshape(-1, 2)
-face_of_loop = np.repeat(np.arange(nf), lt)
-nxt = np.arange(nl) + 1
-nxt[ls + lt - 1] = ls                                         # next loop in the same face
 
 # ---- UV islands (edge with identical vertices and identical UVs on both faces -> same island)
 def island_labels():
@@ -73,14 +72,8 @@ def island_labels():
     return np.unique(lab, return_inverse=True)[1]
 
 
-isl = island_labels()
-n_isl = int(isl.max()) + 1
-t_isl = time.perf_counter() - t_start
-
 # ---- island id per texel
 tiles = sorted({int(p.rsplit('.', 2)[-2]) for p in paths})
-cx = np.add.reduceat(uv[:, 0], ls) / lt; cy = np.add.reduceat(uv[:, 1], ls) / lt
-ftile = 1001 + np.floor(cx).astype(int) + 10 * np.floor(cy).astype(int)
 
 
 def size_of(p):
@@ -115,10 +108,35 @@ def raster_ids(tile, w, h):
     return ids
 
 
+def use_bake_device(sc):
+    """Same device rule as the lightmap bake (LM_DEVICE). Without a GPU, Cycles bakes on the CPU."""
+    want = os.environ.get('LM_DEVICE', 'AUTO').upper()
+    if want == 'CPU':
+        sc.cycles.device = 'CPU'
+        return 'CPU'
+    prefs = bpy.context.preferences.addons['cycles'].preferences
+    kinds = ('OPTIX', 'CUDA') if want == 'AUTO' else (want,)
+    for kind in kinds:
+        try:
+            prefs.compute_device_type = kind
+        except TypeError:
+            continue
+        prefs.get_devices()
+        devs = [d for d in prefs.devices if d.type == kind]
+        if devs:
+            for d in prefs.devices:
+                d.use = d.type == kind
+            sc.cycles.device = 'GPU'
+            return kind
+    sc.cycles.device = 'CPU'
+    return 'CPU'
+
+
 def bake_ids():
     """island id + 1 as an emission colour (R), baked with margin 0 on a float UDIM image"""
     sc = bpy.context.scene
     sc.render.engine = 'CYCLES'
+    print('ISM_ID_BAKE_DEVICE', use_bake_device(sc), flush=True)
     sc.cycles.samples = 1
     sc.cycles.use_denoising = False
     sc.cycles.use_adaptive_sampling = False
@@ -129,15 +147,6 @@ def bake_ids():
     # all atlas tiles of the mesh, not only the sheets passed: one process per sheet (EB_ISM_PAR) reads
     # the ids of its tile from the cache the first (tile 1001) process wrote
     bake_tiles = sorted(set(ftile.tolist()) | set(tiles))
-    img = bpy.data.images.new('_ism_ids', w, h, float_buffer=True, alpha=False, tiled=True)
-    img.colorspace_settings.name = 'Non-Color'
-    for t in bake_tiles:
-        if t != 1001:
-            img.tiles.new(t)
-    for t in img.tiles:
-        img.tiles.active = t
-        with bpy.context.temp_override(edit_image=img):
-            bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=w, height=h, float=True, alpha=False)
     if 1001 not in tiles:
         raise SystemExit('island ids by bake need tile 1001 among the sheets')
     mat = bpy.data.materials.new('_ism_mat'); mat.use_nodes = True
@@ -147,7 +156,7 @@ def bake_ids():
     an = nt.nodes.new('ShaderNodeAttribute'); an.attribute_name = '_ism_id'
     em = nt.nodes.new('ShaderNodeEmission'); out = nt.nodes.new('ShaderNodeOutputMaterial')
     nt.links.new(an.outputs['Color'], em.inputs['Color']); nt.links.new(em.outputs[0], out.inputs['Surface'])
-    tn = nt.nodes.new('ShaderNodeTexImage'); tn.image = img; nt.nodes.active = tn
+    tn = nt.nodes.new('ShaderNodeTexImage'); nt.nodes.active = tn
     keep = [s.material for s in obj.material_slots]
     for s in obj.material_slots:
         s.material = mat
@@ -161,15 +170,33 @@ def bake_ids():
     bk = sc.render.bake
     bk.target = 'IMAGE_TEXTURES'; bk.use_clear = False; bk.margin = 0; bk.use_selected_to_active = False
     tb = time.perf_counter()
-    bpy.ops.object.bake(type='EMIT')
-    d = tempfile.mkdtemp()
-    img.filepath_raw = os.path.join(d, 'ids.<UDIM>.exr'); img.file_format = 'OPEN_EXR'; img.save()
+    # ISM_ID_TILES_PER_BAKE tiles per bake call (default 2): one float image over all 22 sheets (front + back)
+    # of an 11-page dev floorplan held ~18 GB and stalled for 55 min (2026-11-19). A face is baked only into
+    # the tile its UV lies in, so the groups give the same ids.
+    per_bake = max(1, int(os.environ.get('ISM_ID_TILES_PER_BAKE', '2')))
     res = {}
-    for t in bake_tiles:
-        im = bpy.data.images.load(os.path.join(d, f'ids.{t}.exr'))
-        a = np.empty(w * h * 4, np.float32); im.pixels.foreach_get(a)
-        res[t] = np.rint(a.reshape(h, w, 4)[..., 0]).astype(np.int32) - 1
-        bpy.data.images.remove(im); os.remove(os.path.join(d, f'ids.{t}.exr'))
+    d = tempfile.mkdtemp()
+    for g0 in range(0, len(bake_tiles), per_bake):
+        group = bake_tiles[g0:g0 + per_bake]
+        img = bpy.data.images.new('_ism_ids', w, h, float_buffer=True, alpha=False, tiled=True)
+        img.colorspace_settings.name = 'Non-Color'
+        img.tiles[0].number = group[0]
+        for t in group[1:]:
+            img.tiles.new(t)
+        for t in img.tiles:
+            img.tiles.active = t
+            with bpy.context.temp_override(edit_image=img):
+                bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=w, height=h, float=True, alpha=False)
+        tn.image = img
+        bpy.ops.object.bake(type='EMIT')
+        img.filepath_raw = os.path.join(d, 'ids.<UDIM>.exr'); img.file_format = 'OPEN_EXR'; img.save()
+        bpy.data.images.remove(img)
+        for t in group:
+            im = bpy.data.images.load(os.path.join(d, f'ids.{t}.exr'))
+            a = np.empty(w * h * 4, np.float32); im.pixels.foreach_get(a)
+            res[t] = np.rint(a.reshape(h, w, 4)[..., 0]).astype(np.int32) - 1
+            del a
+            bpy.data.images.remove(im); os.remove(os.path.join(d, f'ids.{t}.exr'))
     os.rmdir(d)
     for s, m in zip(obj.material_slots, keep):
         s.material = m
@@ -186,24 +213,53 @@ hk.update(json.dumps(sorted(set(SIZES.values()))).encode())   # sheet size only:
 CACHE = os.environ.get('ISM_IDS_CACHE')
 cfile = os.path.join(CACHE, f'{obj_name}_{hk.hexdigest()[:16]}.npz') if CACHE else None
 ids_from = 'bake' if use_bake else 'raster'
+ID = None
+n_isl = None
 if cfile and os.path.exists(cfile):
-    z = np.load(cfile); ID = {int(k): z[k] for k in z.files}; ids_from = 'cache'
-    if not all(t in ID for t in tiles):
-        ID = None
-else:
-    ID = None
+    try:
+        with np.load(cfile) as z:
+            cached = {int(k): z[k] for k in z.files if k.isdigit()}
+            if all(t in cached and cached[t].shape == SIZES[t][::-1] for t in tiles):
+                n_isl = int(z['island_count']) if 'island_count' in z else None
+                ID, ids_from = cached, 'cache'
+    except (OSError, ValueError, BadZipFile):
+        pass
+cache_needs_write = ID is None or n_isl is None
+t_ids = time.perf_counter() - t_ids
+t_isl = 0.0
+if cache_needs_write or SEAM:
+    start = time.perf_counter()
+    face_of_loop = np.repeat(np.arange(nf), lt)
+    nxt = np.arange(nl) + 1
+    nxt[ls + lt - 1] = ls
+    isl = island_labels()
+    n_isl = int(isl.max()) + 1
+    t_isl = time.perf_counter() - start
+
+start = time.perf_counter()
+if ID is None or SEAM:
+    cx = np.add.reduceat(uv[:, 0], ls) / lt
+    cy = np.add.reduceat(uv[:, 1], ls) / lt
+    ftile = 1001 + np.floor(cx).astype(int) + 10 * np.floor(cy).astype(int)
 if ID is None:
     if use_bake:
         ID, t_bake = bake_ids()
     else:
         ID = {t: raster_ids(t, *SIZES[t]) for t in tiles}
-    if cfile:
-        os.makedirs(CACHE, exist_ok=True)
-        np.savez_compressed(cfile + '.tmp.npz', **{str(t): v for t, v in ID.items()})
-        os.replace(cfile + '.tmp.npz', cfile)
+if cfile and cache_needs_write:
+    os.makedirs(CACHE, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=CACHE, suffix='.npz', delete=False) as tmp:
+        tmp_path = tmp.name
+        try:
+            np.savez_compressed(tmp, island_count=n_isl, **{str(t): v for t, v in ID.items()})
+            tmp.close()
+            os.replace(tmp_path, cfile)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
 if os.environ.get('ISM_SAVE_IDS'):
     np.savez_compressed(os.environ['ISM_SAVE_IDS'], **{str(t): v for t, v in ID.items()})
-t_ids = time.perf_counter() - t_ids
+t_ids += time.perf_counter() - start
 
 
 def box(x, r):
@@ -391,7 +447,6 @@ def select_mask(rgb, ids, inside):
     return keep
 
 
-SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 stats = {}
 imgs, insides, handles = {}, {}, {}
 def save_tile(p, im, a, out, inside):

@@ -8,13 +8,16 @@ post EXR (values clipped to 1, Denoise HDR off); the bake EXR is HDR, so COMP_HD
 Denoise node to HDR and keeps values above 1 (window and sun texels) instead of clipping them.
 Input: the post EXR (LM_ZERO=keep in the user's test: dark / buried zeros stay 0 and keep the blur out).
 Run: blender -b --factory-startup --python comp_denoise.py -- <comp_denoise.blend> <exr> [<exr> ...]
-Env: COMP_HDR (1), COMP_DEVICE (CPU; the GPU compositor fails in headless WSL)"""
+Env: COMP_HDR (1), COMP_DEVICE (CPU), COMP_DENOISE_DEVICE (AUTO, CPU or GPU).
+GPU denoising can run with the CPU compositor. Blender falls back to CPU if needed."""
 import bpy, sys, os, time, json
 
 args = sys.argv[sys.argv.index('--') + 1:]
 tpl, paths = args[0], args[1:]
 t0 = time.perf_counter()
 info = []
+compositor_device = os.environ.get('COMP_DEVICE', 'CPU')
+denoise_device = os.environ.get('COMP_DENOISE_DEVICE', 'AUTO')
 for p in paths:
     tf = time.perf_counter()
     bpy.ops.wm.open_mainfile(filepath=tpl)
@@ -43,10 +46,8 @@ for p in paths:
     except TypeError:
         pass
     r.use_compositing = True
-    try:
-        r.compositor_device = os.environ.get('COMP_DEVICE', 'CPU')
-    except (AttributeError, TypeError):
-        pass
+    r.compositor_device = compositor_device
+    r.compositor_denoise_device = denoise_device
     s.view_settings.view_transform = 'Standard'
     f = r.image_settings
     f.file_format = 'OPEN_EXR'; f.color_depth = '32'; f.color_mode = 'RGB'; f.exr_codec = 'ZIP'
@@ -57,4 +58,5 @@ for p in paths:
         raise SystemExit(f'compositor wrote no file for {p}')
     os.replace(out, p)
     info.append([os.path.basename(p), round(time.perf_counter() - tf, 1)])
-print('COMP_DENOISE', json.dumps({'tiles': info, 'sec': round(time.perf_counter() - t0, 1)}), flush=True)
+print('COMP_DENOISE', json.dumps({'tiles': info, 'sec': round(time.perf_counter() - t0, 1),
+      'compositor_device': compositor_device, 'requested_denoise_device': denoise_device}), flush=True)

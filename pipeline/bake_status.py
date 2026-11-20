@@ -15,7 +15,8 @@ STATES = ['queued', 'baking', 'preview_ready', 'baked_ready', 'optimized_ready',
 if a.state not in STATES:
     raise SystemExit(f'unknown state {a.state}')
 FILES = {'baked_ready': ['furniture_high.glb', 'space.glb', 'filters.glb', 'manifest.json', 'lmc/*_combined.*.png', 'lmc/*_alpha.*.png'],
-         'optimized_ready': ['furniture_high.opt.glb', 'furniture_mobile.glb', 'lmc/*.ktx2']}
+         'optimized_ready': ['furniture_high.opt.glb', 'furniture_mobile.glb', 'furniture_lod*.opt.glb',
+                             'furniture_lods.json', 'lmc/*.ktx2']}   # LODs on: no high.opt / mobile
 p = web / 'bake_status.json'
 st = json.loads(p.read_text()) if p.exists() else {'version': 1, 'history': []}
 if a.state in ('queued', 'baking') and st.get('state') not in (None, 'queued'):

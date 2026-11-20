@@ -59,10 +59,65 @@ GP = [GLTFPACK, '-kn', '-km', '-ke', '-kv', '-vtf', '-vpf', '-vp', '16', '-cc'] 
 # -vpf: float positions. The default 14-bit position grid over the whole flat (~25 m) is ~1.5 mm, so the
 # 0.5 mm rear push of coplanar furniture skins (furn_lm) snapped back to 0 and z-fought on the web
 # (kitchen worktop archi_77 / archi_11, plinth archi_7 / archi_22); Blender showed them apart.
-run(GP + ['-i', str(src), '-o', str(WEB / 'furniture_high.opt.glb')])
-run(GP + ['-si', str(MOBILE_RATIO), '-i', str(src), '-o', str(WEB / 'furniture_mobile.glb')])
-for nm in ('furniture_high.opt.glb', 'furniture_mobile.glb'):
-    rep[nm] = round((WEB / nm).stat().st_size / 1e6, 1)
+USE_LOD = os.environ.get('EB_FURN_LOD', '1') == '1'
+if not USE_LOD:
+    # Without LODs: one full model and a gltfpack-simplified mobile model. With LODs, glb-lod-optimizer
+    # (furn_lod.py) makes every level, so these two would only be unused copies.
+    run(GP + ['-i', str(src), '-o', str(WEB / 'furniture_high.opt.glb')])
+    run(GP + ['-si', str(MOBILE_RATIO), '-i', str(src), '-o', str(WEB / 'furniture_mobile.glb')])
+    for nm in ('furniture_high.opt.glb', 'furniture_mobile.glb'):
+        rep[nm] = round((WEB / nm).stat().st_size / 1e6, 1)
+else:
+    for nm in ('furniture_high.opt.glb', 'furniture_mobile.glb'):
+        (WEB / nm).unlink(missing_ok=True)
+# LOD0 / LOD1 / LOD2 (furn_lod.py, cut into cells): the same compression, no simplification here, so they keep LOD0's UVs.
+LODS = None
+LOD_LEVELS = ('lod0', 'lod1', 'lod2')
+LOD_PY = Path(__file__).with_name('furn_lod.py')
+lods_file = WEB / 'furniture_lods.json'
+if USE_LOD and lods_file.exists():
+    # the early web_opt already built them from this GLB with these settings
+    want = json.loads(run([sys.executable, str(LOD_PY), str(WEB), '--print-settings']).stdout)
+    LODS = json.loads(lods_file.read_text())
+    if LODS.get('settings') != want or not all(
+            LODS.get(l, {}).get('model', '').endswith('.opt.glb') and (WEB / LODS[l]['model']).exists() for l in LOD_LEVELS):
+        LODS = None
+if USE_LOD and LODS is None:
+    r = subprocess.run([sys.executable, str(LOD_PY), str(WEB)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError('furn_lod.py failed\n' + (r.stdout + r.stderr)[-1500:])
+    print(r.stdout.strip(), flush=True)
+    LODS = json.loads((WEB / 'furniture_lods.json').read_text())
+    # glb-lod-optimizer scripts/verify_bake_uv.js: every LOD1 / LOD2 vertex must be a LOD0 vertex with the
+    # same position, TEXCOORD_0 and TEXCOORD_1, and every node of LOD0 must be there. A level that fails
+    # is not delivered: its slot points to the next finer level (lod2 -> lod1 -> lod0).
+    lod_tool = Path(os.environ.get('EB_LOD_TOOL', str(Path.home() / '.local/webopt/glb-lod-optimizer')))
+    check = {}
+    for lod in ('lod1', 'lod2'):
+        v = subprocess.run(['node', str(lod_tool / 'scripts/verify_bake_uv.js'), str(WEB / LODS['lod0']['model']),
+                            str(WEB / LODS[lod]['model'])], capture_output=True, text=True, cwd=lod_tool)
+        try:
+            check[lod] = json.loads(v.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            check[lod] = {'valid': False, 'error': (v.stderr or v.stdout)[-600:]}
+    fallback = {}
+    for lod in LOD_LEVELS:
+        raw = WEB / LODS[lod]['model']
+        opt = raw.with_name(raw.stem + '.opt.glb')
+        run(GP + ['-i', str(raw), '-o', str(opt)])
+        raw.unlink()
+        LODS[lod]['model'] = opt.name
+        LODS[lod]['opt_bytes'] = opt.stat().st_size
+        rep[opt.name] = round(opt.stat().st_size / 1e6, 1)
+    for lod, finer in (('lod1', 'lod0'), ('lod2', 'lod1')):
+        if not check[lod].get('valid'):
+            target = fallback.get(finer, finer)
+            fallback[lod] = target
+            LODS[lod].update(model=LODS[target]['model'], fallback_to=target)
+    (WEB / 'lod_validation.json').write_text(json.dumps({'checks': check, 'fallback': fallback}, indent=1))
+    print('WEB_OPT lod_validation', json.dumps({k: v.get('valid') for k, v in check.items()}), fallback, flush=True)
+    (WEB / 'furniture_lods.json').write_text(json.dumps(LODS, indent=1))
 rep['source_glb_MB'] = round(src.stat().st_size / 1e6, 1)
 print('WEB_OPT geometry', rep, round(time.perf_counter() - t0, 1), 's', flush=True)
 
@@ -141,7 +196,9 @@ def encode(rel):
     if kind[rel] == 'srgb':
         enc = ['--encode', 'etc1s', '--clevel', '2', '--qlevel', '160', '--assign_oetf', 'srgb']
     else:
-        enc = ['--encode', 'uastc', '--uastc_quality', '2', '--zcmp', '18', '--assign_oetf', 'linear']
+        # Change only the lossless wrapper for lightmaps. Material cache keys and UASTC blocks stay the same.
+        zstd_level = '3' if kind[rel] in ('lightmap', 'combined') else '18'
+        enc = ['--encode', 'uastc', '--uastc_quality', '2', '--zcmp', zstd_level, '--assign_oetf', 'linear']
     run([TOKTX, '--t2', '--genmipmap', '--lower_left_maps_to_s0t0', *enc, str(out), str(tmp)])
     if kind[rel] == 'combined':
         mw, mh = Image.open(tmp).size
@@ -179,8 +236,11 @@ rep['textures'] = {
     'material_src_MB': tot(0, lambda k: not k.startswith('lm/')), 'material_ktx2_MB': tot(1, lambda k: not k.startswith('lm/')),
     'lightmap_src_MB': tot(0, lambda k: k.startswith('lm/')), 'lightmap_ktx2_MB': tot(1, lambda k: k.startswith('lm/')),
     'preview_MB': tot(2, lambda k: True)}
-man['delivery'] = {'version': int(time.time()), 'high_model': 'furniture_high.opt.glb', 'mobile_model': 'furniture_mobile.glb',
-                   'mobile_ratio': MOBILE_RATIO, 'ktx2': sorted(done), 'kinds': {k: kind[k] for k in done}}
+man['delivery'] = {'version': int(time.time()), 'ktx2': sorted(done), 'kinds': {k: kind[k] for k in done}}
+if LODS:
+    man['delivery']['lods'] = LODS
+else:
+    man['delivery'].update(high_model='furniture_high.opt.glb', mobile_model='furniture_mobile.glb', mobile_ratio=MOBILE_RATIO)
 (WEB / 'manifest.json').write_text(json.dumps(man))
 rep['asset_store'] = STATS
 rep['seconds'] = round(time.perf_counter() - t0, 1)

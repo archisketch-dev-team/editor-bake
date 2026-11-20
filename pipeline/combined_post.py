@@ -119,15 +119,15 @@ def drop_leaks(v, m):
     return m & ~leak, int(leak.sum())
 
 
-def known_mask(rgb, cov, w, h):
+def known_mask(peak, cov, w, h):
     """texels the fill keeps (the rest is filled from them). LM_ZERO=fill: written and not 0. keep: written
     (alpha coverage as is). classify: written, except zeros inside a solid zero area (>= 96 % of the written
     texels of their 5x5 are 0, grown 2 texels through zeros): buried sample points; scattered zeros in dim light are kept."""
-    nzm = cov & (rgb.max(1) > 0)
-    if ZERO == 'fill':
-        return nzm, int((cov & ~nzm).sum())
     if ZERO == 'keep':
         return cov.copy(), 0
+    nzm = cov & (peak > 0)
+    if ZERO == 'fill':
+        return nzm, int((cov & ~nzm).sum())
     zr = (cov & ~nzm).reshape(h, w)
     # share of zeros among the written texels of the 5x5 (an island border does not make a buried area look scattered)
     share = box(zr.astype(np.float32), 2) / np.maximum(box(cov.reshape(h, w).astype(np.float32), 2), 1e-6)
@@ -143,13 +143,27 @@ def known_mask(rgb, cov, w, h):
 def load(p):
     """RGB and the written mask. Bakes from combined_setup.py carry coverage in alpha
     (0 = never written); older bakes have alpha 1 everywhere and fall back to RGB > 0."""
-    im = bpy.data.images.load(p); w, h = im.size
-    a = np.empty(w * h * 4, np.float32); im.pixels.foreach_get(a)
-    bpy.data.images.remove(im)
+    im = bpy.data.images.load(p)
+    try:
+        w, h = im.size
+        if not w or not h or len(im.pixels) != w * h * 4:
+            raise RuntimeError(f'Could not read baked EXR pixels: {p}')
+        a = np.empty(w * h * 4, np.float32)
+        im.pixels.foreach_get(a)
+    finally:
+        bpy.data.images.remove(im)
     a = a.reshape(-1, 4)
     alpha_cov = bool((a[:, 3] <= 0).any())
-    written = a[:, 3] > 0 if alpha_cov else a[:, :3].max(1) > 0
-    return a[:, :3], written, alpha_cov, w, h
+    rgb = a[:, :3]
+    peak = rgb.max(1)
+    lit = a[:, 3] > 0
+    written = lit if alpha_cov else peak > 0
+    print('BAKED_TILE', os.path.basename(p), json.dumps({
+        'written': round(float(lit.mean()), 3),
+        'mean': round(float(rgb[lit].mean()) if lit.any() else 0.0, 4),
+        'written_black_texels': int((lit & (peak <= 0)).sum()),
+    }), flush=True)
+    return rgb, peak, written, alpha_cov, w, h
 
 
 def save(p, rgb, w, h):
@@ -168,21 +182,24 @@ if os.environ.get('LM_POST_TILES'):              # one process per tile (run_pip
     base = [t for t in base if str(t) in os.environ['LM_POST_TILES'].split(',')]
 stats = {}
 for t in base:
-    a, wa, cov_a, w, h = load(os.path.join(src, f'{prefix}.{t}.exr'))
+    a, peak_a, wa, cov_a, w, h = load(os.path.join(src, f'{prefix}.{t}.exr'))
     tb = t + 10 * b_rows
     # Written texels at exactly 0 are not shadows: at 64-128 spp with indirect light a lit
     # surface never sums to 0 (11-17 run: 1.51 M space texels at 0 against 85 k in (0, 1e-3)).
     # They are texels whose sample point lies inside / under other geometry, so they are
     # filled like unwritten ones; both counts are kept in the stats.
     st = {'coverage': 'alpha' if cov_a else 'rgb>0 (legacy bake)', 'unwritten': round(float((~wa).mean()), 4),
-          'written_zero': round(float((wa & (a.max(1) <= 0)).mean()), 4),
-          'written_below_1e-3': round(float((wa & (a.max(1) > 0) & (a.max(1) < 1e-3)).mean()), 4)}
-    wa_cov = wa.copy()
-    wa, st['zero_buried'] = known_mask(a, wa_cov, w, h)
+          'written_zero': round(float((wa & (peak_a <= 0)).mean()), 4),
+          'written_below_1e-3': round(float((wa & (peak_a > 0) & (peak_a < 1e-3)).mean()), 4)}
+    wa, st['zero_buried'] = known_mask(peak_a, wa, w, h)
+    del peak_a
     st['front_zero'] = round(float((~wa).mean()), 4)
     if tb in tiles:
-        b, wb, _, _, _ = load(os.path.join(src, f'{prefix}.{tb}.exr'))
-        wb, _ = known_mask(b, wb, w, h)
+        b, peak_b, wb, _, bw, bh = load(os.path.join(src, f'{prefix}.{tb}.exr'))
+        if (bw, bh) != (w, h):
+            raise RuntimeError(f'Mismatched dimensions for {prefix} tiles {t} and {tb}')
+        wb, _ = known_mask(peak_b, wb, w, h)
+        del peak_b
         known = wa | wb
         pick_b = box3(b.mean(1)[:, None], wb, w, h)[:, 0] > box3(a.mean(1)[:, None], wa, w, h)[:, 0]
         pick_b &= wb                                   # never pick an unwritten back texel

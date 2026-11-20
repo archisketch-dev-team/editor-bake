@@ -225,7 +225,7 @@ scene = bpy.data.scenes['Scene']
 # ---------------------------------------------------------------- environment
 env_node = next((n for n in scene.world.node_tree.nodes if n.type == 'TEX_ENVIRONMENT' and n.image), None)
 env = None
-if env_node is not None and env_node.image.size[0]:
+if not os.environ.get('WEB_PACKED_SPACE') and env_node is not None and env_node.image.size[0]:
     img = env_node.image.copy()
     img.scale(2048, 1024)
     img.filepath_raw = str(web / 'env.jpg')
@@ -298,7 +298,76 @@ def value(socket, ch=0):
     return float(v[ch] if hasattr(v, '__len__') else v)
 
 
+def vertex_alpha_is_one(mat, attr, out_name):
+    """True when colour attribute attr is 1 (on the channel(s) the node reads) on every face using mat.
+
+    Only those faces count: the merged Furniture_High holds 0 on faces of objects without the attribute."""
+    meshes = [o.data for o in bpy.data.objects if o.type == 'MESH' and mat.name in o.data.materials]
+    if not meshes:
+        return False
+    for me in meshes:
+        ca = me.color_attributes.get(attr) if attr else me.color_attributes.active_color
+        if ca is None or ca.domain not in ('CORNER', 'POINT'):
+            return False        # missing attribute: Blender reads 0, the engine result is unknown here
+        slots = [i for i, m in enumerate(me.materials) if m is not None and m.name == mat.name]
+        n = len(me.polygons)
+        mi = np.empty(n, np.int32)
+        me.polygons.foreach_get('material_index', mi)
+        faces = np.isin(mi, slots)
+        if not faces.any():
+            continue
+        px = np.empty(len(ca.data) * 4, np.float32)
+        ca.data.foreach_get('color', px)
+        px = px.reshape(-1, 4)
+        start = np.empty(n, np.int32)
+        total = np.empty(n, np.int32)
+        me.polygons.foreach_get('loop_start', start)
+        me.polygons.foreach_get('loop_total', total)
+        idx = np.concatenate([np.arange(s, s + t) for s, t in zip(start[faces], total[faces])])
+        if ca.domain == 'POINT':
+            loops = np.empty(len(me.loops), np.int32)
+            me.loops.foreach_get('vertex_index', loops)
+            idx = np.unique(loops[idx])
+        sel = px[idx]
+        ch = sel[:, 3] if out_name == 'Alpha' else sel[:, :3]
+        if ch.size and ch.min() < .999:
+            return False
+    return True
+
+
+def alpha_product(socket, mat, depth=0):
+    """(texture source or None, constant) when socket = one texture x constants x opaque vertex colour.
+
+    Follows MULTIPLY math nodes. Returns None for anything else (alpha sheet path)."""
+    if not socket.is_linked:
+        return None, float(socket.default_value)
+    if depth > 6:
+        return None
+    s = source_image(socket)
+    if s:
+        return s, 1.0
+    link = socket.links[0]
+    node = link.from_node
+    if node.type == 'ATTRIBUTE' and node.attribute_type == 'GEOMETRY':
+        return (None, 1.0) if vertex_alpha_is_one(mat, node.attribute_name, link.from_socket.name) else None
+    if node.type == 'VERTEX_COLOR':
+        return (None, 1.0) if vertex_alpha_is_one(mat, node.layer_name, link.from_socket.name) else None
+    if node.type == 'MATH' and node.operation == 'MULTIPLY':
+        tex, scale = None, 1.0
+        for i in node.inputs[:2]:
+            r = alpha_product(i, mat, depth + 1)
+            if r is None or (r[0] is not None and tex is not None):
+                return None     # unknown factor or two textures
+            tex = tex or r[0]
+            scale *= r[1]
+        return tex, scale
+    return None
+
+
 def colour(socket):
+    if socket.is_linked and socket.links[0].from_node.type == 'RGB':
+        # a solid colour node (render-engine paint finishes: DI <- RGB), not the socket's unused default
+        return [round(float(x), 4) for x in list(socket.links[0].from_node.outputs[0].default_value)[:3]]
     return [round(float(x), 4) for x in list(socket.default_value)[:3]]
 
 
@@ -317,6 +386,10 @@ def high_material(mat):
         di, rome, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'ROME', 'NM', 'AP', 'EM', 'Emission Strength'))
         rough_s = metal_s = rome
         rough_ch, metal_ch = 1, 2
+    elif sh.type == 'GROUP' and sh.node_tree and sh.node_tree.name.split('.')[0] == 'Render_structure':
+        # render engine floor / wall / ceiling finishes (wallpaper, flooring, paint): separate DI / ME / RO / NM maps
+        di, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'NM', 'AP', 'EM', 'Emission Strength'))
+        rough_s, metal_s, rough_ch, metal_ch, rome = sh.inputs['RO'], sh.inputs['ME'], 0, 0, None
     elif sh.type == 'BSDF_PRINCIPLED':
         di, nm, ap = sh.inputs['Base Color'], sh.inputs['Normal'], sh.inputs['Alpha']
         rough_s, metal_s, rough_ch, metal_ch = sh.inputs['Roughness'], sh.inputs['Metallic'], 0, 0
@@ -352,15 +425,18 @@ def high_material(mat):
         info['metal'] = value(metal_s) if not sm else 0.0
     s = source_image(ap)
     ap_scale = 1.0
-    if s is None and ap.is_linked and ap.links[0].from_node.type == 'MATH' and ap.links[0].from_node.operation == 'MULTIPLY':
-        # AP = texture x constant (lambert1SG.002: x 0.9); the web multiplies by uAlpha
-        mn = ap.links[0].from_node
-        lk = [i for i in mn.inputs[:2] if i.is_linked]
-        ck = [i for i in mn.inputs[:2] if not i.is_linked]
-        if len(lk) == 1 and len(ck) == 1:
-            s = source_image(lk[0])
-            ap_scale = float(ck[0].default_value)
-    if s:
+    constant_only = False
+    if s is None and ap.is_linked:
+        # AP = texture x constants x vertex alpha (lambert1SG.002: x 0.9; glTF-imported glass:
+        # baseColor alpha x COLOR_0 alpha x 0.2). The web multiplies the texture by uAlpha.
+        r = alpha_product(ap, mat)
+        if r is not None:
+            s, ap_scale = r
+            constant_only = s is None
+    if constant_only:   # constants / all-opaque vertex alpha only
+        info['alpha'] = ap_scale
+        info['blend'] = ap_scale < .8
+    elif s:
         info['alpha_tex'] = save_tex(s[0])
         info['alpha_ch'] = 'a' if s[1] == 'Alpha' else 'r'
         info['alpha'] = ap_scale
@@ -458,6 +534,109 @@ def split_by_material(src):
         src.users_collection[0].objects.link(o)
         out.append(o)
     return out
+
+
+def export_space(packed_file):
+    """Export material and lightmap UVs from the same scene as this furniture."""
+    space = scene.objects.get('Space_Lightmap')
+    if space is None:
+        raise RuntimeError('The source scene has no Space_Lightmap')
+    with bpy.data.libraries.load(packed_file) as (source, loaded):
+        if 'Space_Lightmap' not in source.objects:
+            raise RuntimeError('The packed scene has no Space_Lightmap')
+        loaded.objects = ['Space_Lightmap']
+    packed = loaded.objects[0]
+    mesh = space.data
+    loop_count = len(mesh.loops)
+    src_loops, packed_loops = np.empty(loop_count, np.int32), np.empty(loop_count, np.int32)
+    mesh.loops.foreach_get('vertex_index', src_loops)
+    if len(packed.data.loops) != loop_count:
+        raise RuntimeError('Packed space lightmap belongs to a different mesh')
+    packed.data.loops.foreach_get('vertex_index', packed_loops)
+    if not np.array_equal(src_loops, packed_loops):
+        raise RuntimeError('Packed space lightmap belongs to a different mesh')
+    lightmap = np.empty(loop_count * 2, np.float32)
+    packed.data.uv_layers['SimpleBake'].data.foreach_get('uv', lightmap)
+    bpy.data.objects.remove(packed)
+
+    from mathutils import Vector
+    world_bounds = [space.matrix_world @ Vector(corner) for corner in space.bound_box]
+    corners = np.array([(p.x, p.z, -p.y) for p in world_bounds]) * UNIT
+    target = (corners.min(axis=0) + corners.max(axis=0)) / 2
+    distance = max(np.linalg.norm(corners - target, axis=1).max(), 1.0)
+    camera = {'position': (target + distance * np.array([0.8, 1.9, -1.4])).tolist(),
+              'target': target.tolist(), 'fov_deg': 48}
+
+    space = space.copy()
+    space.data = mesh.copy()
+    scene.collection.objects.link(space)
+    mesh = space.data
+    original = next(layer for layer in mesh.uv_layers if layer.active_render and layer.name != 'SimpleBake')
+    for layer in list(mesh.uv_layers):
+        if layer.name not in (original.name, 'SimpleBake'):
+            mesh.uv_layers.remove(layer)
+    uv = lightmap.reshape(-1, 2)
+    starts = np.empty(len(mesh.polygons), np.int64)
+    mesh.polygons.foreach_get('loop_start', starts)
+    counts = np.diff(np.append(starts, loop_count))
+    tiles_xy = np.floor(np.add.reduceat(uv, starts, axis=0) / counts[:, None]).astype(np.int32)
+    tiles = 1001 + tiles_xy[:, 0] + 10 * tiles_xy[:, 1]
+    uv -= np.repeat(tiles_xy, counts, axis=0)
+    if not np.isfinite(uv).all() or uv.min() < -1e-5 or uv.max() > 1.00001:
+        raise RuntimeError('Space UVs span multiple tiles within a face')
+    mesh.uv_layers['SimpleBake'].data.foreach_set('uv', lightmap)
+
+    materials = [high_material(material) for material in mesh.materials] or [high_material(None)]
+    material_ids = np.empty(len(mesh.polygons), np.int32)
+    mesh.polygons.foreach_get('material_index', material_ids)
+    # Ceiling faces (facing down) get parts of their own: the viewer draws a ceiling part one-sided
+    # (manifest 'ceiling', FrontSide), so it disappears when the camera looks from above.
+    normals = np.empty(len(mesh.polygons) * 3, np.float32)
+    mesh.polygons.foreach_get('normal', normals)
+    rot = np.array(space.matrix_world.to_3x3().normalized())
+    centres = np.empty(len(mesh.polygons) * 3, np.float32)
+    mesh.polygons.foreach_get('center', centres)
+    wz = (centres.reshape(-1, 3) @ np.array(space.matrix_world.to_3x3()).T)[:, 2] + space.matrix_world.translation.z
+    # Down-facing AND in the upper half of the space: some render-engine floors face down (2026-11-19
+    # residential: a whole hallway floor vanished from above when every down-facing face counted as ceiling).
+    upper = wz > (wz.min() + wz.max()) / 2
+    down = (((normals.reshape(-1, 3) @ rot.T)[:, 2] < -0.9) & upper).astype(np.int32)
+    keys = sorted(set(zip(material_ids.tolist(), tiles.tolist(), down.tolist())))
+    key_ids = {key: i for i, key in enumerate(keys)}
+    mesh.materials.clear()
+    for material_id, tile, is_down in keys:
+        mesh.materials.append(bpy.data.materials.new(f'Space_{material_id}_{tile}_{is_down}'))
+    mesh.polygons.foreach_set('material_index', [key_ids[k] for k in zip(material_ids.tolist(), tiles.tolist(), down.tolist())])
+    mesh.update()
+
+    parts = split_by_material(space)
+    entries, ceiling_parts = [], set()
+    bpy.ops.object.select_all(action='DESELECT')
+    for part in parts:
+        material_id, tile, is_down = map(int, part.data.materials[0].name.split('_')[-3:])
+        material = materials[material_id]
+        part.name = part.data.name = f'space_m{material_id}_t{tile}' + ('_c' if is_down else '')
+        if is_down:
+            ceiling_parts.add(part.name)
+        part.data.materials.clear()
+        part.location *= UNIT
+        part.scale *= UNIT
+        part.select_set(True)
+        entries.append({'name': part.name, 'tile': tile, 'ceiling': part.name in ceiling_parts, 'color': material['color'],
+                        'color_factor': material['color_factor'], 'normal': material['normal'],
+                        'mapping': material['mapping'], 'color_repeat': True})
+
+    bpy.ops.export_scene.gltf(filepath=str(web / 'space.glb'), export_format='GLB', use_selection=True,
+                              export_materials='PLACEHOLDER', export_texcoords=True, export_normals=True,
+                              export_animations=False, export_cameras=False, export_lights=False, export_apply=False)
+    for part in [space, *parts]:
+        bpy.data.objects.remove(part, do_unlink=True)
+    return {'model': 'space.glb', 'meshes': entries, 'camera': camera,
+            'merge': {'shadow_curve_lut': [n / 255 for n in range(256)]}}
+
+
+packed_space = os.environ.get('WEB_PACKED_SPACE')
+scene_manifest = export_space(packed_space) if packed_space else None
 
 
 meshes, exported = [], []
@@ -579,14 +758,15 @@ if fl:
                               export_animations=False, export_cameras=False, export_lights=False, export_apply=False)
 
 manifest_path = web / 'manifest.json'
-manifest = json.loads(manifest_path.read_text())
+manifest = scene_manifest if scene_manifest is not None else json.loads(manifest_path.read_text())
 if HIGH:
     # low (one baked sheet) is dropped: high is the furniture model.
     manifest.pop('furniture', None)
     manifest['furniture_high'] = {'model': glb.name, 'meshes': sorted(meshes, key=lambda m: m['name'])}
 else:
     manifest['furniture'] = {'model': 'furniture.glb', 'meshes': sorted(meshes, key=lambda m: m['name'])}
-manifest['env'] = env
+if not packed_space:
+    manifest['env'] = env
 manifest['filters'] = {'model': 'filters.glb', 'color': '#444444', 'count': len(fl)} if fl else None
 manifest_path.write_text(json.dumps(manifest, indent=1))
 print('FURN_WEB done meshes', len(meshes), 'faces', sum(len(o.data.polygons) for o in exported),

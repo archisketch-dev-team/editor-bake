@@ -1,0 +1,221 @@
+"""Prepare reusable catalog furniture LODs before baking a scene."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+from contextlib import closing
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
+
+import boto3
+from botocore.exceptions import ClientError
+
+
+BUCKETS = {'dev': 'dev-archisketch-resources', 'prod': 'archisketch-resources'}
+SOURCE_HOSTS = {
+    'dev-resources.archisketch.com': BUCKETS['dev'],
+    'resources.archisketch.com': BUCKETS['prod'],
+}
+LEVELS = {'LOD0': None, 'LOD1': '0.0005', 'LOD2': '0.005'}
+# Same seam rule as furn_lod.py: LOD1 keeps lightmap-island borders, LOD2 frees them for size.
+MODES = {'LOD1': '--lightmap-lock', 'LOD2': '--permissive'}
+CODEC = '--codec=meshopt'
+HERE = Path(__file__).resolve().parent
+UV2_STEP = 'uv2-v1'
+
+
+def uv2_report(glb, optimizer):
+    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
+    out = subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'check', str(glb)], env=env,
+                         check=True, capture_output=True, text=True).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def ensure_uv2(glb, work, optimizer):
+    """Return a GLB whose every triangle primitive has TEXCOORD_1, creating it when missing."""
+    before = uv2_report(glb, optimizer)
+    if not before['primitives']:
+        raise ValueError('source has no triangle meshes')
+    if before['missing'] == 0:
+        return glb
+    blender = os.environ.get('EB_BLENDER')
+    if not blender:
+        raise ValueError('source has no TEXCOORD_1 and EB_BLENDER is not set')
+    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
+    plain, made = work / 'uv2-in.glb', work / 'uv2-out.glb'
+    subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'plain', str(glb), str(plain)], env=env,
+                   check=True, capture_output=True)
+    subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1',
+                    '--python', str(HERE / 'product_uv2.py'), '--', str(plain), str(made)],
+                   check=True, capture_output=True)
+    after = uv2_report(made, optimizer)
+    if after['missing'] or after['outOfRange']:
+        raise ValueError(f'could not create a valid TEXCOORD_1: {after}')
+    return made
+
+
+def check_lod_uv2(path, level, expected, optimizer):
+    report = uv2_report(path, optimizer)
+    if report['missing'] or report['primitives'] != expected:
+        raise ValueError(f'{level} lost TEXCOORD_1 or primitives: {report}, expected {expected} primitives')
+
+
+def head(s3, bucket, key):
+    try:
+        return s3.head_object(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if error.response['Error']['Code'] in {'404', 'NoSuchKey', 'NotFound'}:
+            return None
+        raise
+
+
+def source_asset(url):
+    source = urlsplit(url)
+    key = unquote(source.path).lstrip('/')
+    if (source.scheme != 'https' or source.netloc not in SOURCE_HOSTS
+            or PurePosixPath(key).suffix.lower() not in {'.glb', '.gltf'}):
+        raise ValueError('registered source must be a GLB or glTF on the furniture CDN')
+    return SOURCE_HOSTS[source.netloc], key
+
+
+def stage_source(s3, bucket, key, revision, work, optimizer):
+    # Fetch the exact main file version used in the cache key.
+    response = s3.get_object(Bucket=bucket, Key=key, IfMatch=revision['ETag'])
+    suffix = PurePosixPath(key).suffix.lower()
+    inputs = work / 'input'
+    inputs.mkdir()
+    original = inputs / f'source{suffix}'
+    with closing(response['Body']) as body, original.open('wb') as output:
+        for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+            output.write(chunk)
+    if suffix == '.glb':
+        return original
+
+    doc = json.loads(original.read_text(encoding='utf-8'))
+    folder = PurePosixPath(key).parent
+    for item in doc.get('buffers', []) + doc.get('images', []):
+        uri = item.get('uri')
+        if not uri or uri.startswith('data:'):
+            continue
+        url = urlsplit(uri)
+        local = PurePosixPath(unquote(url.path))
+        if (url.scheme or url.netloc or url.query or url.fragment or local.is_absolute()
+                or '..' in local.parts or '\\' in str(local) or local.name in {'', original.name}):
+            raise ValueError('external glTF resources must be inside the source directory')
+        destination = inputs / local
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if not destination.exists():
+            s3.download_file(bucket, str(folder / local), str(destination))
+
+    glb = work / 'source.glb'
+    subprocess.run(['node', '--input-type=module', '-e', '''
+import {createIO} from './src/io.js';
+import {unpartition} from '@gltf-transform/functions';
+const io = await createIO();
+const doc = await io.read(process.argv[1]);
+await doc.transform(unpartition());
+await io.write(process.argv[2], doc);
+''', str(original), str(glb)], cwd=optimizer, check=True, capture_output=True)
+    return glb
+
+
+def optimizer_version(optimizer):
+    files = sorted((optimizer / 'src').glob('*.js'))
+    files += [optimizer / 'scripts/geometry_glb.js', optimizer / 'package-lock.json']
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', product):
+        raise ValueError('invalid product ID')
+    source, key = source_asset(url)
+    revision = head(s3, source, key)
+    if revision is None:
+        raise FileNotFoundError('registered source is missing from S3')
+    # Registered render folders are versioned. The source key and ETag invalidate the set on updates.
+    version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
+                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP]).encode()).hexdigest()
+    keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
+    cached = {level: head(s3, target, name) for level, name in keys.items()}
+    missing = [level for level, obj in cached.items() if obj is None]
+    if missing:
+        with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
+            work = Path(tmp).resolve()
+            if cached['LOD0'] is not None:
+                # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
+                lod0 = work / 'lod0.glb'
+                s3.download_file(target, keys['LOD0'], str(lod0))
+            else:
+                lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
+            expected = uv2_report(lod0, optimizer)['primitives']
+            for level in missing:
+                if LEVELS[level] is None:
+                    continue
+                # One run per level: the seam mode applies to the whole run.
+                subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
+                                str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
+                               cwd=optimizer, check=True, capture_output=True)
+            def level_path(level):
+                error = LEVELS[level]
+                return lod0 if error is None else work / f'{level.lower()}.{round(float(error) * 1e6)}ppm.glb'
+            for level in missing:
+                # Never publish a level without the lightmap UV channel.
+                check_lod_uv2(level_path(level), level, expected, optimizer)
+            for level in missing:
+                path = level_path(level)
+                with path.open('rb') as stream:
+                    try:
+                        s3.put_object(Bucket=target, Key=keys[level], Body=stream, ContentType='model/gltf-binary',
+                                      IfNoneMatch='*', Metadata={'source-version': version})
+                    except ClientError as exc:
+                        if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
+                            raise
+                        if head(s3, target, keys[level]) is None:
+                            raise
+    return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
+            'models': {level: f's3://{target}/{name}' for level, name in keys.items()}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('environment', choices=BUCKETS)
+    parser.add_argument('sources', type=Path, help='JSON mapping product ID to registered render asset URL')
+    parser.add_argument('report', type=Path)
+    parser.add_argument('--allow-prod-write', action='store_true')
+    args = parser.parse_args()
+    if args.environment == 'prod' and not args.allow_prod_write:
+        parser.error('production writes require --allow-prod-write')
+
+    sources = json.loads(args.sources.read_text(encoding='utf-8'))
+    optimizer = Path(os.environ.get('EB_LOD_TOOL', Path.home() / '.local/webopt/glb-lod-optimizer')).resolve()
+    tool_version = optimizer_version(optimizer)
+    s3 = boto3.client('s3')
+    results = {}
+    for product, url in sources.items():
+        try:
+            results[product] = prepare_product(s3, BUCKETS[args.environment], product, url,
+                                               optimizer, tool_version, args.report.parent)
+        except (ClientError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+            # A missing catalog cache must not prevent baking with the original render asset.
+            if isinstance(exc, ClientError):
+                error = exc.response['Error']['Code']
+            elif isinstance(exc, subprocess.CalledProcessError):
+                error = exc.stderr.decode(errors='replace').strip().splitlines()[:4]
+                error = '\n'.join(error) or f'LOD tool exited {exc.returncode}'
+            else:
+                error = str(exc)
+            results[product] = {'error': error}
+            print(f'Product LOD skipped: {product}: {error}', flush=True)
+    args.report.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
+    print(f'Product LOD: {sum("models" in item for item in results.values())}/{len(sources)} ready', flush=True)
+
+
+if __name__ == '__main__':
+    main()

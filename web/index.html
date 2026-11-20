@@ -36,7 +36,7 @@
   <label>light 색 강도 <input type="range" id="lightSat" min="0" max="4" step="0.05" value="1"><span id="satVal">1.00</span></label>
   <label>edge 하이라이트 <input type="range" id="edgeGain" min="0" max="1" step="0.01" value="1"><span id="edgeVal">1.00</span></label>
   <label>스펙큘러 세기 <input type="range" id="specGain" min="0" max="4" step="0.05" value="1.5"><span id="specVal">1.50</span></label>
-  <label>반사 소스 <select id="envSrc"><option value="2" selected>방별 프로브 (벽 가림 반영)</option><option value="1">방 캡처 (현재 위치)</option><option value="0">장면 HDRI</option></select></label>
+  <label>반사 소스 <select id="envSrc"><option value="2" selected>방별 프로브 (벽 가림 반영)</option><option value="1">방 캡처 (현재 위치)</option><option value="0">방 반사 끄기</option></select></label>
   <label><input type="checkbox" id="useNormalSpec" checked> normal map을 반사에 적용</label>
   <label>바닥·벽 기본 반사 <input type="range" id="baseRefl" min="0" max="3" step="0.05" value="1"><span id="baseReflVal">1.00</span></label>
   <label>바닥·벽 거칠기 <input type="range" id="spaceRough" min="0.02" max="1" step="0.01" value="0.55"><span id="spaceRoughVal">0.55</span></label>
@@ -48,8 +48,8 @@
   <label>뷰 변환 <select id="viewLut"></select></label>
   <label>노출 (EV) <input type="range" id="viewExp" min="-3" max="3" step="0.05" value="0"><span id="expVal">0.00</span></label>
   <label><input type="checkbox" id="useBloom" checked> bloom</label>
-  <label>bloom 강도 <input type="range" id="bloomStr" min="0" max="2" step="0.05" value="0.15"><span id="bloomVal">0.15</span></label>
-  <label>bloom 기준 <input type="range" id="bloomThr" min="0.5" max="8" step="0.05" value="6"><span id="thrVal">6.00</span></label>
+  <label>bloom 강도 <input type="range" id="bloomStr" min="0" max="2" step="0.05" value="0.2"><span id="bloomVal">0.20</span></label>
+  <label>bloom 기준 <input type="range" id="bloomThr" min="0.5" max="8" step="0.05" value="0.5"><span id="thrVal">0.50</span></label>
   <label><input type="checkbox" id="useShadow" checked> shadow</label>
   <label>shadow 합성 <select id="shadowMode"><option value="0">multiply</option><option value="1">overlay</option><option value="2">soft light</option><option value="3">linear burn</option><option value="4">color burn</option><option value="5">darken</option></select></label>
   <label>shadow 세기 <input type="range" id="shadowStr" min="0" max="10" step="0.05" value="6"><span id="shStrVal">6.00</span></label>
@@ -85,9 +85,33 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 const qs = new URLSearchParams(location.search);
 const LM2K = qs.get('lm') === '2k';
 const manifest = await (await fetch('manifest.json')).json();
+// lut_base: published bakes share one copy of the colour LUTs (pipeline/publish_s3.py); local runs keep lut/ here
+const LUT_BASE = manifest.lut_base || '';
+const lutRequest = fetch(LUT_BASE + 'lut/luts.json').then(r => r.json())
+  .then(info => ({ ...info, luts: info.luts.map(l => ({ ...l, file: LUT_BASE + l.file })) }));
+const defaultLut = lutRequest.then(info => {
+  const file = (info.luts.find(l => l.label === 'AgX - High Contrast') || info.luts[0]).file;
+  return fetch(file).then(r => r.arrayBuffer());
+});
+const getJson = async url => {
+  try {
+    const r = await fetch(url, { cache: 'no-store' });
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+};
+const sideInfo = Promise.all([getJson('bake_status.json'), getJson('run_info.json')]);
+const afterPaint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 // mobile_only: the public test build carries only the mobile assets (LOD + 512 textures)
 const LOW = !!manifest.mobile_only || qs.get('low') === '1' || (qs.get('low') !== '0' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent));
 const ANISO = LOW ? 2 : 8;
+MeshoptDecoder.useWorkers(Math.min(LOW ? 2 : 4, navigator.hardwareConcurrency || 2));
+let viewerReady = false;
+let renderRequest = 0;
+function requestRender() {
+  if (viewerReady && !renderRequest) renderRequest = requestAnimationFrame(renderFrame);
+}
 
 const renderer = new THREE.WebGLRenderer({ antialias: !LOW, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, LOW ? 1 : 2));
@@ -109,13 +133,14 @@ renderer.debug.onShaderError = (gl, program, vs, fs) => showErr('Shader 오류: 
   + (gl.getShaderInfoLog(vs) || '') + (gl.getShaderInfoLog(fs) || '').slice(0, 800));
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x303134);
+scene.background = new THREE.Color(0xd5d6d8);
 const cam = manifest.camera;
 const camera = new THREE.PerspectiveCamera(cam.fov_deg, innerWidth / innerHeight, 0.3, 150)   // near 0.05 -> 0.3 m: depth precision for touching furniture;
 camera.position.fromArray(cam.position);
 window.__dbg = { THREE, scene, camera };   // for data checks from DevTools (raycast, uniforms)
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.fromArray(cam.target);
+controls.addEventListener('change', requestRender);
 controls.update();
 // Check hook: __view([x,y,z], [tx,ty,tz]) moves the camera (Blender scene units / 10 = metres).
 window.__view = (p, t) => { camera.position.fromArray(p); controls.target.fromArray(t); controls.update(); if (window.__capture) window.__capture(); };
@@ -131,12 +156,16 @@ curveTex.needsUpdate = true;
 const loader = new THREE.TextureLoader();
 const cache = new Map();
 const DELIV = manifest.delivery || null;
+// LOD0/1/2 sharing LOD0's UVs and lightmap (pipeline/furn_lod.py). ?lod=0 turns it off; ?lod=1|2 pins a level.
+const LODS = DELIV && DELIV.lods && !qs.get('glb') && qs.get('lod') !== '0' ? DELIV.lods : null;
+let LOD_PIN = LODS && ['1', '2'].includes(qs.get('lod')) ? +qs.get('lod') : null;
+window.__lodPin = v => { LOD_PIN = v; requestRender(); };   // DevTools: pin a level (0/1/2) or null = auto, to compare
 // Before / After compare (?ab=<other web dir>/) loads the original PNG sheets on both sides
 // Before / After compare loads the original PNG sheets on both sides; ?ab=..&ktx=1 compares the
 // delivered KTX2 sheets instead (with ?lm=2k: the 2048 sheets)
 const KTX = !!DELIV && qs.get('ktx') !== '0' && (!qs.get('ab') || qs.get('ktx') === '1');
 const ktx2 = new KTX2Loader().setTranscoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/basis/').detectSupport(renderer);
-const gltfLoader = () => new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+const gltfLoader = manager => new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder);
 // lm_compress.py stores the sheets as WebP lossless (half the bytes, bit-exact)
 const lmPath = p => (manifest.lm_ext && /^lm\/.*\.png$/.test(p)) ? p.replace(/\.png$/, '.' + manifest.lm_ext) : p;
 function tex(path, srgb, repeat, channel = 0) {
@@ -147,7 +176,7 @@ function tex(path, srgb, repeat, channel = 0) {
     // mipmapped) version replaces it when it arrives (upgradeTextures).
     const kt = KTX && DELIV.kinds[path];
     const src = kt ? path.replace(/\.[^./]+$/, kt === 'srgb' ? '_p.jpg' : '_p.png') : path;
-    const t = loader.load(src);
+    const t = loader.load(src, requestRender);
     t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.anisotropy = ANISO;
@@ -155,6 +184,7 @@ function tex(path, srgb, repeat, channel = 0) {
     t.minFilter = THREE.LinearMipmapLinearFilter;      // small levels (less aliasing, less bandwidth)
     t.channel = channel;
     t.userData.path = path;                            // Before / After compare swaps by path
+    t.userData.cacheKey = key;
     // combined sheets: 2048 (_m) on mobile, and on PC too with ?lm=2k (4096 otherwise)
     const small = kt === 'combined' ? (LOW || LM2K) : (LOW && kt !== 'lightmap');
     if (kt) t.userData.ktx = path.replace(/\.[^./]+$/, small ? '_m.ktx2' : '.ktx2') + '?v=' + (DELIV.version || 0);
@@ -169,8 +199,9 @@ async function upgradeTextures(onProgress) {
     const u = o.material && o.material.uniforms; if (!u) return;
     for (const k in u) { const v = u[k].value; if (v && v.isTexture && v.userData.ktx) { if (!users.has(v)) users.set(v, new Set()); users.get(v).add(u[k]); } }
   });
-  const list = [...users.keys()];
-  let done = 0, bytes = 0;
+  const lightmap = tex => Number(tex.userData.path.startsWith('lmc/'));
+  const list = [...users.keys()].sort((a, b) => lightmap(b) - lightmap(a));
+  let done = 0;
   const one = async prev => {
     const full = await ktx2.loadAsync(prev.userData.ktx);
     full.colorSpace = prev.colorSpace; full.wrapS = prev.wrapS; full.wrapT = prev.wrapT;
@@ -178,7 +209,9 @@ async function upgradeTextures(onProgress) {
     full.minFilter = full.mipmaps && full.mipmaps.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
     full.userData.path = prev.userData.path; full.userData.ktxRel = prev.userData.ktx;   // A/B swap by path
     for (const u of users.get(prev)) u.value = full;
+    cache.set(prev.userData.cacheKey, full);
     prev.dispose();
+    requestRender();
     done++; onProgress && onProgress(done, list.length);
   };
   const queue = list.slice(); const workers = [];
@@ -188,17 +221,6 @@ async function upgradeTextures(onProgress) {
 const px = (r, g, b, a = 255) => { const t = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1); t.needsUpdate = true; return t; };
 const white = px(255, 255, 255), flatN = px(128, 128, 255), black = px(0, 0, 0);
 
-// Scene world HDRI (exported from the blend) for every reflection.
-let envEqui = black, envPm = null;
-if (manifest.env) {
-  envEqui = await loader.loadAsync(manifest.env);
-  envEqui.colorSpace = THREE.SRGBColorSpace;
-  envEqui.mapping = THREE.EquirectangularReflectionMapping;
-  envPm = new THREE.PMREMGenerator(renderer).fromEquirectangular(envEqui).texture;
-  scene.background = envEqui;   // the outside seen through windows is the scene HDRI, not flat grey
-}
-// Room reflection probe: the outdoor HDRI alone gave indoor surfaces only a dim landscape
-// at 4 % (no windows, lamps or walls in the reflection), so PBR response looked dead.
 // The scene itself (baked light, lamps, windows) is captured into a cube map at the
 // camera position; two targets ping-pong so a capture never reads its own target.
 const cubeRTs = [0, 1].map(() => new THREE.WebGLCubeRenderTarget(LOW ? 128 : 256, {
@@ -207,12 +229,13 @@ const cubeCam = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
 
 const shared = {
   uUseLight: { value: 1 }, uUseShadow: { value: 1 }, uUseNormal: { value: 1 }, uBaseOnly: { value: 0 }, uUseCurve: { value: 0 },
+  uBloomSource: { value: 0 },
   uLightMode: { value: 6 }, uOverlay: { value: 1.2 }, uLightSat: { value: 1 }, uEdgeGain: { value: 1.0 }, uEmitGain: { value: 2 },
   uShadowMode: { value: 0 }, uShadowStr: { value: 6.0 }, uShadowMix: { value: 0.65 },
   uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 0 }, uRoughGain: { value: 0.7 }, uNormalStr: { value: 0.8 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
   uCurve: { value: curveTex },
-  uEnvCube: { value: cubeRTs[1].texture }, uEnvRoom: { value: 1 }, uNormalSpec: { value: 1 },
-  uEnv: { value: envEqui }, uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 },
+  uEnvCube: { value: cubeRTs[1].texture }, uEnvRoom: { value: 0 }, uNormalSpec: { value: 1 },
+  uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 },
   // one-sheet shade map (bake values fixed, shade_params.json) instead of light/shadow/AO
   uUseShade: { value: manifest.shade ? 1 : 0 }, uShadeScale: { value: (manifest.shade_params || {}).scale || 2.5 },
   // room reflection probe (box projected): set per mesh in onBeforeRender
@@ -246,10 +269,11 @@ const mergeCore = /* glsl */`
   uniform sampler2D uColor; uniform sampler2D uNormal; uniform sampler2D uLight; uniform sampler2D uShadow; uniform sampler2D uAO;
   uniform sampler2D uCurve; uniform vec3 uColorFactor; uniform mat3 uMap; uniform sampler2D uEmit;
   uniform float uUseLight; uniform float uUseShadow; uniform float uUseNormal; uniform float uBaseOnly; uniform float uUseCurve;
+  uniform float uBloomSource;
   uniform float uLightMode; uniform float uOverlay; uniform float uLightSat; uniform float uEdgeGain; uniform float uEmitGain;
   uniform float uShadowMode; uniform float uShadowStr; uniform float uShadowMix; uniform float uSpecGain; uniform float uAOStr; uniform float uAOMix; uniform float uUseAO;
   uniform sampler2D uEdge; uniform sampler2D uLamp;
-  uniform sampler2D uEnv; uniform samplerCube uEnvCube; uniform float uEnvRoom; uniform float uNormalSpec;
+  uniform samplerCube uEnvCube; uniform float uEnvRoom; uniform float uNormalSpec;
   uniform float uBaseRefl; uniform float uSpaceRough;
   uniform float uInvAgX[65]; uniform float uLmStr; uniform float uLmBoost; uniform float uLmLo; uniform float uLmHi;
   uniform float uShadowDepth; uniform float uLmPivot; uniform float uLmKnee; uniform float uLmRoll; uniform float uNormalOv;
@@ -274,7 +298,7 @@ const mergeCore = /* glsl */`
   #include <common>
   #include <logdepthbuf_pars_fragment>
   vec3 envAt(vec3 R, float rough) {
-    vec2 eq = vec2(atan(R.z, R.x) / 6.2831853 + 0.5, asin(clamp(R.y, -1.0, 1.0)) / 3.1415927 + 0.5);
+    if (uEnvRoom < 0.5) return vec3(0.0);
     // Box projection: the cube was captured at the room centre; the ray from THIS point
     // is cut at the room's walls and that wall point is looked up from the probe, so a
     // surface reflects its own room (no furniture of the next room through the wall).
@@ -287,9 +311,7 @@ const mergeCore = /* glsl */`
       Rb = vPosW + R * d - uProbePos;
       if (dot(Rb, Rb) < 1e-8) Rb = R;
     }
-    vec3 room = textureLod(uEnvCube, Rb, rough * 6.0).rgb;   // render-target cube: no x flip
-    vec3 sky = textureLod(uEnv, eq, rough * 7.0).rgb;
-    return mix(sky, room, step(0.5, uEnvRoom));
+    return textureLod(uEnvCube, Rb, rough * 6.0).rgb;   // render-target cube: no x flip
   }
   // normal map in the reflection (screen-derivative tangent frame, no tangents in the glb)
   vec3 bumped(vec3 N, vec2 uv) {
@@ -437,18 +459,23 @@ const fragment = mergeCore + /* glsl */`
   uniform float uColorOnUv1;
   void main() {
     #include <logdepthbuf_fragment>
+    vec3 emission = texture2D(uEmit, vUv1).rgb + texture2D(uLamp, vUv1).rgb;
+    if (uBloomSource > 0.5) {
+      gl_FragColor = vec4(emission, 1.0);
+      return;
+    }
     vec2 t = uColorOnUv1 > 0.5 ? vUv1 : (uMap * vec3(vUv0, 1.0)).xy;   // furniture low: baked sheet on UV2
     vec3 base = bumpMix(texture2D(uColor, t).rgb * uColorFactor, t);
     vec3 c = uBaseOnly > 0.5 ? base : merge(base, t, 1.0);
     // space (floor / wall / ceiling) has no roughness in the export: a dielectric with
     // uSpaceRough gives every surface a faint sheen of the room (기본 반사 slider)
     if (uBaseOnly < 0.5) c += envSpec(base, uSpaceRough, 0.0, t, true) * uBaseRefl * shadeAt(vUv1);
-    c += (texture2D(uEmit, vUv1).rgb + texture2D(uLamp, vUv1).rgb) * uEmitGain;  // emission + ceiling lamps glow
+    c += emission * uEmitGain;
     gl_FragColor = vec4(c, 1.0);
     #include <colorspace_fragment>
   }`;
 // High mode: the uploaded PBR material itself on TEXCOORD_0 (tiling kept), same
-// light/shadow lightmap on TEXCOORD_1, HDRI reflection, opacity and emission.
+// light/shadow lightmap on TEXCOORD_1, room reflection, opacity and emission.
 const fragmentHigh = mergeCore + /* glsl */`
   uniform sampler2D uRome; uniform float uRough; uniform float uMetal; uniform float uHasRome;
   uniform sampler2D uAlphaTex; uniform float uAlpha; uniform float uAlphaR; uniform float uHasAlphaTex;
@@ -456,10 +483,14 @@ const fragmentHigh = mergeCore + /* glsl */`
   uniform sampler2D uOpacity; uniform float uHasOpacity; uniform float uBlend; uniform float uSheet;
   void main() {
     #include <logdepthbuf_fragment>
+#ifdef LOD_CUT
+    // LOD1/2 only: simplified thin cloth lets its inner (back-facing) layer poke through the outer one.
+    // That layer is buried in the bake (lightmap ~0) and showed as black patches on rugs / blankets.
+    if (!gl_FrontFacing && max(max(texture2D(uLight, vUv1).r, texture2D(uLight, vUv1).g), texture2D(uLight, vUv1).b) < 0.03) discard;
+#endif
     // uSheet = 1: low alpha/reflective sheets on UV2 (colour, A = opacity, roughness/metal)
     vec2 t = uSheet > 0.5 ? vUv1 : (uMap * vec3(vUv0, 1.0)).xy;
     vec4 bc = texture2D(uColor, t);
-    vec3 base = uSheet > 0.5 ? bc.rgb * uColorFactor : bumpMix(bc.rgb * uColorFactor, t);
     vec4 at = texture2D(uAlphaTex, t);
     float alpha = uHasAlphaTex > 0.5 ? mix(at.a, at.r, uAlphaR) * uAlpha : uAlpha;   // uAlpha: AP = texture x constant
     // Engine opacity baked on UV2 (ColorRamp(AP) + transmission, holes cut) is used
@@ -467,6 +498,13 @@ const fragmentHigh = mergeCore + /* glsl */`
     // their own read 0 there and cut holes into rugs / blankets).
     alpha = uSheet > 0.5 ? bc.a
           : (uBlend > 0.5 ? (uHasOpacity > 0.5 ? texture2D(uOpacity, vUv1).r : alpha) : 1.0);
+    vec3 emission = texture2D(uEmitTex, t).rgb * uEmitColor;
+    vec3 lamp = texture2D(uLamp, vUv1).rgb;
+    if (uBloomSource > 0.5) {
+      gl_FragColor = vec4(emission * uEmitStrength + lamp, alpha);
+      return;
+    }
+    vec3 base = uSheet > 0.5 ? bc.rgb * uColorFactor : bumpMix(bc.rgb * uColorFactor, t);
     float blendHere = uSheet > 0.5 ? 1.0 - step(0.98, alpha) : uBlend;
     vec3 rm = texture2D(uRome, t).rgb;
     float rough = uHasRome > 0.5 ? rm.g : uRough;
@@ -475,23 +513,20 @@ const fragmentHigh = mergeCore + /* glsl */`
     if (uBaseOnly > 0.5) { c = base; }
     else {
       vec3 diffuse = merge(base, t, 1.0 - blendHere);                     // no AO on glass / blend
-      // HDRI only: scale by the room light at this texel (the room capture already has it)
-      vec3 roomL = uEnvRoom > 0.5 ? vec3(1.0) : texture2D(uLight, vUv1).rgb * 2.0;
       // furniture roughness = mix(material roughness, 'roughness' slider, 0.5); mirrors / polished metal keep theirs
       float roughR = (metal > 0.9 && rough < 0.1) ? rough : mix(rough, uRoughGain, 0.5);
       vec3 es = envSpec(base, roughR, metal, t, uSheet < 0.5);
       // Mirrors / polished metal: the reflection is what the surface shows, so the baked
       // shadow must not black it out (a mirror read shadow ~0.1, x3 strength = black).
       float specShade = mix(shadeAt(vUv1), 1.0, clamp(metal * (1.0 - rough * 4.0), 0.0, 1.0));
-      c = diffuse * (1.0 - metal) + es * mix(vec3(1.0), roomL, 0.5) * uSpecGain * specShade;
+      c = diffuse * (1.0 - metal) + es * uSpecGain * specShade;
       // Translucent cloth / lamp shades (rough >= 0.8, metal ~0, alpha 0.2-0.95): light from
       // behind the surface (room capture seen through it, blurred) shines through.
       float tmask = uBlend * step(0.8, rough) * (1.0 - step(0.1, metal)) * step(0.2, alpha) * (1.0 - step(0.95, alpha));
       vec3 Vt = normalize(cameraPosition - vPosW);
       c += base * envAt(-Vt, 1.0) * uTransGain * uUseTrans * tmask;
     }
-    c += (texture2D(uEmitTex, t).rgb * uEmitColor * min(uEmitStrength, 1.0)
-          + texture2D(uLamp, vUv1).rgb) * uEmitGain;                        // material emission + ceiling lamps
+    c += (emission * min(uEmitStrength, 1.0) + lamp) * uEmitGain;
     gl_FragColor = vec4(c, alpha);
     #include <colorspace_fragment>
   }`;
@@ -522,7 +557,7 @@ function texNoFlip(path, srgb) {
   path = lmPath(path);
   const key = 'nf:' + path + srgb;
   if (!cache.has(key)) {
-    const t = loader.load(path);
+    const t = loader.load(path, requestRender);
     t.flipY = false;
     t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     t.channel = 1;
@@ -537,8 +572,7 @@ function texNoFlip(path, srgb) {
 function lowMaterial(info) {
   if (info.special) {
     // low: alpha + reflective surfaces share one 512 material (RGBA albedo, roughness/metal
-    // sheet). Same shader as high so it gets the baked light / shadow too (a built-in
-    // MeshStandardMaterial had no lamps and went black under the HDRI alone).
+    // sheet). The high shader also applies baked light and shadow.
     return new THREE.ShaderMaterial({
       vertexShader: vertex, fragmentShader: fragmentHigh, side: THREE.DoubleSide,
       transparent: true, alphaTest: 0.01,
@@ -551,7 +585,7 @@ function lowMaterial(info) {
         uRome: { value: tex(info.rome, false, false) }, uHasRome: { value: 1 }, uRough: { value: 1 }, uMetal: { value: 0 },
         uAlphaTex: { value: white }, uHasAlphaTex: { value: 0 }, uAlpha: { value: 1 }, uAlphaR: { value: 0 },
         uEmitTex: { value: info.emit ? tex(info.emit, true, false) : black }, uEmitColor: { value: new THREE.Vector3(1, 1, 1) },
-        uEmitStrength: { value: 1 }, uEnv: { value: envEqui },
+        uEmitStrength: { value: 1 },
         uOpacity: { value: white }, uHasOpacity: { value: 0 }, uBlend: { value: 0 },
         uLamp: { value: info.lamp ? tex(info.lamp, true, false) : black }, uEdge: { value: black },
         uShade: { value: white }, uUseShade: { value: 0 }, uShadeEdge: { value: 0 },
@@ -604,7 +638,7 @@ function highMaterial(info) {
       uAlphaTex: { value: h.alpha_tex ? tex(h.alpha_tex, false, true) : white }, uHasAlphaTex: { value: h.alpha_tex ? 1 : 0 },
       uAlpha: { value: h.alpha }, uAlphaR: { value: h.alpha_ch === 'r' ? 1 : 0 },
       uEmitTex: { value: h.emit ? tex(h.emit, true, true) : white }, uEmitColor: { value: new THREE.Vector3(...h.emit_color) },
-      uEmitStrength: { value: h.emit_strength }, uEnv: { value: envEqui },
+      uEmitStrength: { value: h.emit_strength },
       // combined mode: the alpha sheet when shipped, else the material's own opacity (uAlphaTex / uAlpha)
       uOpacity: { value: COMB ? (COMB_ALPHA ? combTex(COMB_ALPHA, info.tile) : white) : (info.opacity ? tex(info.opacity, false, false) : white) },
       uHasOpacity: { value: COMB ? (COMB_ALPHA ? 1 : 0) : (info.opacity ? 1 : 0) },
@@ -637,21 +671,25 @@ function highMaterial(info) {
 const romeChecks = [];
 
 const $ = id => document.getElementById(id);
-async function addModel(model, list) {
+// named: the model is already cut into cells by pipeline/furn_lod.py (node <mesh>__c<x>_<y>_<z>); each node is
+// one cell under its own name and the mesh's material is looked up by the part before '__c'.
+async function addModel(model, list, named = false) {
   const byName = new Map(list.map(m => [m.name, m]));
   const gltf = await gltfLoader().loadAsync(model);
+  const mats = new Map();   // one material per source mesh, shared by its cells (as the viewer-cut cells did)
   let count = 0, tris = 0;
   gltf.scene.traverse(o => {
     if (!o.isMesh) return;
-    const info = byName.get(o.name) || byName.get(o.parent && o.parent.name);
+    const info = byName.get(o.name) || byName.get(o.name.split('__c')[0]) || byName.get(o.parent && o.parent.name);
     if (!info) return;
     if (!o.geometry.attributes.uv1) { console.warn('no lightmap UV', o.name); return; }
-    o.material = info.opacity ? highMaterial(info) : lowMaterial(info);
+    if (!mats.has(info)) mats.set(info, info.opacity ? highMaterial(info) : lowMaterial(info));
+    o.material = mats.get(info);
     count++; tris += o.geometry.index ? o.geometry.index.count / 3 : 0;
   });
   scene.add(gltf.scene);
   gltf.scene.updateMatrixWorld(true);
-  splitForCulling(gltf.scene);
+  splitForCulling(gltf.scene, cullList, named);
   return { count, tris, root: gltf.scene };
 }
 
@@ -660,16 +698,21 @@ async function addModel(model, list) {
 // mesh was always "on screen". Meshes larger than CHUNK are split into CHUNK-sized
 // cells (same vertex buffers, one index range per cell): cells behind the camera or in
 // other rooms are skipped. Small cells far away are hidden (cullFar in the loop).
+// The LOD models come cut by the pipeline instead (named = true, same CHUNK): cutting each
+// LOD here separately let simplified triangles change cell, and neighbouring cells on
+// different LOD levels left holes (black patches on rugs, 2026-11-19).
 const CHUNK = 2.5;
 const cullList = [];
-function splitForCulling(root) {
+// userData.cellKey matches the LOD levels of one cell: '<node name>|*' for a pipeline cell or an uncut mesh.
+function splitForCulling(root, into = cullList, named = false) {
   const meshes = [];
   root.traverse(o => { if (o.isMesh && o.geometry.index) meshes.push(o); });
   for (const o of meshes) {
     const g = o.geometry;
     g.computeBoundingSphere();
     const wr = g.boundingSphere.radius * o.matrixWorld.getMaxScaleOnAxis();
-    if (wr <= CHUNK) { cullList.push(o); continue; }
+    o.userData.cellKey = o.name + '|*';
+    if (named || wr <= CHUNK) { into.push(o); continue; }
     const pos = g.attributes.position, idx = g.index.array, m = o.matrixWorld;
     const cells = new Map(), v = new THREE.Vector3();
     for (let t = 0; t < idx.length; t += 3) {
@@ -680,8 +723,8 @@ function splitForCulling(root) {
       let a = cells.get(key); if (!a) cells.set(key, a = []);
       a.push(idx[t], idx[t + 1], idx[t + 2]);
     }
-    if (cells.size < 2) { cullList.push(o); continue; }
-    for (const tri of cells.values()) {
+    if (cells.size < 2) { into.push(o); continue; }
+    for (const [key, tri] of cells) {
       const sub = new THREE.BufferGeometry();
       for (const name in g.attributes) sub.setAttribute(name, g.attributes[name]);   // shared buffers
       sub.setIndex(new THREE.BufferAttribute(new Uint32Array(tri), 1));
@@ -692,17 +735,129 @@ function splitForCulling(root) {
       const c = new THREE.Mesh(sub, o.material);
       c.name = o.name; c.matrix.copy(o.matrix); c.matrixAutoUpdate = false;
       c.renderOrder = o.renderOrder;
+      c.userData.cellKey = o.name + '|' + key;
       o.parent.add(c);
-      cullList.push(c);
+      into.push(c);
     }
     o.parent.remove(o);
   }
 }
-const sp = await addModel(manifest.model, manifest.meshes);
 let fu = null, fh = null, fl = null;
-// low (one baked sheet per piece) is dropped; furniture = high (original mesh + materials).
-const furnModel = qs.get('glb') || (DELIV ? (LOW ? DELIV.mobile_model : DELIV.high_model) : manifest.furniture_high && manifest.furniture_high.model);
-if (manifest.furniture_high) fh = await addModel(furnModel, manifest.furniture_high.meshes);
+const furnModel = qs.get('glb') || (LODS ? LODS.lod2.model : DELIV ? (LOW ? DELIV.mobile_model : DELIV.high_model) : manifest.furniture_high?.model);
+const [sp, firstFurn, filtersAsset] = await Promise.all([
+  addModel(manifest.model, manifest.meshes),
+  manifest.furniture_high && addModel(furnModel, manifest.furniture_high.meshes, !!LODS),
+  manifest.filters && gltfLoader().loadAsync(manifest.filters.model),
+]);
+fh = firstFurn;
+
+// Start with the same cells and baked UVs at LOD2. Finer files are pulled by the visible cells.
+const LOD_RULE = LODS ? (LOW ? LODS.rules.mobile : LODS.rules.web) : null;
+const lodGroups = new Map();
+const lodState = { ready: !!(fh && LODS), tris: [0, 0, 0] };
+const lodRequested = [false, false, true];
+const lodMaterials = new Map();
+const lodCutMaterials = new Map();
+const lodFrustum = new THREE.Frustum();
+const lodProjection = new THREE.Matrix4();
+let canLoadLods = false, loadingLod = false;
+window.__lod = { groups: lodGroups, state: lodState };
+function refreshLodMaterials() {
+  for (const group of lodGroups.values()) {
+    const base = lodMaterials.get(group[2].name);
+    if (!base.isShaderMaterial || base.userData.mirror) {
+      group[2].material = base;
+      if (group[1]) group[1].material = base;
+      continue;
+    }
+    if (!lodCutMaterials.has(base)) {
+      const cut = base.clone();
+      cut.uniforms = base.uniforms;
+      cut.defines = { ...(base.defines || {}), LOD_CUT: 1 };
+      cut.userData = base.userData;
+      lodCutMaterials.set(base, cut);
+    }
+    group[2].material = lodCutMaterials.get(base);
+    if (group[1]) group[1].material = group[2].material;
+  }
+}
+if (lodState.ready) {
+  fh.root.traverse(o => {
+    if (!o.isMesh || !o.userData.cellKey) return;
+    lodMaterials.set(o.name, o.material);
+    const group = [null, null, o];
+    group.level = 2;
+    group.sphere = o.geometry.boundingSphere.clone().applyMatrix4(o.matrixWorld);
+    lodGroups.set(o.userData.cellKey, group);
+  });
+  lodState.tris[2] = fh.tris;
+  refreshLodMaterials();
+}
+async function loadLod(level) {
+  lodRequested[level] = true;
+  loadingLod = true;
+  try {
+    const { scene: root } = await gltfLoader(new THREE.LoadingManager()).loadAsync(LODS['lod' + level].model);
+    const drop = [];
+    root.traverse(o => {
+      if (!o.isMesh) return;
+      const group = lodGroups.get(o.name + '|*');
+      if (!group) { drop.push(o); return; }
+      o.material = level === 0 ? lodMaterials.get(o.name) : group[2].material;
+      o.userData.cellKey = group[2].userData.cellKey;
+      o.onBeforeRender = group[2].onBeforeRender;
+      o.visible = false;
+      group[level] = o;
+      lodState.tris[level] += o.geometry.index ? o.geometry.index.count / 3 : 0;
+    });
+    for (const o of drop) { o.parent.remove(o); o.geometry.dispose(); }
+    fh.root.add(root);
+    root.updateMatrixWorld(true);
+  } catch (error) {
+    console.warn('LOD' + level + ' load failed; keeping the available geometry', error);
+  } finally {
+    loadingLod = false;
+    requestRender();
+  }
+}
+const lodCount = [0, 0, 0];
+function updateLods(k) {
+  if (!lodState.ready || !fh.root.visible) return;
+  const H = renderer.domElement.height;
+  const hysteresis = 1 + LODS.rules.hysteresis;
+  camera.updateMatrixWorld();
+  lodProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  lodFrustum.setFromProjectionMatrix(lodProjection);
+  lodCount.fill(0);
+  let requestLevel = 2;
+  for (const group of lodGroups.values()) {
+    const sphere = group.sphere;
+    const px = 2 * sphere.radius * k / Math.max(camera.position.distanceTo(sphere.center), 1e-3);
+    const inView = lodFrustum.intersectsSphere(sphere);
+    const tiny = inView && sphere.radius <= 0.4 && px < MIN_PX && LOD_PIN === null;
+    let want = 2;
+    if (inView && !tiny) {
+      if (LOD_PIN !== null) {
+        want = LOD_PIN;
+      } else {
+        const share = px / H;
+        const lod1Limit = LOD_RULE.lod1_below * (group.level === 0 ? 1 : hysteresis);
+        const lod2Limit = LOD_RULE.lod2_below * (group.level === 2 ? hysteresis : 1);
+        want = share < lod2Limit ? 2 : share < lod1Limit ? 1 : 0;
+        if (want === 1 && group[2].material.userData.mirror) want = 0;
+      }
+      if (!lodRequested[want]) requestLevel = Math.min(requestLevel, want);
+    }
+    // Keep a coarse mesh available to reflection cameras; Three.js culls it for the main view.
+    group.level = want;
+    const level = group[want] ? want : group[1] && want === 0 ? 1 : 2;
+    for (let i = 0; i < 3; i++) {
+      if (group[i]) group[i].visible = i === level && !tiny;
+    }
+    if (inView && !tiny) lodCount[level]++;
+  }
+  if (canLoadLods && !loadingLod && requestLevel < 2) void loadLod(requestLevel);
+}
 // high: the original (not decimated) meshes with their uploaded materials, loaded on demand.
 async function loadHigh() {
   if (!fh && manifest.furniture_high) {
@@ -712,8 +867,8 @@ async function loadHigh() {
   }
   return fh;
 }
-if (manifest.filters) {
-  const g = await gltfLoader().loadAsync(manifest.filters.model);
+if (filtersAsset) {
+  const g = filtersAsset;
   const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide });
   g.scene.traverse(o => { if (o.isMesh) o.material = m; });
   scene.add(g.scene);
@@ -722,7 +877,7 @@ if (manifest.filters) {
 $('stat').textContent =
   `공간: 메시 ${sp.count}개, 삼각형 ${sp.tris}개\n` +
   (fh ? `가구(원본 PBR + 라이트맵): 메시 ${fh.count}개, 삼각형 ${fh.tris}개\n` : '') +
-  (fl ? `벽 틈 띠: ${manifest.filters.count}개\n` : '') + `반사: 방 캡처(현재 위치)${manifest.env ? ' + 창밖 장면 HDRI' : ''}`;
+  (fl ? `벽 틈 띠: ${manifest.filters.count}개\n` : '');
 let showHigh = true;
 const syncFurn = () => {
   const on = $('useFurn').checked;
@@ -797,22 +952,74 @@ slider('normalOv', 'normalOvVal', 'uNormalOv', 2);
   $('lmStats').style.whiteSpace = 'pre-line';
 }
 
-// Bloom: HDR render target, bright parts (emission over the threshold) glow.
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-// threshold 1.4: white surfaces lit by the add pass reach ~1.2 and must not glow;
-// emission (x 발광 세기 2) sits well above it.
-const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.15, 0.4, 6.0);
-composer.addPass(bloom);
+
+// Render visible emission at half resolution, with the usual depth and glass opacity.
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.2, 0.4, 0.5);
+const bloomTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+const bloomBackground = new THREE.Color(0);
+const bloomOccluders = new WeakMap();
+// The r170 pass normally adds the glow to its input. Keep just the glow for the view pass.
+bloom.blendMaterial.blending = THREE.NoBlending;
+function resizeBloom() {
+  const width = renderer.domElement.width, height = renderer.domElement.height;
+  bloomTarget.setSize(Math.max(1, Math.ceil(width / 2)), Math.max(1, Math.ceil(height / 2)));
+  bloom.setSize(width, height);
+}
+resizeBloom();
+
+function bloomMaterial(material) {
+  if (material.uniforms?.uBloomSource) return material;
+  if (!bloomOccluders.has(material)) bloomOccluders.set(material, new THREE.MeshBasicMaterial({ color: 0 }));
+  const blackMaterial = bloomOccluders.get(material);
+  Object.assign(blackMaterial, {
+    side: material.side, depthTest: material.depthTest, depthWrite: material.depthWrite,
+    transparent: material.transparent, opacity: material.opacity, alphaTest: material.alphaTest,
+    map: material.map || null, alphaMap: material.alphaMap || null,
+  });
+  return blackMaterial;
+}
+
+function renderView() {
+  const showBloom = bloom.enabled && bloom.strength > 0;
+  viewPass.uniforms.uUseBloom.value = showBloom;
+  if (showBloom) {
+    const background = scene.background, target = renderer.getRenderTarget();
+    const otherMaterials = new Map();
+    const visibleReflectors = reflectors.filter(o => o.visible);
+    for (const o of visibleReflectors) o.visible = false;
+    scene.traverseVisible(o => {
+      if (!o.isMesh || o.material.uniforms?.uBloomSource) return;
+      otherMaterials.set(o, o.material);
+      o.material = Array.isArray(o.material) ? o.material.map(bloomMaterial) : bloomMaterial(o.material);
+    });
+    scene.background = bloomBackground;
+    shared.uBloomSource.value = 1;
+    try {
+      renderer.setRenderTarget(bloomTarget);
+      renderer.render(scene, camera);
+      bloom.render(renderer, null, bloomTarget, 0, false);
+    } finally {
+      shared.uBloomSource.value = 0;
+      scene.background = background;
+      for (const [o, material] of otherMaterials) o.material = material;
+      for (const o of visibleReflectors) o.visible = true;
+      renderer.setRenderTarget(target);
+    }
+  }
+  composer.render();
+}
 
 // Blender view transform (Standard / AgX + looks / Filmic) as a 3D LUT baked from Blender's own
 // OCIO config (view_lut.py). Replaces OutputPass: scene linear -> exposure -> LUT -> display sRGB.
-const lutInfo = await (await fetch('lut/luts.json')).json();
+const lutInfo = await lutRequest;
+const defaultLutFile = (lutInfo.luts.find(l => l.label === 'AgX - High Contrast') || lutInfo.luts[0]).file;
 const lutCache = {};
 async function loadLut(file) {
   if (!lutCache[file]) {
     const n = lutInfo.size;
-    const data = new Uint8Array(await (await fetch(file)).arrayBuffer());
+    const data = new Uint8Array(await (file === defaultLutFile ? defaultLut : fetch(file).then(r => r.arrayBuffer())));
     const t = new THREE.Data3DTexture(data, n, n, n);
     t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType;
     t.minFilter = t.magFilter = THREE.LinearFilter;
@@ -824,7 +1031,7 @@ async function loadLut(file) {
 }
 const viewPass = new ShaderPass({
   uniforms: {
-    tDiffuse: { value: null }, uLut: { value: null }, uExposure: { value: 0 },
+    tDiffuse: { value: null }, uBloom: { value: null }, uUseBloom: { value: false }, uLut: { value: null }, uExposure: { value: 0 },
     uEvMin: { value: lutInfo.ev_min }, uEvMax: { value: lutInfo.ev_max }, uSize: { value: lutInfo.size },
   },
   vertexShader: /* glsl */`
@@ -832,23 +1039,28 @@ const viewPass = new ShaderPass({
     void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
   fragmentShader: /* glsl */`
     precision highp sampler3D;
-    uniform sampler2D tDiffuse; uniform sampler3D uLut;
+    uniform sampler2D tDiffuse; uniform sampler2D uBloom; uniform bool uUseBloom; uniform sampler3D uLut;
     uniform float uExposure; uniform float uEvMin; uniform float uEvMax; uniform float uSize;
     varying vec2 vUv;
     void main() {
-      vec4 c = texture2D(tDiffuse, vUv);
-      vec3 l = max(c.rgb, 0.0) * exp2(uExposure);                       // Blender view exposure
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      if (uUseBloom) c += texture2D(uBloom, vUv).rgb;
+      vec3 l = max(c, 0.0) * exp2(uExposure);                       // Blender view exposure
       vec3 s = clamp((log2(max(l, exp2(uEvMin))) - uEvMin) / (uEvMax - uEvMin), 0.0, 1.0);
       s = s * ((uSize - 1.0) / uSize) + 0.5 / uSize;                     // texel centres
       gl_FragColor = vec4(texture(uLut, s).rgb, 1.0);
     }`,
 });
+viewPass.uniforms.uBloom.value = bloomTarget.texture;
 composer.addPass(viewPass);
 // default = test.blend Scene view (AgX, look Base Contrast = plain AgX)
 const sel = $('viewLut');
 lutInfo.luts.forEach((l, i) => sel.add(new Option(l.label, i)));
 sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - High Contrast')));
-const applyLut = async () => { viewPass.uniforms.uLut.value = await loadLut(lutInfo.luts[+sel.value].file); };
+const applyLut = async () => {
+  viewPass.uniforms.uLut.value = await loadLut(lutInfo.luts[+sel.value].file);
+  requestRender();
+};
 await applyLut();
 sel.onchange = applyLut;
 // inverse of AgX High Contrast on the grey axis (the Combined PNGs are AgX HC display values):
@@ -883,6 +1095,8 @@ slider('bloomThr', 'thrVal', null, 2, v => { bloom.threshold = v; });
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
+  resizeBloom();
+  requestRender();
 });
 let cubeIdx = 0, lastCap = null;
 function captureRoom() {   // old camera-position capture (반사 소스 '현재 위치'), kept for comparison
@@ -894,6 +1108,7 @@ function captureRoom() {   // old camera-position capture (반사 소스 '현재
   shared.uEnvCube.value = dst.texture;
   cubeIdx = 1 - cubeIdx;
   lastCap = camera.position.clone();
+  requestRender();
 }
 // Room probes. The camera-position capture was looked up by direction only, so a wall
 // reflected whatever lay in that direction FROM THE CAMERA: furniture of another room
@@ -942,8 +1157,6 @@ function buildProbes() {
       type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
     probes.push({ box, pos: box.getCenter(new THREE.Vector3()).setY(Math.min(1.4, height / 2)), rt });
   }
-  const cc = new THREE.CubeCamera(0.05, 150, probes.length ? probes[0].rt : cubeRTs[0]);
-  for (const p of probes) { cc.renderTarget = p.rt; cc.position.copy(p.pos); capturing = true; cc.update(renderer, scene); capturing = false; }
   // each mesh / cell gets the probe of the room its centre lies in (else the nearest)
   const c = new THREE.Vector3();
   scene.traverse(o => {
@@ -967,24 +1180,25 @@ function buildProbes() {
       mat.uniformsNeedUpdate = true;
     };
   });
-  return probes.length;
 }
-captureRoom(); captureRoom();   // second pass: reflections inside the capture see the first
 // Mirrors: the camera-position capture shows the room as seen from the viewer, so a mirror
 // in another spot reflected the wrong place (or the dark side of a wall) and read black.
 // Each mirror mesh gets one static cube capture taken just in front of its own surface
 // (the mirror hidden meanwhile), so it shows the objects facing it.
-const mirrorCaps = [];
-await Promise.all(romeChecks);
-if (fh) fh.root.traverse(o => {
-  if (!o.isMesh || !o.material.userData.mirror) return;
-  const box = new THREE.Box3().setFromObject(o);
-  const n = new THREE.Vector3(), nm = new THREE.Matrix3().getNormalMatrix(o.matrixWorld), a = o.geometry.attributes.normal;
-  for (let i = 0; i < a.count; i += Math.max(1, a.count >> 6)) n.add(new THREE.Vector3(a.getX(i), a.getY(i), a.getZ(i)).applyMatrix3(nm));
-  const size = box.getSize(new THREE.Vector3());
-  mirrorCaps.push({ o, c: box.getCenter(new THREE.Vector3()), n: n.normalize(), area: size.x * size.y + size.y * size.z + size.x * size.z });
-});
-mirrorCaps.sort((p, q) => q.area - p.area);
+function findMirrors() {
+  const mirrorCaps = [];
+  if (fh) fh.root.traverse(o => {
+    if (!o.isMesh || !o.material.userData.mirror) return;
+    const group = lodGroups.get(o.userData.cellKey);
+    if (group && o !== (group[0] || group[2])) return;
+    const box = new THREE.Box3().setFromObject(o);
+    const n = new THREE.Vector3(), nm = new THREE.Matrix3().getNormalMatrix(o.matrixWorld), a = o.geometry.attributes.normal;
+    for (let i = 0; i < a.count; i += Math.max(1, a.count >> 6)) n.add(new THREE.Vector3(a.getX(i), a.getY(i), a.getZ(i)).applyMatrix3(nm));
+    const size = box.getSize(new THREE.Vector3());
+    mirrorCaps.push({ o, c: box.getCenter(new THREE.Vector3()), n: n.normalize(), area: size.x * size.y + size.y * size.z + size.x * size.z });
+  });
+  return mirrorCaps.sort((p, q) => q.area - p.area);
+}
 // Flat mirrors reflect the real objects in front of them: a planar reflection (three.js
 // Reflector = the scene rendered again from the mirrored camera, only while the mirror is
 // on screen and near). The cube capture below stays for curved / non-flat mirror pieces.
@@ -1032,22 +1246,41 @@ function planarMirror(o) {
   reflectors.push(r);
   return r;
 }
-for (const mc of mirrorCaps.slice(0, 12)) {
-  if (planarMirror(mc.o)) continue;
-  const rt = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
-  const cc = new THREE.CubeCamera(0.02, 150, rt);
-  cc.position.copy(mc.c).addScaledVector(mc.n, mc.n.lengthSq() > 0.5 ? 0.05 : 0);
-  mc.o.visible = false;
-  cc.update(renderer, scene);
-  mc.o.visible = true;
-  mc.o.material.uniforms.uEnvCube = { value: rt.texture };
-  mc.o.material.uniforms.uEnvRoom = { value: 1 };
-  mc.o.material.uniforms.uUseBox = { value: 0 };
-  mc.o.material.userData.ownProbe = true;
+const envSource = $('envSrc');
+let probesReady = false;
+async function prepareReflections() {
+  const mirrorCaps = findMirrors();
+  for (const mc of mirrorCaps.slice(0, 12)) {
+    await afterPaint();
+    if (planarMirror(mc.o)) continue;
+    const rt = new THREE.WebGLCubeRenderTarget(LOW ? 128 : 256, {
+      type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+    const cc = new THREE.CubeCamera(0.02, 150, rt);
+    cc.position.copy(mc.c).addScaledVector(mc.n, mc.n.lengthSq() > 0.5 ? 0.05 : 0);
+    const variants = (lodGroups.get(mc.o.userData.cellKey) || [mc.o]).filter(Boolean);
+    const drawn = variants.filter(o => o.visible);
+    for (const o of drawn) o.visible = false;
+    cc.update(renderer, scene);
+    for (const o of drawn) o.visible = true;
+    mc.o.material.uniforms.uEnvCube = { value: rt.texture };
+    mc.o.material.uniforms.uEnvRoom = { value: 1 };
+    mc.o.material.uniforms.uUseBox = { value: 0 };
+    mc.o.material.userData.ownProbe = true;
+  }
+  window.__mirrors = mirrorCaps.map(m => [m.o.name, +m.area.toFixed(3)]);
+  buildProbes();
+  for (const probe of probes) {
+    await afterPaint();
+    cubeCam.renderTarget = probe.rt;
+    cubeCam.position.copy(probe.pos);
+    capturing = true;
+    cubeCam.update(renderer, scene);
+    capturing = false;
+  }
+  probesReady = true;
+  if (envSource.value === '2') shared.uEnvRoom.value = 2;
+  requestRender();
 }
-shared.uEnvRoom.value = 2;
-const nProbes = buildProbes();
-window.__mirrors = mirrorCaps.map(m => [m.o.name, +m.area.toFixed(3)]);
 window.__reflectors = reflectors;
 if (LOW) { bloom.enabled = false; $('useBloom').checked = false; }
 // small-cell culling by projected size + planar mirrors (re-render cost) and a perf readout
@@ -1060,6 +1293,7 @@ let frame = 0, lastT = performance.now(), fps = 0;
 function cullFar() {
   const k = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));   // px per unit at distance 1
   for (const o of cullList) {
+    if (lodGroups.get(o.userData.cellKey)?.[2] === o) continue;   // switched by updateLods
     const s = o.geometry.boundingSphere; if (!s) continue;
     const r = s.radius * o.matrixWorld.getMaxScaleOnAxis();
     if (r > 0.4) { o.visible = true; continue; }
@@ -1067,13 +1301,19 @@ function cullFar() {
     o.visible = 2 * r * k / Math.max(camera.position.distanceTo(_v), 1e-3) >= MIN_PX;
   }
   for (const r of reflectors) r.visible = camera.position.distanceTo(r.position) < MAX_MIRROR;
+  updateLods(k);
 }
+window.__cull = cullFar;   // DevTools: apply culling / LOD for the current camera without waiting for a frame
 controls.addEventListener('end', () => {
   if (shared.uEnvRoom.value === 1 && (!lastCap || camera.position.distanceTo(lastCap) > 1.0)) captureRoom();
 });
 window.__capture = () => { if (shared.uEnvRoom.value === 1) captureRoom(); };
 window.__probes = probes;
-$('envSrc').onchange = e => { shared.uEnvRoom.value = +e.target.value; if (shared.uEnvRoom.value === 1) captureRoom(); };
+envSource.onchange = () => {
+  const source = +envSource.value;
+  shared.uEnvRoom.value = source === 2 && !probesReady ? 0 : source;
+  if (source === 1) captureRoom();
+};
 $('useShade').checked = !!manifest.shade; $('useShade').disabled = !manifest.shade || (LOW && !!manifest.shade);
 $('useShade').onchange = e => { shared.uUseShade.value = e.target.checked ? 1 : 0; };
 $('useNormalSpec').onchange = e => { shared.uNormalSpec.value = e.target.checked ? 1 : 0; };
@@ -1084,7 +1324,7 @@ $('useNormalSpec').onchange = e => { shared.uNormalSpec.value = e.target.checked
 if (COMB) {
   { const el = $('useTrans'); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); } }
   { const el = $('useNormalSpec'); if (el && !el.checked) { el.checked = true; el.dispatchEvent(new Event('change')); } }
-  for (const [id, v] of [['edgeGain', 0], ['specGain', 2.0], ['baseRefl', 3.0], ['emitGain', 0], ['bloomStr', 0.15], ['bloomThr', 6.0],
+  for (const [id, v] of [['edgeGain', 0], ['specGain', 2.0], ['baseRefl', 3.0], ['emitGain', 0], ['bloomStr', 0.2], ['bloomThr', 0.5],
                          ['lmStr', 1.5], ['shadowMix', 0], ['spaceRough', 0.3], ['roughGain', 0.7], ['shadowDepth', 0.5]]) {
     $(id).value = v; $(id).dispatchEvent(new Event('input'));
   }
@@ -1094,16 +1334,15 @@ if (COMB) {
   $('lightMode').value = '2'; shared.uLightMode.value = 2;     // per-pass sheets: the old multiply default
 }
 syncLightMode();
-if (KTX) {
+async function loadFullTextures() {
+  if (!KTX) return;
   const t0 = performance.now();
-  const up = upgradeTextures((d, n) => { $('perf').dataset.tex = `텍스처 KTX2 ${d}/${n}`; })
-    .then(() => { $('perf').dataset.tex = `텍스처 KTX2 완료 ${((performance.now() - t0) / 1000).toFixed(1)}초`; captureRoomsAgain(); });
-  if (qs.get('ab')) await up;                    // A/B on KTX2: B is loaded for the same sheets below
+  await upgradeTextures((d, n) => { $('perf').dataset.tex = `텍스처 KTX2 ${d}/${n}`; });
+  $('perf').dataset.tex = `텍스처 KTX2 완료 ${((performance.now() - t0) / 1000).toFixed(1)}초`;
+  requestRender();
 }
-function captureRoomsAgain() {   // probes again with the full textures
-  const cc = new THREE.CubeCamera(0.05, 150, cubeRTs[0]);
-  for (const p of probes) { cc.renderTarget = p.rt; cc.position.copy(p.pos); capturing = true; cc.update(renderer, scene); capturing = false; }
-}
+const abTextures = qs.get('ab') ? loadFullTextures() : null;
+if (abTextures) await abTextures;
 // ---------------------------------------------------------------- Before / After compare
 // ?ab=../after/ : this folder is A (Before), the other folder B (After). With the same
 // atlas_hash both use this GLB and only the lightmap / opacity sheets are swapped, so the
@@ -1112,7 +1351,6 @@ function captureRoomsAgain() {   // probes again with the full textures
 const cmpBox = document.createElement('div');
 cmpBox.style.cssText = 'border-bottom:1px solid #5f6368;margin-bottom:8px;padding-bottom:8px';
 $('ui').prepend(cmpBox);
-const getJson = async url => { try { const r = await fetch(url, { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch (e) { return null; } };
 const camStr = () => [...camera.position.toArray(), ...controls.target.toArray()].map(v => v.toFixed(3)).join(',');
 if (qs.get('cam')) { const c = qs.get('cam').split(',').map(Number); if (c.length === 6) window.__view(c.slice(0, 3), c.slice(3)); }
 const PRESETS = {   // QA cameras (qa/qa_render.py)
@@ -1138,19 +1376,21 @@ const PRESETS = {   // QA cameras (qa/qa_render.py)
   }
 }
 const AB = qs.get('ab');
-const sideA = { name: 'Before', stat: await getJson('bake_status.json'), info: await getJson('run_info.json'), alpha: !!COMB_ALPHA };
+const sideA = { name: 'Before', stat: null, info: null, alpha: !!COMB_ALPHA };
+const updateSideInfo = sideInfo.then(([stat, info]) => { Object.assign(sideA, { stat, info }); });
 let sideB = null;
 const slots = [], opac = [];
 scene.traverse(o => {
   const u = o.material && o.material.uniforms; if (!u) return;
   for (const k in u) {
     const v = u[k].value;
-    if (v && v.isTexture && v.userData.path && v.userData.path.startsWith('lmc/')) slots.push({ u: u[k], a: v, path: v.userData.path });
+    if (AB && v && v.isTexture && v.userData.path && v.userData.path.startsWith('lmc/')) slots.push({ u: u[k], a: v, path: v.userData.path });
   }
-  if (u.uHasOpacity && u.uBlend && u.uBlend.value > 0.5 && !opac.some(x => x.u === u)) opac.push({ u, a: u.uHasOpacity.value, aTex: u.uOpacity.value });
+  if (u.uHasOpacity && u.uBlend && u.uBlend.value > 0.5 && !opac.some(x => x.u === u)) opac.push({ u, a: u.uHasOpacity.value, aTex: AB ? u.uOpacity.value : null });
 });
 let side = 'A', alphaMode = 'side';
 if (AB) {
+  await updateSideInfo;
   const bMan = await getJson(AB + 'manifest.json');
   if (!bMan) showErr('B 결과를 읽지 못함: ' + AB + 'manifest.json');
   sideB = { name: 'After', stat: await getJson(AB + 'bake_status.json'), info: await getJson(AB + 'run_info.json'),
@@ -1166,7 +1406,7 @@ if (AB) {
         if (!t) continue;
         for (const k of ['colorSpace', 'wrapS', 'wrapT', 'anisotropy', 'minFilter', 'channel']) t[k] = s.a[k];
       } else {
-        t = loader.load(AB + s.path, undefined, undefined, () => showErr('B 파일 로드 실패: ' + AB + s.path));
+        t = loader.load(AB + s.path, requestRender, undefined, () => showErr('B 파일 로드 실패: ' + AB + s.path));
         for (const k of ['colorSpace', 'wrapS', 'wrapT', 'anisotropy', 'generateMipmaps', 'minFilter', 'channel', 'flipY']) t[k] = s.a[k];
       }
       t.userData.path = s.path;
@@ -1180,12 +1420,13 @@ function applySide() {
   const useSheet = alphaMode === 'sheet' ? true : alphaMode === 'orig' ? false : (B ? sideB.alpha : sideA.alpha);
   for (const x of opac) {
     // the sheet of the side shown (or A's sheet: same atlas, so it fits B too)
-    const sheet = B && sideB.alpha ? sideB.tex.get(x.aTex.userData && x.aTex.userData.path) || x.aTex : x.aTex;
+    const sheet = !AB ? x.u.uOpacity.value : B && sideB.alpha ? sideB.tex.get(x.aTex.userData?.path) || x.aTex : x.aTex;
     const hasSheet = !!(sheet && sheet.userData && sheet.userData.path);
     x.u.uHasOpacity.value = useSheet && hasSheet ? 1 : 0;
     if (hasSheet) x.u.uOpacity.value = sheet;
   }
   renderCmp();
+  requestRender();
 }
 function describe(s) {
   if (!s) return '';
@@ -1235,26 +1476,47 @@ addEventListener('keydown', e => { if ((e.key === 'b' || e.key === 'B') && !/INP
 window.__ab = { toggle: toggleSide, get side() { return side; }, setAlpha: m => { alphaMode = m; applySide(); }, presets: PRESETS, slots: slots.length, opacity: opac.length };
 // capture hook for automatic checks: renders one frame now and returns its pixels (RGBA)
 window.__grab = (w = 480) => {
-  controls.update(); composer.render();
+  controls.update(); renderView();
   const c = renderer.domElement, h = Math.round(w * c.height / c.width);
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
   cv.getContext('2d').drawImage(c, 0, 0, w, h);
   return cv.getContext('2d').getImageData(0, 0, w, h);
 };
 renderCmp();
+if (!AB) void updateSideInfo.then(renderCmp);
+$('ui').addEventListener('input', requestRender);
+$('ui').addEventListener('change', requestRender);
 
-renderer.setAnimationLoop(() => {
+function renderFrame() {
+  renderRequest = 0;
   controls.update();
-  if ((frame++ % 15) === 0) cullFar();
+  frame++;
+  cullFar();
   renderer.info.reset();
-  composer.render();   // always through the view transform pass; bloom toggles bloom.enabled
-  if (frame % 30 === 0) {
-    const now = performance.now(); fps = 30000 / (now - lastT); lastT = now;
+  renderView();
+  if (frame === 1) performance.mark('viewer-first-frame');
+  const now = performance.now();
+  const dt = now - lastT;
+  fps = dt < 250 ? (fps * 0.8 + 200 / Math.max(1, dt)) : 0;
+  lastT = now;
+  if (frame === 1 || frame % 10 === 0 || dt >= 250) {
     const i = renderer.info.render;
     $('perf').textContent = `${LOW ? '모바일 모드 · ' : ''}${fps.toFixed(0)} fps · draw ${i.calls} · 삼각형 ${(i.triangles / 1e6).toFixed(2)}M`
+      + (lodState.ready ? ` · LOD ${lodCount.join('/')}` : '')
       + ($('perf').dataset.tex ? ` · ${$('perf').dataset.tex}` : '');
   }
-});
+}
+viewerReady = true;
+requestRender();
+void afterPaint().then(async () => {
+  const textures = abTextures || loadFullTextures();
+  await Promise.all(romeChecks);
+  refreshLodMaterials();
+  canLoadLods = true;
+  requestRender();
+  await textures;
+  await prepareReflections();
+}).catch(error => showErr('반사 준비 오류: ' + error.message));
 </script>
 </body>
 </html>

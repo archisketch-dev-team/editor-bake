@@ -308,16 +308,11 @@ if bake_dir:
         # Opacity on the lightmap UV for the web viewer (the old pipeline's mask pass, R):
         # the engine's AP alpha that BAKE_WHITE receives, emitted and baked (EMIT, 1 sample).
         # Unwritten texels stay 1 (opaque) so bilinear edges never punch holes.
+        # LM_ALPHA_TILES_PER_BAKE tiles per bake call (default 2, like the page workers): one call over all
+        # tiles held ~18 GB in RAM on an 11-tile dev floorplan and spilled the GPU into host memory (13+ min,
+        # 2026-11-19). A face is baked only into a tile its UV lies in, so the tiles come out the same.
         ta = phase_begin('alpha_bake')
-        aimg = bpy.data.images.new(f'{obj_name}_alpha', tile_px, tile_px, alpha=False, float_buffer=False, tiled=True)
-        aimg.colorspace_settings.name = 'Non-Color'       # store the opacity value as is
-        aimg.tiles[0].number = tiles[0]
-        for t in tiles[1:]:
-            aimg.tiles.new(tile_number=t)
-        for t in aimg.tiles:
-            aimg.tiles.active = t
-            with bpy.context.temp_override(edit_image=aimg):
-                bpy.ops.image.tile_fill(color=(1, 1, 1, 1), width=tile_px, height=tile_px, float=False, alpha=False)
+        per_bake = max(1, int(os.environ.get('LM_ALPHA_TILES_PER_BAKE', '2')))
         undo_a = []
         for m in mats:
             tree = m.node_tree
@@ -334,12 +329,31 @@ if bake_dir:
             tree.links.new(em.outputs['Emission'], outn.inputs['Surface'])
             tex = tree.nodes['BAKE_TARGET']
             undo_a.append((tree, outn, old, em, tex, tex.image))
-            tex.image = aimg
         scene.cycles.bake_type = 'EMIT'
         spp_keep = scene.cycles.samples
         scene.cycles.samples = 1
         bake_device_line('alpha')
-        bpy.ops.object.bake(type='EMIT')
+        os.makedirs(bake_dir, exist_ok=True)
+        for g0 in range(0, len(tiles), per_bake):
+            group = tiles[g0:g0 + per_bake]
+            aimg = bpy.data.images.new(f'{obj_name}_alpha', tile_px, tile_px, alpha=False, float_buffer=False, tiled=True)
+            aimg.colorspace_settings.name = 'Non-Color'       # store the opacity value as is
+            aimg.tiles[0].number = group[0]
+            for t in group[1:]:
+                aimg.tiles.new(tile_number=t)
+            for t in aimg.tiles:
+                aimg.tiles.active = t
+                with bpy.context.temp_override(edit_image=aimg):
+                    bpy.ops.image.tile_fill(color=(1, 1, 1, 1), width=tile_px, height=tile_px, float=False, alpha=False)
+            for _tree, _outn, _old, _em, tex, _im0 in undo_a:
+                tex.image = aimg
+            tg = time.perf_counter()
+            bpy.ops.object.bake(type='EMIT')
+            aimg.filepath_raw = os.path.join(bake_dir, f'{obj_name}_alpha.<UDIM>.png')
+            aimg.file_format = 'PNG'
+            aimg.save()
+            print('ALPHA_GROUP', group, round(time.perf_counter() - tg, 1), flush=True)
+            bpy.data.images.remove(aimg)
         scene.cycles.samples = spp_keep
         scene.cycles.bake_type = 'COMBINED'
         for tree, outn, old, em, tex, im0 in undo_a:
@@ -347,10 +361,6 @@ if bake_dir:
             if old is not None:
                 tree.links.new(old, outn.inputs['Surface'])
             tex.image = im0
-        os.makedirs(bake_dir, exist_ok=True)
-        aimg.filepath_raw = os.path.join(bake_dir, f'{obj_name}_alpha.<UDIM>.png')
-        aimg.file_format = 'PNG'
-        aimg.save()
         phase_end('alpha_bake', ta)
     if os.environ.get('LM_SKIP_COMBINED') == '1':
         # page split: this run only orients, saves the setup blend and bakes the alpha sheet;
@@ -408,20 +418,27 @@ if bake_dir:
     img.filepath_raw = os.path.join(bake_dir, f'{img_name}.<UDIM>.exr')
     img.save()
     phase_end('exr_save', t1)
-    t2 = phase_begin('readback_stats')
     stats = []
-    for t in img.tiles:  # read every saved tile back: share of baked texels (alpha) and their mean
+    t2 = phase_begin('readback_stats')
+    defer_readback = os.environ.get('LM_DEFER_READBACK') == '1'
+    for t in img.tiles:
         p = img.filepath_raw.replace('<UDIM>', str(t.number))
-        chk = bpy.data.images.load(p)
-        px = np.empty(len(chk.pixels), dtype=np.float32)
-        chk.pixels.foreach_get(px)
-        px = px.reshape(-1, 4)
-        rgb = px[:, :3]
-        lit = px[:, 3] > 0
-        black = lit & (rgb.max(axis=1) <= 0)
-        stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4),
-                      int(black.sum())))
-        bpy.data.images.remove(chk)
+        if os.path.getsize(p) <= 0:
+            raise RuntimeError(f'Missing pixel data in baked EXR: {p}')
+        if not defer_readback:
+            chk = bpy.data.images.load(p)
+            px = np.empty(len(chk.pixels), dtype=np.float32)
+            chk.pixels.foreach_get(px)
+            px = px.reshape(-1, 4)
+            rgb = px[:, :3]
+            lit = px[:, 3] > 0
+            black = lit & (rgb.max(axis=1) <= 0)
+            stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4),
+                          int(black.sum())))
+            bpy.data.images.remove(chk)
     phase_end('readback_stats', t2)
-    print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, written, mean, written_black_texels)', stats, flush=True)
+    if defer_readback:
+        print('BAKED', obj_name, f'{sec:.1f}s', 'tiles', [t.number for t in img.tiles], '(pixel stats in post)', flush=True)
+    else:
+        print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, written, mean, written_black_texels)', stats, flush=True)
 print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)

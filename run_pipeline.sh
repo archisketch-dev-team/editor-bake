@@ -37,7 +37,11 @@ if [ $FRESH = 1 ]; then
 fi
 {
   echo "# $(date -Is) config=$CFG fresh_cache=$FRESH from=$FROM to=$TO"
-  echo "repo $(git -C "$EB_REPO" rev-parse --short HEAD) $(git -C "$EB_REPO" status --porcelain | wc -l) uncommitted files"
+  if revision=$(git -C "$EB_REPO" rev-parse --short HEAD 2>/dev/null); then
+    echo "repo $revision $(git -C "$EB_REPO" status --porcelain | wc -l) uncommitted files"
+  else
+    echo "repo packaged"
+  fi
   env | grep -E '^EB_' | sort
 } >> "$EB_LOG_DIR/pipeline.log"
 unset LM_UV2_CACHE LM_REPACK_REUNWRAP          # legacy switches must not leak in from the shell
@@ -90,6 +94,24 @@ fresh() {  # <stage> <key> <outputs...>: true = must run
 }
 done_stage() { echo "$2" > "$SK/$1"; }
 SRC_SCENE="${EB_SPACE_UNWRAP:-$EB_INPUT_BLEND}"
+# LOD0 (EB_LOD0_ERROR, e.g. 0.001 = 0.1 % of each mesh's size): fewer faces per mesh before anything else
+# (glb-lod-optimizer scripts/build_reduced_blend.py; meshes with shape keys / vertex groups, small meshes and
+# meshes whose bounds move stay as they are). The bake, the web GLB and LOD1 / LOD2 are all made from it.
+LOD_TOOL="${EB_LOD_TOOL:-$HOME/.local/webopt/glb-lod-optimizer}"
+if [ -n "${EB_LOD0_ERROR:-}" ]; then
+  L0="$R/lod0/scene.lod0.blend"
+  K_L0=$(key "$SRC_SCENE" "$LOD_TOOL/scripts/build_reduced_blend.py" "$LOD_TOOL/scripts/geometry_glb.js" \
+    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}")
+  if want space_unwrap && fresh lod0 "$K_L0" "$L0"; then
+    require_file "$SRC_SCENE" "scene for LOD0"
+    mkdir -p "$R/lod0"; rm -f "$L0" "$L0.json"          # the script refuses to overwrite
+    step lod0 env KIROCREW_SCRATCH="$R/lod0" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
+      --python "$LOD_TOOL/scripts/build_reduced_blend.py" -- "$L0" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}"
+    require_file "$L0" "LOD0 scene"
+    done_stage lod0 "$K_L0"
+  fi
+  SRC_SCENE="$L0"
+fi
 K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py)")
 FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4)
 ALPHA_MODE="${EB_ALPHA_SHEET:-auto}"
@@ -99,12 +121,12 @@ export LM_LIGHT_PATHS="${EB_LIGHT_PATHS:-scene}"
 # ---------------------------------------------------------------- space
 if want space_unwrap && fresh space_unwrap "$K_SU" "$SW/space_unwrap.blend"; then
   if [ -n "${EB_SPACE_UNWRAP:-}" ]; then
-    # the scene's own unwrap blend as input (the original EB_INPUT_BLEND is not available)
-    require_file "$EB_SPACE_UNWRAP" "space unwrap blend (EB_SPACE_UNWRAP)"
-    step space_unwrap cp "$EB_SPACE_UNWRAP" "$SW/space_unwrap.blend"
+    # the scene's own unwrap blend as input (the original EB_INPUT_BLEND is not available); LOD0 of it with EB_LOD0_ERROR
+    require_file "$SRC_SCENE" "space unwrap blend (EB_SPACE_UNWRAP)"
+    step space_unwrap cp "$SRC_SCENE" "$SW/space_unwrap.blend"
   else
-    require_file "$EB_INPUT_BLEND" "input blend (EB_INPUT_BLEND)"
-    step space_unwrap blender --python "$EB_PIPE/space_lm.py" -- unwrap "$EB_INPUT_BLEND" "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT"
+    require_file "$SRC_SCENE" "input blend (EB_INPUT_BLEND)"
+    step space_unwrap blender --python "$EB_PIPE/space_lm.py" -- unwrap "$SRC_SCENE" "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT"
   fi
   step space_drop_flat blender --python "$EB_PIPE/space_drop_flat.py" -- "$SW/space_unwrap.blend"
   require_file "$SW/space_unwrap.blend" "space unwrap"
@@ -163,20 +185,28 @@ fi
 # viewer base; the Combined path has no per-pass maps in <furn_out>. So the GLB, the manifest
 # and (EB_WEB_EARLY_OPT=1) the meshopt geometry + material KTX2 are made on the CPU during the
 # GPU bake; only the lightmap sheets wait for the bake.
+SCENE_WEB="${EB_WEB_SPACE_FROM_SCENE:-0}"
+if [ -z "${EB_SPACE_UNWRAP:-}" ]; then SCENE_WEB="${EB_WEB_SPACE_FROM_SCENE:-1}"; fi
 web_prepare() {
+  local packed_space=""
+  if [ "$SCENE_WEB" = 1 ]; then
+    require_file "$EB_WEB_BASE/lut/luts.json" "viewer color LUT"
+    rsync -a "$EB_WEB_BASE/lut/" "$WEB/lut/"
+    packed_space="$P/space_prebake_4k_white.blend"
+    require_file "$packed_space" "packed space lightmap UVs"
+  else
   require_file "$EB_WEB_BASE/manifest.json" "web base (EB_WEB_BASE)"
   rsync -a --delete --exclude glbtest --exclude plannertest --exclude lm_fast --exclude lmc --exclude 'furniture*.glb' \
     --exclude '*_before*' --exclude 'debug_*' --exclude bake_status.json "$EB_WEB_BASE/" "$WEB/"
-  cp "$EB_REPO/web/index.html" "$WEB/index.html"          # the viewer of this repository version
-  if [ "$SPACE_PACK" = udim ]; then                        # space.glb / manifest: one mesh per space lightmap tile
+  fi
+  cp "$EB_REPO/web/index.html" "$WEB/index.html"
+  if [ "$SCENE_WEB" = 0 ] && [ "$SPACE_PACK" = udim ]; then                        # space.glb / manifest: one mesh per space lightmap tile
     step space_glb_udim python3 "$EB_PIPE/space_glb_udim.py" "$WEB" "$SPACE_UV_CACHE"
   fi
-  if [ "${EB_LM_UV_INSET_PX:-0}" != 0 ]; then              # lightmap UV islands pulled in after the bake (web only)
-    step space_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/space.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
-  fi
   mkdir -p "$WEB/lmc"; find "$WEB/lmc" -type f -delete    # sheets of an earlier bake never mix in
-  step web_glb env FURN_MODE=high "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
+  step web_glb env FURN_MODE=high WEB_PACKED_SPACE="$packed_space" "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
   if [ "${EB_LM_UV_INSET_PX:-0}" != 0 ]; then
+    step space_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/space.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
     step furn_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/furniture_high.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
   fi
   step web_manifest python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" "$EB_FURN_SAMPLES" "$EB_SPACE_SAMPLES"
@@ -185,7 +215,7 @@ web_prepare() {
   fi
   done_stage web_prepare "$K_WG"
 }
-K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py web_manifest_combined.py web_opt.py space_glb_udim.py lm_uv_inset.py)" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
+K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
   if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
@@ -211,10 +241,11 @@ fi
 # ---------------------------------------------------------------- Combined bake (GPU monitor + Cycles debug log)
 bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]   (runs inside step: check every exit code)
   local tag="$1" in="$2" out="$3" obj="$4" spp="$5"; shift 5
-  local mlog="$EB_LOG_DIR/bake_$tag.gpu.csv" blog="$EB_LOG_DIR/bake_$tag.blender.log" rc=0
+  local mlog="$EB_LOG_DIR/bake_$tag.gpu.csv" blog="$EB_LOG_DIR/bake_$tag.blender.log" rc=0 defer_readback=0
+  if want post; then defer_readback=1; fi
   "$EB_REPO/lib/gpu_monitor.sh" "$mlog" &
   local mp=$!
-  env LM_SAMPLES="$spp" LM_NO_SOLVER=1 "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
+  env LM_SAMPLES="$spp" LM_NO_SOLVER=1 LM_DEFER_READBACK="$defer_readback" "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
     --python "$EB_PIPE/combined_setup.py" -- "$in" "$out" "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
   kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
   grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|ALPHA_SHEET|LIGHT_PATHS|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
@@ -229,7 +260,18 @@ bake_pages() {
   local spp="$1" in="$P/furniture_prebake_in.blend" setup="$P/furniture_prebake_combined.blend" k=0 pids=() rc=0
   bake_obj furniture_setup "$in" "$setup" Furniture_High "$spp" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE" || return $?
   IFS=',' read -ra gpus <<< "${EB_GPU_IDS:-0}"
-  for grp in $EB_PAGE_GROUPS; do
+  local groups="$EB_PAGE_GROUPS"
+  if [[ "$groups" == auto:* ]]; then   # auto:N = the atlas pages of this scene, N per worker (any floorplan)
+    groups=$(python3 - "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${groups#auto:}" <<'PY'
+import json, re, sys
+line = next(l for l in open(sys.argv[1], errors='replace') if l.startswith('PHASE_END setup'))
+tiles, n = json.loads(re.search(r'\{.*\}', line).group())['tiles'], int(sys.argv[2])
+print(' '.join(','.join(map(str, tiles[i:i + n])) for i in range(0, len(tiles), n)))
+PY
+) || return $?
+    echo "$(date -Is) page groups: $groups" | tee -a "$EB_LOG_DIR/pipeline.log"
+  fi
+  for grp in $groups; do
     local gid="${gpus[$((k % ${#gpus[@]}))]}"
     mkdir -p "$P/pages/w$k"
     if [ "${EB_PAGE_PARALLEL:-0}" = 1 ]; then
@@ -312,7 +354,7 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   done_stage post "$K_PO"
 fi
 K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
-  "${EB_DENOISE_FILTER:-rt}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
+  "${EB_DENOISE_FILTER:-rt}" "${COMP_DEVICE:-CPU}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
   "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}" \
   "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
@@ -321,7 +363,8 @@ if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"
   ls "$DN"/*.exr > "$DN/list.txt"
   if [ "${EB_DENOISE_FILTER:-rt}" = comp ]; then        # compositor graph of assets/comp_denoise.blend (Denoise + masked blur)
     mapfile -t EXRS < "$DN/list.txt"
-    step denoise "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/comp_denoise.py" -- \
+    step denoise env COMP_DENOISE_DEVICE="$EB_DENOISE_DEVICE" \
+      "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/comp_denoise.py" -- \
       "$EB_REPO/assets/comp_denoise.blend" "${EXRS[@]}"
   elif [ "${EB_DENOISE_FILTER:-rt}" = rtlm ]; then        # OIDN RTLightmap (lightmap model), OIDN CLI on the CPU
     require_file "${EB_OIDN:-}" "oidnDenoise (EB_OIDN) for EB_DENOISE_FILTER=rtlm"
@@ -385,8 +428,9 @@ WEBOPT_PID=""
 if [ -n "$WEBPREP_PID" ]; then
   wait "$WEBPREP_PID" || die "web GLB job failed (logs/web_glb.log, logs/web_opt_early.log)"
 fi
-K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py bake_status.py glb_atlas_check.py lm_stats.py)")
-if want web && fresh web_final "$K_WF" "$WEB/furniture_high.opt.glb"; then
+K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py furn_lod.py bake_status.py glb_atlas_check.py lm_stats.py)" "${EB_FURN_LOD:-1}")
+WF_OUT="$WEB/furniture_high.opt.glb"; [ "${EB_FURN_LOD:-1}" = 1 ] && WF_OUT="$WEB/furniture_lods.json"
+if want web && fresh web_final "$K_WF" "$WF_OUT"; then
   find "$WEB/lmc" -type f -delete
   cp "$PNG"/Furniture_High_combined.*.png "$PNG"/Space_Lightmap_combined.*.png "$WEB/lmc/"
   # scene-linear brightness distribution of the sheets -> manifest.combined.stats (viewer Light Strength mode)

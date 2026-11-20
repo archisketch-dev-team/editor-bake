@@ -7,6 +7,8 @@ import bpy
 
 path = sys.argv[sys.argv.index('--') + 1]
 bpy.ops.wm.open_mainfile(filepath=path)
+# LOD0 export can leave the HDRI scene active. Save the working copy in the bake scene.
+bpy.context.window.scene = bpy.data.scenes['Scene']
 o = bpy.data.objects['Space_Lightmap']
 bm = bmesh.new()
 bm.from_mesh(o.data)

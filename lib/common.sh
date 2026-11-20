@@ -55,10 +55,10 @@ check_tools() {
   require_file "$EB_BLENDER" "Blender (EB_BLENDER)"
   local ver
   ver="$("$EB_BLENDER" -b --factory-startup --version 2>/dev/null | grep -m1 -oE 'Blender [0-9.]+' || true)"
-  [ "$ver" = "Blender 5.2.1" ] || die "Blender 5.2.1 required, found '$ver' ($EB_BLENDER)"
+  [ "$ver" = "Blender 5.3.0" ] || die "Blender 5.3.0 required, found '$ver' ($EB_BLENDER)"
   require_file "$EB_SIMPLEBAKE_PARENT/SimpleBake/__init__.py" "SimpleBake add-on (EB_SIMPLEBAKE_PARENT)"
-  grep -q '"version": (2, 8, 4)' "$EB_SIMPLEBAKE_PARENT/SimpleBake/__init__.py" \
-    || echo "WARN: SimpleBake is not 2.8.4" | tee -a "$EB_LOG_DIR/pipeline.log"
+  grep -q '"version": (2, 9, 11)' "$EB_SIMPLEBAKE_PARENT/SimpleBake/__init__.py" \
+    || echo "WARN: SimpleBake is not 2.9.11" | tee -a "$EB_LOG_DIR/pipeline.log"
   if [ "${FURN_MODE:-high}" = low ]; then require_file "$EB_POLICY_DIR/policy.py" "policy module (EB_POLICY_DIR)"; fi
 }
 
