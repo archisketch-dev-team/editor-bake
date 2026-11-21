@@ -3,7 +3,7 @@
 Run: python3 publish_s3.py <run_root> <projectId> <floorplanId> <bakeId> [--bucket B] [--cdn URL] [--dry-run]
      (AWS CLI credentials from the environment / AWS_PROFILE)
 
-Layout: s3://<bucket>/bake/<projectId>/<bakeId>/
+Layout: s3://<bucket>/projects/<projectId>/bake/<bakeId>/
   index.html, manifest.json, space.glb, furniture_lod{0,1,2}.opt.glb, lmc/, lm/, tex/, ftex/, lut/ ...
       the viewer's own relative layout, so the viewer opens straight from the CDN
   metadata/files.json          sha256 and bytes of every uploaded file
@@ -11,7 +11,7 @@ Layout: s3://<bucket>/bake/<projectId>/<bakeId>/
   metadata/lod_validation.json verify_bake_uv.js result per LOD and the fallback that was applied
   metadata/bake_timing.json    seconds per pipeline stage (logs/steps.tsv)
   status.json                  state of this bake (written last)
-s3://<bucket>/bake/<projectId>/latest.json   the newest finished bake of the project (written after status.json)
+s3://<bucket>/projects/<projectId>/bake/latest.json   the newest finished bake of the project (written after status.json)
 
 Order: every asset first, then metadata, then manifest.json, then status.json, then latest.json, so a reader
 that finds a manifest or a latest pointer always finds every file it names. Sources that have a KTX2 next to
@@ -106,9 +106,12 @@ if 'space.glb' not in files or missing:
     raise SystemExit(f'publish_s3: model files missing {missing or ["space.glb"]}')
 
 # Material textures (finishes, furniture PBR maps) are the same in every bake that uses the material, so they go to
-# one content-addressed store, s3://<bucket>/bake-assets/tex/<h2>/<sha256>/t{.ktx2,_m.ktx2,_p.jpg|_p.png}, and the
+# one content-addressed store, s3://<bucket>/projects/_bake-assets/tex/<h2>/<sha256>/t{.ktx2,_m.ktx2,_p.jpg|_p.png}, and the
 # manifest names them by a path relative to the viewer. Lightmaps change with every bake and stay in the bake folder.
-SHARED_PREFIX = 'bake-assets/tex'
+# Under projects/: the render IAM user may write projects/* but not a new top-level prefix
+# (same reason as projects/_render-cache in dev-k8s render-aws-gpu-l4-dev.yaml).
+SHARED_PREFIX = 'projects/_bake-assets/tex'
+LUT_PREFIX = 'projects/_bake-assets/lut'
 shared, shared_files = {}, {}                 # manifest path -> new path; store key -> {suffix: local file}
 for rel, kind in sorted((delivery.get('kinds') or {}).items()):
     if kind not in ('srgb', 'data'):
@@ -125,7 +128,7 @@ for rel, kind in sorted((delivery.get('kinds') or {}).items()):
             h.update(f.read())
     key = h.hexdigest()
     shared_files[key] = {suffix: files.pop(v) for suffix, v in variants.items()}
-    shared[rel] = f'../../../{SHARED_PREFIX}/{key[:2]}/{key}/t.{rel.rsplit(".", 1)[1]}'
+    shared[rel] = f'../../../_bake-assets/tex/{key[:2]}/{key}/t.{rel.rsplit(".", 1)[1]}'
 
 
 def rewrite(value):
@@ -138,9 +141,9 @@ def rewrite(value):
 
 man = rewrite(man)
 if lut_files:
-    man['lut_base'] = f'../../../bake-assets/lut/{lut_key}/'
+    man['lut_base'] = f'../../../_bake-assets/lut/{lut_key}/'
 
-prefix = f'bake/{a.project_id}/{a.bake_id}'
+prefix = f'projects/{a.project_id}/bake/{a.bake_id}'
 dest = f's3://{a.bucket}/{prefix}'
 t0 = time.time()
 stage = Path(tempfile.mkdtemp(prefix='publish_', dir=os.environ.get('KIROCREW_SCRATCH') or None))
@@ -211,7 +214,7 @@ try:
     if shared_meta:
         aws('sync', str(stage / 'shared'), f's3://{a.bucket}/{SHARED_PREFIX}', '--size-only', *immutable)
     if lut_files:
-        aws('sync', str(stage / 'lut'), f's3://{a.bucket}/bake-assets/lut', '--size-only', *immutable)
+        aws('sync', str(stage / 'lut'), f's3://{a.bucket}/{LUT_PREFIX}', '--size-only', *immutable)
     aws('sync', str(stage / 'assets'), dest, '--exclude', 'index.html', *immutable)
     # the viewer of this code version (reads manifest.lut_base and the shared texture paths)
     viewer_html = Path(__file__).resolve().parents[1] / 'web' / 'index.html'
@@ -220,7 +223,7 @@ try:
     aws('cp', str(stage / 'manifest.json'), f'{dest}/manifest.json', '--content-type', 'application/json', *fresh)
     aws('cp', str(stage / 'status.json'), f'{dest}/status.json', '--content-type', 'application/json', *fresh)
     if not a.no_latest:
-        aws('cp', str(stage / 'latest.json'), f's3://{a.bucket}/bake/{a.project_id}/latest.json',
+        aws('cp', str(stage / 'latest.json'), f's3://{a.bucket}/projects/{a.project_id}/bake/latest.json',
             '--content-type', 'application/json', *fresh)
     seconds = round(time.time() - t0, 1)
     shared_new_mb = round(sum(v for k, v in shared_meta.items() if k not in before) / 1e6, 1)

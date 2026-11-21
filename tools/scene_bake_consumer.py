@@ -89,7 +89,7 @@ def run_bake(job):
 
 
 def handle_job(s3, job, run=run_bake):
-    key = f"bake/{job['projectId']}/{job['bakeId']}/status.json"
+    key = f"projects/{job['projectId']}/bake/{job['bakeId']}/status.json"
     while True:
         current, etag = read_status(s3, key)
         if current.get('state') in {'optimized_ready', 'failed'}:
@@ -125,7 +125,7 @@ def permanent(error):
 
 def mark_failed(s3, job, reason):
     # Best effort: with no S3 access this fails too, and the log is the only record.
-    key = f"bake/{job['projectId']}/{job['bakeId']}/status.json"
+    key = f"projects/{job['projectId']}/bake/{job['bakeId']}/status.json"
     try:
         _, etag = read_status(s3, key)
         set_status(s3, key, job, 'failed', previous_etag=etag, reason=reason)

@@ -21,7 +21,7 @@ dev RabbitMQ `/dev-render`에 **`scene-bake` 큐 1개**를 만들어 주세요. 
   → dashboard-was  (작업 기록 + 큐에 메시지 1개)
   → RabbitMQ  /dev-render  exchange "dev-render"  → 큐 "scene-bake"
   → dev GPU 워커 (L4, KEDA가 0대 ↔ 켜기)
-  → 베이크 → LOD → dev S3  bake/{projectId}/{bakeId}/
+  → 베이크 → LOD → dev S3  projects/{projectId}/bake/{bakeId}/
   → 상태 파일 갱신 → 에디터에 "고품질 3D 보기"
 ```
 

@@ -14,7 +14,7 @@
 
 전용 Python에는 최신 `boto3`, `pika`와 기존 베이크 Python 의존성을 설치합니다. 베이크 도구를 설치한 노드가 후보가 됩니다. 배정기는 기존 렌더와 베이크의 GPU 점유를 함께 기록합니다. dev 큐를 읽을 수 없으면 렌더 배정을 계속합니다.
 
-기존 dev 큐 `scene-bake`를 사용합니다. 메시지는 `env`, `projectId`, `floorplanId`, `bakeId`, `renderUuid`가 필요합니다. `renderUuid`는 요청 당시의 저장된 장면을 가리킵니다. 결과 상태는 dev S3의 `bake/{projectId}/{bakeId}/status.json`에 저장합니다. 베이크 완료와 실패는 이 ID로 조회합니다.
+기존 dev 큐 `scene-bake`를 사용합니다. 메시지는 `env`, `projectId`, `floorplanId`, `bakeId`, `renderUuid`가 필요합니다. `renderUuid`는 요청 당시의 저장된 장면을 가리킵니다. 결과 상태는 dev S3의 `projects/{projectId}/bake/{bakeId}/status.json`에 저장합니다. 베이크 완료와 실패는 이 ID로 조회합니다.
 
 ## dev 이미지 빌드
 

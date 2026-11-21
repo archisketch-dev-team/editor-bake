@@ -167,7 +167,7 @@ def encode(rel):
     mob = srcp.with_name(srcp.stem + '_m.ktx2')
     # Material textures: content-addressed store (sha1 of the source image + encoder
     # settings). The same uploaded texture in any furniture / scene is encoded once; the
-    # store layout is what goes to S3 next to the model (bake-assets/tex/<sha1>/...), so a
+    # store layout is what goes to S3 next to the model (projects/_bake-assets/tex/<sha1>/...), so a
     # bake only copies. Lightmaps change every bake and are always encoded.
     key = None
     if kind[rel] not in ('lightmap', 'combined'):

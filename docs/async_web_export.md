@@ -66,7 +66,7 @@ WAS  POST bake ──> RabbitMQ bakeLightmap (GPU 작업자)
 ## 5. 파일 계약 (S3)
 
 ```
-bake/<projectId>/<bakeId>/
+projects/<projectId>/bake/<bakeId>/
   manifest.json              # 마지막에 올린다 (커밋 표시). state, atlas_hash, 파일 목록, 크기, sha1
   baked/
     furniture_high.glb       # TEXCOORD_0 = 재질 UV1, TEXCOORD_1 = tile 안 Atlas UV
