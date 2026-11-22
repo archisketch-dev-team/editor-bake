@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<title>Bake 라이트맵 웹 확인</title>
+<title>고품질 3D 뷰어</title>
 <style>
   html, body { margin: 0; height: 100%; background: #202124; color: #e8eaed; font: 13px/1.4 sans-serif; overflow: hidden; }
   #ui { position: absolute; top: 10px; left: 10px; background: rgba(32,33,36,.88); padding: 10px 12px; border-radius: 6px; width: 260px;
@@ -1506,6 +1506,232 @@ function renderFrame() {
       + ($('perf').dataset.tex ? ` · ${$('perf').dataset.tex}` : '');
   }
 }
+// ---------------------------------------------------------------- presentation (user-facing viewer)
+// The tuning panel (#ui) is the author's look-dev setting: hidden unless ?debug=1 (or Shift+D, kept in
+// localStorage sceneBakeDebug). ?embed=1: opened inside the editor modal (close / estimate go to the parent).
+await (async function presentation() {
+  const DEBUG_KEY = 'sceneBakeDebug';
+  const EMBED = qs.get('embed') === '1';
+  let debug = qs.get('debug') === '1' || localStorage.getItem(DEBUG_KEY) === '1';
+  const setDebug = on => {
+    debug = on; $('ui').style.display = on ? '' : 'none'; errBox.style.opacity = on ? '1' : '0';
+    localStorage.setItem(DEBUG_KEY, on ? '1' : '0');
+  };
+  setDebug(debug);
+  const pid = (location.pathname.match(/projects\/([^/]+)\/bake\//) || [])[1] || manifest.project_id || '';
+  const isDev = /(^|\.)dev-|localhost|127\.0\.0\.1/.test(location.hostname);
+  const editorUrl = `https://${isDev ? 'dev-' : ''}planner.archisketch.com/?projectId=${encodeURIComponent(pid)}`;
+  const shareUrl = location.origin + location.pathname;
+  const info = await fetch('scene_info.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
+  const rooms = (info && info.rooms) || [];
+
+  const css = document.createElement('style');
+  css.textContent = `
+  .pv { --ink:#1b1d22; --sub:#6b7079; --line:rgba(27,29,34,.08); --glass:rgba(255,255,255,.82); --brand:#3d3df5;
+        font-family:Pretendard,'Apple SD Gothic Neo','Noto Sans KR',system-ui,sans-serif; color:var(--ink); }
+  .pv-bar { position:absolute; left:16px; right:16px; top:16px; display:flex; align-items:center; gap:12px; pointer-events:none; z-index:5; }
+  .pv-card { background:var(--glass); backdrop-filter:blur(18px) saturate(1.4); -webkit-backdrop-filter:blur(18px) saturate(1.4);
+             border:1px solid rgba(255,255,255,.6); box-shadow:0 8px 28px rgba(20,22,30,.12); border-radius:16px; pointer-events:auto; }
+  .pv-title { padding:10px 16px; display:flex; flex-direction:column; }
+  .pv-title b { font-size:20px; line-height:28px; font-weight:700; letter-spacing:-.2px; }
+  .pv-title span { font-size:14px; line-height:20px; color:var(--sub); }
+  .pv-actions { margin-left:auto; display:flex; gap:8px; padding:8px; }
+  .pv-btn { height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink);
+            font:600 14px/34px inherit; font-family:inherit; display:inline-flex; align-items:center; gap:6px; cursor:pointer;
+            transition:background .2s, transform .15s, box-shadow .2s; white-space:nowrap; }
+  .pv-btn:hover { background:#f4f5f8; } .pv-btn:active { transform:scale(.97); }
+  .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(61,61,245,.32); }
+  .pv-btn.primary:hover { background:#2f2fe0; }
+  .pv-btn svg { width:18px; height:18px; }
+  .pv-dock { position:absolute; left:50%; bottom:20px; transform:translateX(-50%); display:flex; gap:6px; padding:6px;
+             max-width:calc(100vw - 32px); overflow-x:auto; z-index:5; scrollbar-width:none; }
+  .pv-chip { height:36px; padding:0 16px; border-radius:10px; border:0; background:transparent; color:var(--sub);
+             font:600 14px/36px inherit; font-family:inherit; cursor:pointer; white-space:nowrap; transition:background .25s, color .25s; }
+  .pv-chip:hover { color:var(--ink); background:rgba(27,29,34,.05); }
+  .pv-chip.on { background:var(--ink); color:#fff; }
+  .pv-focus { position:absolute; left:16px; bottom:84px; padding:14px 16px; width:280px; z-index:5;
+              opacity:0; transform:translateY(8px); transition:opacity .35s, transform .35s; pointer-events:none; }
+  .pv-focus.show { opacity:1; transform:none; pointer-events:auto; }
+  .pv-focus small { font-size:12px; color:var(--sub); } .pv-focus p { margin:2px 0 12px; font-size:14px; font-weight:600; line-height:20px; }
+  .pv-scrim { position:fixed; inset:0; background:rgba(15,16,20,.36); display:none; align-items:center; justify-content:center; z-index:20; }
+  .pv-scrim.show { display:flex; }
+  .pv-modal { width:360px; padding:24px; border-radius:20px; background:#fff; box-shadow:0 24px 64px rgba(0,0,0,.22); }
+  .pv-modal h3 { margin:0 0 4px; font-size:20px; line-height:28px; } .pv-modal .sub { margin:0 0 16px; font-size:14px; color:var(--sub); }
+  .pv-qr { display:flex; justify-content:center; padding:16px; background:#f6f7f9; border-radius:14px; margin-bottom:16px; }
+  .pv-url { display:flex; gap:8px; } .pv-url input { flex:1; height:36px; border:1px solid var(--line); border-radius:10px; padding:0 10px;
+            font:14px inherit; font-family:inherit; color:var(--sub); background:#f6f7f9; min-width:0; }
+  .pv-hint { position:absolute; left:50%; top:88px; transform:translateX(-50%); font-size:12px; color:var(--sub); z-index:4;
+             background:var(--glass); padding:6px 12px; border-radius:999px; transition:opacity .6s; pointer-events:none; }
+  @media (max-width:640px) { .pv-title span, .pv-btn .lb { display:none; } .pv-btn { padding:0 10px; } .pv-focus { left:8px; right:8px; width:auto; bottom:76px; } }`;
+  document.head.appendChild(css);
+  const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+  const I = {
+    play: icon('<polygon points="6 4 20 12 6 20 6 4"/>'), pause: icon('<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'),
+    share: icon('<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/>'),
+    quote: icon('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>'),
+    close: icon('<path d="M18 6L6 18M6 6l12 12"/>'), copy: icon('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+  };
+  const root = document.createElement('div'); root.className = 'pv';
+  root.innerHTML = `
+    <div class="pv-bar">
+      <div class="pv-card pv-title"><b>고품질 3D</b><span>${rooms.length ? `공간 ${rooms.length}곳 · 드래그로 둘러보세요` : '드래그로 둘러보세요'}</span></div>
+      <div class="pv-card pv-actions">
+        <button class="pv-btn" id="pvTour">${I.pause}<span class="lb">둘러보기</span></button>
+        <button class="pv-btn" id="pvShare">${I.share}<span class="lb">공유</span></button>
+        <button class="pv-btn primary" id="pvQuote">${I.quote}<span class="lb">견적 보기</span></button>
+        ${EMBED ? `<button class="pv-btn" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
+      </div>
+    </div>
+    <div class="pv-card pv-dock" id="pvDock"></div>
+    <div class="pv-card pv-focus" id="pvFocus"><small id="pvFocusCat"></small><p id="pvFocusName"></p>
+      <button class="pv-btn primary" id="pvFocusQuote">${I.quote}이 공간 견적 보기</button></div>
+    <div class="pv-hint" id="pvHint">드래그로 회전 · 휠로 확대</div>
+    <div class="pv-scrim" id="pvScrim"><div class="pv-modal">
+      <h3>공유하기</h3><p class="sub">휴대폰 카메라로 QR을 찍으면 바로 열립니다.</p>
+      <div class="pv-qr"><canvas id="pvQr" width="192" height="192"></canvas></div>
+      <div class="pv-url"><input id="pvUrl" readonly><button class="pv-btn" id="pvCopy">${I.copy}복사</button></div>
+      <div style="display:flex;justify-content:flex-end;margin-top:16px;gap:8px">
+        ${EMBED ? `<a class="pv-btn" href="${shareUrl}" target="_blank" rel="noopener">새 창으로 열기</a>` : ''}
+        <button class="pv-btn" id="pvShareClose">닫기</button></div>
+    </div></div>`;
+  document.body.appendChild(root);
+  const el = id => root.querySelector('#' + id);
+  setTimeout(() => { el('pvHint').style.opacity = '0'; }, 4000);
+
+  // ---- camera motion: eased fly-to, slow turntable for the overview, gentle sway inside a room
+  const V = (a) => new THREE.Vector3().fromArray(a);
+  const ease = t => (t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  let fly = null, mode = 'overview', touring = true, sway = null, raf = 0;
+  const home = { pos: camera.position.clone(), target: controls.target.clone() };
+  function tick(now) {
+    raf = 0;
+    if (fly) {
+      const t = Math.min(1, (now - fly.t0) / fly.ms), k = ease(t);
+      camera.position.lerpVectors(fly.p0, fly.p1, k);
+      controls.target.lerpVectors(fly.t0v, fly.t1, k);
+      if (t >= 1) { const done = fly.done; fly = null; controls.enabled = true; done && done(); }
+    } else if (touring && mode === 'overview') {
+      const off = camera.position.clone().sub(controls.target);
+      off.applyAxisAngle(new THREE.Vector3(0, 1, 0), 0.0016);
+      camera.position.copy(controls.target).add(off);
+    } else if (touring && sway) {
+      const a = Math.sin((now - sway.t0) / 4200) * 0.32;        // ±18°, ~26 s per swing
+      const off = sway.off.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), a);
+      camera.position.copy(sway.target).add(off);
+    }
+    requestRender();
+    if (fly || touring) raf = requestAnimationFrame(tick);
+  }
+  const run = () => { if (!raf) raf = requestAnimationFrame(tick); };
+  function flyTo(p1, t1, ms = 1500, done) {
+    controls.enabled = false;
+    fly = { p0: camera.position.clone(), t0v: controls.target.clone(), p1, t1, ms, t0: performance.now(), done };
+    run();
+  }
+  function setTour(on) {
+    touring = on;
+    el('pvTour').innerHTML = `${on ? I.pause : I.play}<span class="lb">둘러보기</span>`;
+    if (on) { if (sway) { sway.t0 = performance.now(); sway.off = camera.position.clone().sub(controls.target); } run(); }
+  }
+  // the user takes over: stop the automatic motion (the button turns it back on)
+  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; controls.enabled = true; });
+  renderer.domElement.addEventListener('wheel', () => { if (touring) setTour(false); }, { passive: true });
+  el('pvTour').onclick = () => setTour(!touring);
+
+  // Pick the viewpoint by looking out from the main furniture in 16 directions and keeping the one with the
+  // longest clear line (walls, doors and other furniture block it). The room box alone fails for L-shaped
+  // rooms: its centre can sit behind a wall.
+  const ray = new THREE.Raycaster();
+  function roomPose(r) {
+    const mn = V(r.main.min), mx = V(r.main.max), c = mn.clone().add(mx).multiplyScalar(.5);
+    const rmn = V(r.min), rmx = V(r.max);
+    const size = mx.clone().sub(mn);
+    const eyeY = Math.min(1.45, (r.height || 2.6) - 0.6);
+    const want = THREE.MathUtils.clamp(Math.max(size.x, size.z) * 1.3 + 1.4, 2.0, 5.5);
+    const half = Math.hypot(size.x, size.z) / 2;
+    let best = null;
+    const front = r.main.front ? new THREE.Vector3().fromArray(r.main.front).normalize() : null;
+    for (let k = 0; k < 16; k++) {
+      const a = k / 16 * Math.PI * 2, dir = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+      const start = new THREE.Vector3(c.x, eyeY, c.z).addScaledVector(dir, half + 0.15);
+      ray.set(start, dir); ray.far = want + 1;
+      const hit = ray.intersectObjects(scene.children, true).find(h => h.object.visible && h.object.isMesh);
+      const clear = (hit ? hit.distance : want + 1) + half + 0.15;
+      const d = Math.min(want, clear - 0.45);
+      const eye = new THREE.Vector3(c.x, eyeY, c.z).addScaledVector(dir, d);
+      const inside = eye.x > rmn.x && eye.x < rmx.x && eye.z > rmn.z && eye.z < rmx.z;
+      // look at the furniture from its front (sofa seat, bed foot): weight the directions it faces
+      const facing = front ? 0.4 + 1.6 * Math.max(0, dir.dot(front)) : 1;
+      const score = facing * ((inside ? 1 : 0.3) * Math.min(d, want) + (d >= want ? 0.5 : 0));
+      if (d > 1.2 && (!best || score > best.score)) best = { eye, score };
+    }
+    const eye = best ? best.eye : new THREE.Vector3(c.x + want, eyeY, c.z);
+    const target = new THREE.Vector3(c.x, Math.max(0.35, mn.y + size.y * 0.45), c.z);
+    return { eye, target };
+  }
+  let active = null;
+  function show(r) {
+    active = r;
+    root.querySelectorAll('.pv-chip').forEach(b => b.classList.toggle('on', b.dataset.id === (r ? r.id : '')));
+    const f = el('pvFocus');
+    if (!r) {
+      f.classList.remove('show'); mode = 'overview'; sway = null;
+      flyTo(home.pos.clone(), home.target.clone(), 1600, () => setTour(true));
+      return;
+    }
+    el('pvFocusCat').textContent = `${r.name} · ${r.main.category || '메인 가구'}`;
+    el('pvFocusName').textContent = r.main.name || '';
+    f.classList.add('show');
+    const { eye, target } = roomPose(r);
+    mode = 'room'; sway = null;
+    flyTo(eye, target, 1700, () => { sway = { target, off: eye.clone().sub(target), t0: performance.now() }; setTour(true); });
+  }
+  const dock = el('pvDock');
+  if (rooms.length) {
+    const mk = (id, label, r) => {
+      const b = document.createElement('button'); b.className = 'pv-chip'; b.dataset.id = id; b.textContent = label;
+      b.onclick = () => show(r); dock.appendChild(b);
+    };
+    mk('', '전체', null);
+    rooms.forEach(r => mk(r.id, r.name, r));
+    dock.firstChild.classList.add('on');
+  } else dock.style.display = 'none';
+
+  // ---- estimate: the editor shows it (modal parent) or opens with the project
+  function quote(r) {
+    const msg = { source: 'scene-bake-viewer', type: 'estimate', projectId: pid, roomId: r ? r.id : null, productId: r ? r.main.id : null };
+    if (EMBED && window.parent !== window) window.parent.postMessage(msg, '*');
+    else window.open(editorUrl, '_blank', 'noopener');
+  }
+  el('pvQuote').onclick = () => quote(active);
+  el('pvFocusQuote').onclick = () => quote(active);
+  if (EMBED) el('pvClose').onclick = () => window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*');
+
+  // ---- share: QR + link
+  el('pvUrl').value = shareUrl;
+  async function openShare() {
+    el('pvScrim').classList.add('show');
+    try {
+      const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
+      await QR.toCanvas(el('pvQr'), shareUrl, { width: 192, margin: 1, color: { dark: '#1b1d22', light: '#f6f7f9' } });
+    } catch (e) { el('pvQr').replaceWith(Object.assign(document.createElement('div'), { textContent: 'QR을 만들지 못했습니다. 주소를 복사해 주세요.' })); }
+  }
+  const closeShare = () => el('pvScrim').classList.remove('show');
+  el('pvShare').onclick = openShare;
+  el('pvShareClose').onclick = closeShare;
+  el('pvScrim').onclick = e => { if (e.target === el('pvScrim')) closeShare(); };
+  el('pvCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(shareUrl); } catch { el('pvUrl').select(); document.execCommand('copy'); }
+    el('pvCopy').innerHTML = `${I.copy}복사됨`; setTimeout(() => { el('pvCopy').innerHTML = `${I.copy}복사`; }, 1600);
+  };
+  addEventListener('keydown', e => {
+    if (e.key === 'Escape') { if (el('pvScrim').classList.contains('show')) closeShare(); else if (EMBED) window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*'); }
+    if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
+  });
+  window.__present = { rooms, show, setTour, setDebug };
+  if (qs.get('cam') || qs.get('ab')) setTour(false); else run();   // QA / compare links keep a still camera
+})();
+
 viewerReady = true;
 requestRender();
 void afterPaint().then(async () => {

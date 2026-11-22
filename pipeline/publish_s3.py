@@ -97,6 +97,8 @@ for p in lut_files:
     lut_hash.update(p.read_bytes())
 lut_key = lut_hash.hexdigest()
 named.update({'index.html', 'bake_status.json', 'run_info.json'})
+if (web / 'scene_info.json').is_file():
+    named.add('scene_info.json')     # rooms + main furniture for the viewer room tour (pipeline/scene_info.py)
 for rel in sorted(named):
     p = web / rel
     if p.is_file() and wanted(rel):

@@ -135,6 +135,11 @@ t1=$(date +%s)
 t_bake=$(( $(date +%s) - t1 ))
 peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs/$NAME.time")
 
+# rooms + main furniture for the viewer room tour. Optional: a failure only removes the tour.
+eb_blender=$(sed -n 's/^EB_BLENDER=//p' "$BASE_ENV" | tail -1)
+"${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_info.py" -- "$RUN/web" \
+  > "$ROOT/runs/$NAME.scene_info.log" 2>&1 || echo "scene_info failed (viewer without room tour)" >&2
+
 # 4) dev S3 + viewer URL
 bake_id="${BAKE_JOB_ID:-$(date +%Y%m%d%H%M%S)-$ENV_NAME}"
 publish_args=()
