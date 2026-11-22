@@ -21,8 +21,9 @@ SOURCE_HOSTS = {
     'resources.archisketch.com': BUCKETS['prod'],
 }
 LEVELS = {'LOD0': None, 'LOD1': '0.0005', 'LOD2': '0.005'}
-# Same seam rule as furn_lod.py: LOD1 keeps lightmap-island borders, LOD2 frees them for size.
-MODES = {'LOD1': '--lightmap-lock', 'LOD2': '--permissive'}
+# Same seam rule as furn_lod.py: LOD1 and LOD2 keep the lightmap-island borders (a freed border
+# lets a face span two islands and read the black gutter of the baked lightmap).
+MODES = {'LOD1': '--lightmap-lock', 'LOD2': '--lightmap-lock'}
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent
 UV2_STEP = 'uv2-v1'

@@ -8,10 +8,11 @@ LOD levels left holes (floor / buried layers showed through as black patches, 20
 Cutting once here makes the cut edges open borders, which the simplifier keeps (LockBorder):
 all three LODs of a cell end on the same edges.
 LOD1 / LOD2 only remove vertices (glb-lod-optimizer geometry_glb.js): kept vertices keep their
-position, TEXCOORD_0 and TEXCOORD_1. LOD1 (--lightmap-lock) also locks lightmap-island border vertices.
-LOD2 (--permissive) frees them and keeps only open borders (cell cuts, cloth edges): -36 % size on the
-2026-11-20 residential flat (1.44 -> 0.93 MB). Close up its faces can read a neighbouring island
-(dark facets), but LOD2 only shows below 10 % (mobile 15 %) of the screen height, where no black showed.
+position, TEXCOORD_0 and TEXCOORD_1. LOD1 and LOD2 (--lightmap-lock) also lock lightmap-island border
+vertices, so no face spans two islands. LOD2 used --permissive (island borders freed, -36 % size) until
+2026-11-22: its faces crossed the gutter between islands and read black from LOD0's lightmap. That showed
+as black shards on sofas, pillows and blankets when zoomed out and on phones (dev bake 0a355151: dark
+pixels 17 vs 2 at the overview, LOD0 1), so LOD2 now only takes a larger error than LOD1.
 Run: python3 furn_lod.py <web_dir>
 Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.0005 m), EB_LOD2_ERROR (0.005 m), EB_LOD_ABSOLUTE (1), EB_LOD_CHUNK_M (2.5)
 Writes <web>/furniture_lod0.glb, furniture_lod1.glb, furniture_lod2.glb, furniture_lods.json.
@@ -31,8 +32,8 @@ WEB = Path(sys.argv[1]).resolve()                  # absolute: the LOD tool runs
 TOOL = Path(os.environ.get('EB_LOD_TOOL', str(Path.home() / '.local/webopt/glb-lod-optimizer')))
 ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.0005')),
           'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.005'))}
-# Seam mode per level (see the docstring): LOD1 keeps the island borders, LOD2 only the open borders.
-MODES = {'lod1': '--lightmap-lock', 'lod2': '--permissive'}
+# Seam mode per level (see the docstring): both keep the lightmap-island borders.
+MODES = {'lod1': '--lightmap-lock', 'lod2': '--lightmap-lock'}
 # EB_LOD_ABSOLUTE=1 (default): the errors are metres in the scene. One primitive spans a whole flat
 # (material x lightmap tile), so a share of its extent (=0) allowed ~10 cm at 0.01 and the inner
 # layer of thin cloth (1-9 mm below the outer one) came through as black patches on rugs / blankets.
@@ -154,7 +155,7 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 3, 'errors': ERRORS, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+SETTINGS = {'version': 4, 'errors': ERRORS, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
             'source': [src.stat().st_size, src.stat().st_mtime_ns]}
 if '--print-settings' in sys.argv:
     print(json.dumps(SETTINGS))
