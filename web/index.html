@@ -12,7 +12,51 @@
   #ui label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
   #ui input[type=range] { flex: 1; }
   #stat { margin-top: 6px; color: #9aa0a6; white-space: pre-line; }
+  /* the tuning panel is the author's look-dev setting: hidden for users (?debug=1 / Shift+D shows it) */
+  html:not(.eb-debug) #ui { display: none; }
+  /* first load: a small card with steps and a bar instead of an empty grey screen */
+  #pvLoad { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
+            background: radial-gradient(circle at 50% 40%, #eceef1, #d5d6d8); transition: opacity .6s;
+            font-family: Pretendard, 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, sans-serif; color: #1b1d22; }
+  #pvLoad.done { opacity: 0; pointer-events: none; }
+  #pvLoad .box { width: min(280px, calc(100vw - 48px)); text-align: center; }
+  #pvLoad b { display: block; font-size: 20px; line-height: 28px; }
+  #pvLoad p { margin: 4px 0 16px; font-size: 14px; line-height: 20px; color: #6b7079; min-height: 20px; }
+  #pvLoad .bar { height: 4px; border-radius: 2px; background: rgba(27, 29, 34, .1); overflow: hidden; }
+  #pvLoad .bar i { display: block; height: 100%; width: 0; background: #3d3df5; border-radius: 2px; transition: width .4s; }
+  #pvLoad button { margin-top: 16px; height: 36px; padding: 0 16px; border-radius: 10px; border: 1px solid rgba(27, 29, 34, .12);
+                   background: #fff; font: inherit; font-weight: 600; cursor: pointer; display: none; }
+  #pvLoad.slow button { display: inline-block; }
 </style>
+<script>
+  // before anything draws: debug panel on/off, and the loading card's progress (window.__pvLoad(share, text))
+  (() => {
+    const q = new URLSearchParams(location.search);
+    let on = q.get('debug') === '1';
+    try { on = on || localStorage.getItem('sceneBakeDebug') === '1'; } catch (e) {}
+    if (on) document.documentElement.classList.add('eb-debug');
+    let shown = 0, goal = 0.05, t0 = Date.now();
+    window.__pvLoad = (share, text) => {
+      const el = document.getElementById('pvLoad'); if (!el) return;
+      if (text) el.querySelector('p').textContent = text;
+      goal = Math.max(goal, share);
+      if (share >= 1) { el.querySelector('i').style.width = '100%'; setTimeout(() => el.classList.add('done'), 250); setTimeout(() => el.remove(), 1000); }
+    };
+    // creep toward the next step so a long download still moves; after 45 s offer a reload
+    const tick = () => {
+      const el = document.getElementById('pvLoad');
+      if (!el) { if (!document.body) setTimeout(tick, 50); return; }
+      if (el.classList.contains('done')) return;
+      shown += (Math.min(goal + 0.12, 0.97) - shown) * 0.03;
+      el.querySelector('i').style.width = (shown * 100).toFixed(1) + '%';
+      if (Date.now() - t0 > 45000 && !el.classList.contains('slow')) {
+        el.classList.add('slow'); el.querySelector('p').textContent = '연결이 느려 시간이 걸리고 있어요';
+      }
+      setTimeout(tick, 120);
+    };
+    tick();
+  })();
+</script>
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
@@ -21,6 +65,8 @@
 </script>
 </head>
 <body>
+<div id="pvLoad"><div class="box"><b>고품질 3D</b><p>공간을 불러오고 있어요</p><div class="bar"><i></i></div>
+  <button onclick="location.reload()">다시 불러오기</button></div></div>
 <div id="ui">
   <b>bake_merge (웹 재구성)</b>
   <label><input type="checkbox" id="useLight" checked> light (RGB 색 포함)</label>
@@ -87,6 +133,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 const qs = new URLSearchParams(location.search);
 const LM2K = qs.get('lm') === '2k';
 const manifest = await (await fetch('manifest.json')).json();
+window.__pvLoad?.(0.15, '공간을 불러오고 있어요');
 // lut_base: published bakes share one copy of the colour LUTs (pipeline/publish_s3.py); local runs keep lut/ here
 const LUT_BASE = manifest.lut_base || '';
 const lutRequest = fetch(LUT_BASE + 'lut/luts.json').then(r => r.json())
@@ -749,12 +796,14 @@ function splitForCulling(root, into = cullList, named = false) {
 }
 let fu = null, fh = null, fl = null;
 const furnModel = qs.get('glb') || (LODS ? LODS.lod2.model : DELIV ? (LOW ? DELIV.mobile_model : DELIV.high_model) : manifest.furniture_high?.model);
+window.__pvLoad?.(0.25, '공간과 가구를 불러오고 있어요');
 const [sp, firstFurn, filtersAsset] = await Promise.all([
   addModel(manifest.model, manifest.meshes),
   manifest.furniture_high && addModel(furnModel, manifest.furniture_high.meshes, !!LODS),
   manifest.filters && gltfLoader().loadAsync(manifest.filters.model),
 ]);
 fh = firstFurn;
+window.__pvLoad?.(0.65, '빛과 재질을 입히고 있어요');
 
 // Start with the same cells and baked UVs at LOD2. Finer files are pulled by the visible cells.
 const LOD_RULE = LODS ? (LOW ? LODS.rules.mobile : LODS.rules.web) : null;
@@ -1067,6 +1116,7 @@ const applyLut = async () => {
   requestRender();
 };
 await applyLut();
+window.__pvLoad?.(0.85, '거의 다 됐어요');
 sel.onchange = applyLut;
 // inverse of AgX High Contrast on the grey axis (the Combined PNGs are AgX HC display values):
 // the LUT's diagonal gives display(linear) at 64 log2 steps; invert it to 65 knots in display
@@ -1519,7 +1569,7 @@ await (async function presentation() {
   const EMBED = qs.get('embed') === '1';
   let debug = qs.get('debug') === '1' || localStorage.getItem(DEBUG_KEY) === '1';
   const setDebug = on => {
-    debug = on; $('ui').style.display = on ? '' : 'none'; errBox.style.opacity = on ? '1' : '0';
+    debug = on; document.documentElement.classList.toggle('eb-debug', on); errBox.style.opacity = on ? '1' : '0';
     localStorage.setItem(DEBUG_KEY, on ? '1' : '0');
   };
   setDebug(debug);
@@ -1552,6 +1602,11 @@ await (async function presentation() {
              font-weight:600; font-size:14px; line-height:1; font-family:inherit; cursor:pointer; white-space:nowrap; transition:background .25s, color .25s; }
   .pv-chip:hover { color:var(--ink); background:rgba(27,29,34,.05); }
   .pv-chip.on { background:var(--ink); color:#fff; }
+  .pv-div { flex:none; width:1px; margin:6px 4px; background:rgba(27,29,34,.12); }
+  .pv-labels { position:absolute; inset:0; pointer-events:none; z-index:4; opacity:0; transition:opacity .4s; }
+  .pv-labels.show { opacity:1; }
+  .pv-label { position:absolute; left:0; top:0; padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.9);
+              box-shadow:0 2px 8px rgba(20,22,30,.12); font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; }
   .pv-focus { position:absolute; left:16px; bottom:84px; padding:14px 16px; width:280px; z-index:5;
               opacity:0; transform:translateY(8px); transition:opacity .35s, transform .35s; pointer-events:none; }
   .pv-focus.show { opacity:1; transform:none; pointer-events:auto; }
@@ -1620,6 +1675,7 @@ await (async function presentation() {
         ${EMBED ? `<button class="pv-btn" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
       </div>
     </div>
+    <div class="pv-labels" id="pvLabels"></div>
     <div class="pv-card pv-dock" id="pvDock"></div>
     <div class="pv-card pv-focus" id="pvFocus"><small id="pvFocusCat"></small><p id="pvFocusName"></p>
       <button class="pv-btn primary" id="pvFocusQuote">${I.quote}견적 보기</button></div>
@@ -1636,6 +1692,7 @@ await (async function presentation() {
       <div class="pv-qr"><canvas id="pvQr" width="192" height="192"></canvas></div>
       <div class="pv-url"><input id="pvUrl" readonly><button class="pv-btn" id="pvCopy">${I.copy}복사</button></div>
       <div style="display:flex;justify-content:flex-end;margin-top:16px;gap:8px;flex-wrap:wrap">
+        <button class="pv-btn" id="pvShot">${I.down}이미지 저장</button>
         ${navigator.share ? `<button class="pv-btn" id="pvNative">${I.share}다른 앱으로 보내기</button>` : ''}
         ${EMBED ? `<a class="pv-btn" id="pvOpenNew" href="${shareUrl}" target="_blank" rel="noopener">새 창으로 열기</a>` : ''}
         <button class="pv-btn" id="pvShareClose">닫기</button></div>
@@ -1663,6 +1720,8 @@ await (async function presentation() {
       const t = Math.min(1, (now - fly.t0) / fly.ms), k = ease(t);
       camera.position.lerpVectors(fly.p0, fly.p1, k);
       controls.target.lerpVectors(fly.t0v, fly.t1, k);
+      if (fly.f1 != null) { camera.fov = THREE.MathUtils.lerp(fly.f0, fly.f1, k); camera.updateProjectionMatrix(); }
+      placeLabels();
       if (t >= 1) { const done = fly.done; fly = null; controls.enabled = true; done && done(); }
     } else if (touring && mode === 'overview') {
       const off = camera.position.clone().sub(controls.target);
@@ -1677,13 +1736,15 @@ await (async function presentation() {
     if (fly || touring) raf = requestAnimationFrame(tick);
   }
   const run = () => { if (!raf) raf = requestAnimationFrame(tick); };
-  function flyTo(p1, t1, ms = 1500, done) {
+  function flyTo(p1, t1, ms = 1500, done, fov = null) {
     controls.enabled = false;
-    fly = { p0: camera.position.clone(), t0v: controls.target.clone(), p1, t1, ms, t0: performance.now(), done };
+    fly = { p0: camera.position.clone(), t0v: controls.target.clone(), p1, t1, ms, t0: performance.now(), done, f0: camera.fov, f1: fov };
     run();
   }
   function setTour(on) {
+    if (mode === 'plan') on = false;   // the plan stays still
     touring = on;
+    el('pvTour').setAttribute('aria-disabled', mode === 'plan' ? 'true' : 'false');
     el('pvTour').innerHTML = `${on ? I.pause : I.play}<span class="lb">둘러보기</span>`;
     if (on) { if (sway) { sway.t0 = performance.now(); sway.off = camera.position.clone().sub(controls.target); } run(); }
   }
@@ -1726,8 +1787,20 @@ await (async function presentation() {
   let active = null;
   function show(r) {
     active = r;
-    root.querySelectorAll('.pv-chip').forEach(b => b.classList.toggle('on', b.dataset.id === (r ? r.id : '')));
+    root.querySelectorAll('.pv-chip[data-id]').forEach(b => b.classList.toggle('on', b.dataset.id === (r ? r.id : '')));
     const f = el('pvFocus');
+    if (mode === 'plan') {
+      const p = planPose(r ? V(r.min) : flat.min, r ? V(r.max) : flat.max, r ? 1.25 : 1.16);
+      camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();   // planClip() again on arrival
+      flyTo(p.eye, p.target, 1100, () => {
+        // lock the top view only on arrival: OrbitControls clamps the angle at once and would jump there
+        controls.minPolarAngle = controls.maxPolarAngle = 0;
+        const dist = camera.position.distanceTo(controls.target);
+        controls.minDistance = dist * (r ? 0.25 : 0.08); controls.maxDistance = dist * (r ? 4 : 1.6);
+        planClip();
+      }, PLAN_FOV);
+      return;
+    }
     if (!r) {
       f.classList.remove('show'); mode = 'overview'; sway = null;
       flyTo(home.pos.clone(), home.target.clone(), 1600, () => setTour(true));
@@ -1740,16 +1813,86 @@ await (async function presentation() {
     mode = 'room'; sway = null;
     flyTo(eye, target, 1700, () => { sway = { target, off: eye.clone().sub(target), t0: performance.now() }; setTour(true); });
   }
+  // ---- 평면 (plan): the same baked 3D seen straight from above through a narrow lens (12°), so walls stand
+  // almost upright like a drawing. Drag pans, pinch / wheel zooms, two fingers turn. Room names float on top.
+  const PLAN_FOV = 12, FOV_3D = camera.fov;
+  const flat = new THREE.Box3().setFromObject(sp?.root || scene);
+  const keep = { buttons: { ...controls.mouseButtons }, touches: { ...controls.touches }, min: controls.minPolarAngle,
+                 max: controls.maxPolarAngle, ssp: controls.screenSpacePanning, near: camera.near, far: camera.far };
+  function planPose(mn, mx, margin) {
+    const c = mn.clone().add(mx).multiplyScalar(.5), w = mx.x - mn.x, d = mx.z - mn.z;
+    const turn = (camera.aspect >= 1) !== (w >= d);             // lay the long side along the long screen side
+    const t = Math.tan(THREE.MathUtils.degToRad(PLAN_FOV) / 2);
+    const across = turn ? d : w, up = turn ? w : d;
+    const dist = Math.max(up / 2 / t, across / 2 / (t * camera.aspect)) * margin + (flat.max.y - flat.min.y);
+    const target = new THREE.Vector3(c.x, flat.min.y, c.z);
+    const eye = target.clone().add(turn ? new THREE.Vector3(1e-3, dist, 0) : new THREE.Vector3(0, dist, 1e-3));
+    return { eye, target };
+  }
+  function planClip() {           // depth range around the floor: no z-fighting from 200 m away
+    const dist = camera.position.distanceTo(controls.target), h = flat.max.y - flat.min.y;
+    camera.near = Math.max(0.3, dist - h - 2); camera.far = dist + 5; camera.updateProjectionMatrix();
+  }
+  controls.addEventListener('change', () => { if (mode === 'plan' && !fly) planClip(); placeLabels(); });
+  function setPlan(on) {
+    if ((mode === 'plan') === on) return;
+    setTour(false); sway = null;
+    root.querySelectorAll('.pv-chip[data-view]').forEach(b => b.classList.toggle('on', (b.dataset.view === 'plan') === on));
+    el('pvFocus').classList.remove('show');
+    if (on) {
+      mode = 'plan';
+      el('pvTour').setAttribute('aria-disabled', 'true');
+      camera.far = 2000; camera.updateProjectionMatrix();
+      controls.screenSpacePanning = true;
+      controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+      controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
+      el('pvLabels').classList.add('show');
+      const hint = el('pvHint');
+      hint.textContent = matchMedia('(pointer:coarse)').matches ? '드래그로 이동 · 두 손가락으로 확대·회전' : '드래그로 이동 · 휠로 확대 · 오른쪽 드래그로 회전';
+      hint.style.opacity = '1'; clearTimeout(hint._t); hint._t = setTimeout(() => { hint.style.opacity = '0'; }, 3500);
+      show(active);
+    } else {
+      mode = 'overview';
+      Object.assign(controls.mouseButtons, keep.buttons); Object.assign(controls.touches, keep.touches);
+      controls.minPolarAngle = keep.min; controls.maxPolarAngle = keep.max; controls.screenSpacePanning = keep.ssp;
+      controls.minDistance = 0; controls.maxDistance = Infinity;
+      camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();
+      el('pvLabels').classList.remove('show');
+      el('pvTour').setAttribute('aria-disabled', 'false');
+      flyTo(home.pos.clone(), home.target.clone(), 1300, () => {
+        camera.far = keep.far; camera.updateProjectionMatrix();
+        if (active) show(active); else setTour(true);
+      }, FOV_3D);
+    }
+  }
+  const labels = rooms.map(r => {
+    const s = document.createElement('span'); s.className = 'pv-label'; s.textContent = r.name;
+    el('pvLabels').appendChild(s);
+    return { s, p: new THREE.Vector3((r.min[0] + r.max[0]) / 2, flat.min.y, (r.min[2] + r.max[2]) / 2) };
+  });
+  const _p = new THREE.Vector3();
+  function placeLabels() {
+    if (mode !== 'plan' || !labels.length) return;
+    camera.updateMatrixWorld();
+    for (const l of labels) {
+      _p.copy(l.p).project(camera);
+      l.s.style.transform = `translate(${(_p.x + 1) / 2 * innerWidth}px, ${(1 - _p.y) / 2 * innerHeight}px) translate(-50%, -50%)`;
+    }
+  }
+  addEventListener('resize', placeLabels);
+
   const dock = el('pvDock');
+  const chip = (label, onclick, data) => {
+    const b = document.createElement('button'); b.className = 'pv-chip'; b.textContent = label; b.onclick = onclick;
+    Object.assign(b.dataset, data); dock.appendChild(b); return b;
+  };
+  chip('3D', () => setPlan(false), { view: '3d' }).classList.add('on');
+  chip('평면', () => setPlan(true), { view: 'plan' });
   if (rooms.length) {
-    const mk = (id, label, r) => {
-      const b = document.createElement('button'); b.className = 'pv-chip'; b.dataset.id = id; b.textContent = label;
-      b.onclick = () => show(r); dock.appendChild(b);
-    };
-    mk('', '전체', null);
-    rooms.forEach(r => mk(r.id, r.name, r));
-    dock.firstChild.classList.add('on');
-  } else dock.style.display = 'none';
+    dock.appendChild(Object.assign(document.createElement('span'), { className: 'pv-div' }));
+    chip('전체', () => show(null), { id: '' }).classList.add('on');
+    rooms.forEach(r => chip(r.name, () => show(r), { id: r.id }));
+  }
 
   // ---- estimate (견적서): the same table as the editor's 실시간 견적서 (furniture, finishes, prices) as a PDF,
   // shown here with download and share. Inside the editor (?embed=1) the editor makes the PDF on request.
@@ -1859,6 +2002,15 @@ await (async function presentation() {
   };
   el('pvShareClose').onclick = closeShare;
   el('pvScrim').onclick = e => { if (e.target === el('pvScrim')) closeShare(); };
+  // 이미지 저장: the current view as a PNG (phones: the share sheet, so it can go to the photo album)
+  el('pvShot').onclick = async () => {
+    controls.update(); renderView();
+    const url = renderer.domElement.toDataURL('image/png');
+    const name = `고품질3D_${new Date().toLocaleDateString('sv-SE')}.png`;
+    const file = new File([await (await fetch(url)).blob()], name, { type: 'image/png' });
+    if (LOW && navigator.canShare?.({ files: [file] })) { navigator.share({ files: [file], title: name }).catch(() => {}); return; }
+    Object.assign(document.createElement('a'), { href: url, download: name }).click();
+  };
   if (el('pvNative')) el('pvNative').onclick = () => navigator.share({ title: document.title, url: shareLink }).catch(() => {});
   el('pvCopy').onclick = async () => {
     try { await navigator.clipboard.writeText(shareLink); } catch { el('pvUrl').select(); document.execCommand('copy'); }
@@ -1872,13 +2024,14 @@ await (async function presentation() {
     }
     if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
-  window.__present = { rooms, show, setTour, setDebug, openQuote };
+  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan };
   if (qs.get('cam') || qs.get('ab')) setTour(false); else run();   // QA / compare links keep a still camera
   if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
 
 viewerReady = true;
 requestRender();
+requestAnimationFrame(() => requestAnimationFrame(() => window.__pvLoad?.(1)));
 void afterPaint().then(async () => {
   const textures = abTextures || loadFullTextures();
   await Promise.all(romeChecks);
