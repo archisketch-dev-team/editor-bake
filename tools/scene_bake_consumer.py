@@ -113,7 +113,7 @@ def handle_job(s3, job, run=run_bake):
     status, _ = read_status(s3, key)
     if status.get('state') == 'optimized_ready':
         return
-    reason = {65: 'source_floorplan_mismatch', 124: 'bake_timeout', 126: 'worker_start_failed'}
+    reason = {65: 'source_floorplan_mismatch', 66: 'enterprise_not_allowed', 124: 'bake_timeout', 126: 'worker_start_failed'}
     set_status(s3, key, job, 'failed', previous_etag=claim, reason=reason.get(exit_code, 'bake_failed'))
     log.error('Bake %s failed (exit %s)', job['bakeId'], exit_code)
 

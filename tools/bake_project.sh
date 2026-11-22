@@ -55,6 +55,12 @@ if expected_floorplan:
             or shot.get('floorplanId') != expected_floorplan or shot.get('status') != 2):
         print('queued render shot does not match the completed project version', file=sys.stderr)
         sys.exit(65)
+    # Second gate next to the WAS one (scene-bake.allowed-enterprise-ids): a queued job from an
+    # enterprise that is not open for baking never starts a GPU, even if the WAS gate is missing.
+    allowed = {e.strip() for e in os.environ.get('BAKE_ALLOWED_ENTERPRISES', '421B6D0E746C4E6D').split(',') if e.strip()}
+    if shot.get('enterpriseId') not in allowed:
+        print('scene bake is not enabled for this enterprise', file=sys.stderr)
+        sys.exit(66)
 else:
     shots = get(f'/public/projects/{pid}/renderings?limit=20')
     shots = shots if isinstance(shots, list) else (shots.get('renderings') or shots.get('images') or [])
