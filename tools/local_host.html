@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>고품질 3D 로컬 테스트</title>
+<!-- tools/bake_local.sh test page. Plays the editor's part (SceneBakeViewerModal): the viewer in a modal
+     with ?embed=1, close and 견적 보기 messages; and a 390 x 844 phone frame with the standalone viewer. -->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 14px/20px Pretendard, 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, sans-serif;
+               color: #1b1d22; background: #eef0f3; }
+  header { height: 56px; display: flex; align-items: center; gap: 8px; padding: 0 16px; background: #fff; border-bottom: 1px solid #e3e5e9; }
+  header b { font-size: 16px; margin-right: 8px; } header small { color: #6b7079; margin-right: auto; }
+  button, a.btn { height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid #e3e5e9; background: #fff; color: #1b1d22;
+                  font-weight: 600; font-size: 14px; font-family: inherit; cursor: pointer; text-decoration: none;
+                  display: inline-flex; align-items: center; }
+  button.on { background: #1b1d22; border-color: #1b1d22; color: #fff; }
+  main { position: relative; height: calc(100% - 56px); }
+  .editor { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #9aa0a6; }
+  .scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, .45); display: flex; align-items: center; justify-content: center; }
+  .modal { width: min(94vw, 1600px); border-radius: 16px; overflow: hidden; background: #d5d6d8; box-shadow: 0 24px 64px rgba(0, 0, 0, .3); }
+  .modal iframe { display: block; width: 100%; height: min(86vh, 900px); border: 0; }
+  .phones { position: absolute; inset: 0; display: flex; align-items: flex-start; justify-content: center; gap: 32px; overflow: auto; padding: 16px; }
+  .phone { flex: none; border: 10px solid #1b1d22; border-radius: 44px; overflow: hidden; background: #000; box-shadow: 0 20px 50px rgba(0, 0, 0, .25); }
+  .phone iframe { display: block; border: 0; }
+  .phone + p { margin: 8px 0 0; text-align: center; color: #6b7079; }
+  .hide { display: none !important; }
+  #log { position: absolute; right: 12px; bottom: 12px; max-width: 420px; padding: 8px 12px; border-radius: 10px;
+         background: rgba(27, 29, 34, .85); color: #fff; font-size: 12px; line-height: 18px; white-space: pre-line; pointer-events: none; }
+</style>
+</head>
+<body>
+<header>
+  <b>고품질 3D 로컬 테스트</b><small id="pid"></small>
+  <button id="tWeb" class="on">웹 모달</button>
+  <button id="tPhone">모바일</button>
+  <a class="btn" id="solo" target="_blank" rel="noopener">단독 보기</a>
+  <a class="btn" id="debug" target="_blank" rel="noopener">디버그 패널</a>
+</header>
+<main>
+  <section id="web">
+    <div class="editor"><button id="reopen">고품질 3D 보기</button></div>
+    <div class="scrim" id="scrim"><div class="modal"><iframe id="frame" title="고품질 3D" allow="clipboard-write; fullscreen"></iframe></div></div>
+  </section>
+  <section id="phone" class="phones hide">
+    <div><div class="phone"><iframe id="p1" width="390" height="844" title="iPhone 15"></iframe></div><p>390 × 844 (iPhone)</p></div>
+    <div><div class="phone"><iframe id="p2" width="360" height="780" title="Galaxy"></iframe></div><p>360 × 780 (Galaxy)</p></div>
+  </section>
+  <div id="log"></div>
+</main>
+<script>
+const qs = new URLSearchParams(location.search);
+const pid = qs.get('project') || '';
+const viewer = `${location.origin}/projects/${encodeURIComponent(pid)}/bake/local/index.html`;
+const $ = id => document.getElementById(id);
+const log = t => { $('log').textContent = t; };
+$('pid').textContent = pid;
+$('solo').href = viewer;
+$('debug').href = viewer + '?debug=1';
+const frame = $('frame');
+const openModal = () => { frame.src = `${viewer}?embed=1&v=${Date.now()}`; $('scrim').classList.remove('hide'); };
+$('reopen').onclick = openModal;
+
+// phone frames: the standalone viewer, as opened from the share QR. ?low=1 = the phone mode a real phone gets
+// from its user agent (pixel ratio, no bloom, smaller textures); the layout follows the 390 px width.
+function tab(phone) {
+  $('tWeb').classList.toggle('on', !phone); $('tPhone').classList.toggle('on', phone);
+  $('web').classList.toggle('hide', phone); $('phone').classList.toggle('hide', !phone);
+  // one view at a time: three WebGL viewers at once would share this PC's GPU and skew the feel
+  if (phone) { frame.src = 'about:blank'; $('p1').src = $('p2').src = `${viewer}?low=1&v=${Date.now()}`; }
+  else { $('p1').src = $('p2').src = 'about:blank'; openModal(); }
+}
+$('tWeb').onclick = () => tab(false);
+$('tPhone').onclick = () => tab(true);
+
+// the editor's side of the messages (SceneBakeViewerModal.tsx)
+const QUOTE = `${location.origin}/estimates/${encodeURIComponent(pid)}/1/estimate.pdf`;
+addEventListener('message', async e => {
+  if (e.source !== frame.contentWindow || e.data?.source !== 'scene-bake-viewer') return;
+  if (e.data.type === 'close') { $('scrim').classList.add('hide'); frame.src = 'about:blank'; log('닫기'); }
+  if (e.data.type === 'estimate') {
+    const ok = (await fetch(QUOTE, { method: 'HEAD' }).catch(() => null))?.ok;
+    log(ok ? '견적 보기: --quote PDF를 보냈어요' : '견적 보기: 로컬에는 견적서가 없어요 (--quote file.pdf 로 넣을 수 있어요)');
+    e.source.postMessage(ok ? { source: 'scene-bake-host', type: 'quote', permalink: QUOTE }
+      : { source: 'scene-bake-host', type: 'quote-error', message: '로컬 테스트에는 견적서가 없어요. bake_local.sh --quote 로 PDF를 넣어 주세요.' }, location.origin);
+  }
+});
+openModal();
+</script>
+</body>
+</html>

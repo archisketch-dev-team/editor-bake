@@ -9,6 +9,8 @@
 #   name         run folder name (default <env>-<projectId>)
 #
 # Env: BAKE_BASE_ENV  pipeline settings (default $BAKE_ROOT/base.env, the stage-1 quality settings)
+#      BAKE_PUBLISH   0 = stop after the bake: nothing goes to S3, the result stays in $BAKE_ROOT/runs/<name>/web
+#                     (tools/bake_local.sh serves it on this PC)
 #      BAKE_ROOT      work folder (default /home/archi/bake-runs/scene-bake-dev)
 #      RENDER_RUNNER  render engine runner (default /home/archi/workspace/render_blender_ab.sh)
 #      RENDER_REPO    render-package-fast checkout with Blender 5.3 support (required)
@@ -139,6 +141,14 @@ peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs
 eb_blender=$(sed -n 's/^EB_BLENDER=//p' "$BASE_ENV" | tail -1)
 "${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_info.py" -- "$RUN/web" \
   > "$ROOT/runs/$NAME.scene_info.log" 2>&1 || echo "scene_info failed (viewer without room tour)" >&2
+
+if [ "${BAKE_PUBLISH:-1}" = 0 ]; then
+  printf '%s\t%s\t%s\t%s\tscene %ss\tbake %ss\tpeak %sGB\tlocal %s\n' "$(date -Is)" "$ENV_NAME" "$PROJECT" "$UUID" \
+    "$t_scene" "$t_bake" "$peak_gb" "$RUN/web" >> "$ROOT/projects.tsv"
+  echo "scene ${t_scene}s, bake ${t_bake}s, peak ${peak_gb} GB"
+  echo "local $RUN/web"
+  exit 0
+fi
 
 # 4) dev S3 + viewer URL
 bake_id="${BAKE_JOB_ID:-$(date +%Y%m%d%H%M%S)-$ENV_NAME}"
