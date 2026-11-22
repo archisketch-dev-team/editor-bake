@@ -2,6 +2,8 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<!-- Without this, phones lay the page out 980 px wide and shrink it: every button came out tiny (2026-11-23). -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>고품질 3D 뷰어</title>
 <style>
   html, body { margin: 0; height: 100%; background: #202124; color: #e8eaed; font: 13px/1.4 sans-serif; overflow: hidden; }
@@ -114,7 +116,10 @@ function requestRender() {
 }
 
 const renderer = new THREE.WebGLRenderer({ antialias: !LOW, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, LOW ? 1 : 2));
+// Phones: at most ~1.6 M pixels (a 390 x 844 phone gets 1.6x instead of a blurry 1x; before the
+// viewport tag it drew a 980 px wide page, ~2 M pixels, so this is not slower).
+const LOW_PR = Math.max(1, Math.min(2, Math.sqrt(1.6e6 / (innerWidth * innerHeight))));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, LOW ? LOW_PR : 2));
 renderer.info.autoReset = false;   // count every pass of a frame (perf readout)
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;   // Blender 'Standard' view
@@ -1519,8 +1524,6 @@ await (async function presentation() {
   };
   setDebug(debug);
   const pid = (location.pathname.match(/projects\/([^/]+)\/bake\//) || [])[1] || manifest.project_id || '';
-  const isDev = /(^|\.)dev-|localhost|127\.0\.0\.1/.test(location.hostname);
-  const editorUrl = `https://${isDev ? 'dev-' : ''}planner.archisketch.com/?projectId=${encodeURIComponent(pid)}`;
   const shareUrl = location.origin + location.pathname;
   const info = await fetch('scene_info.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
   const rooms = (info && info.rooms) || [];
@@ -1537,7 +1540,7 @@ await (async function presentation() {
   .pv-title span { font-size:14px; line-height:20px; color:var(--sub); }
   .pv-actions { margin-left:auto; display:flex; gap:8px; padding:8px; }
   .pv-btn { height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink);
-            font:600 14px/34px inherit; font-family:inherit; display:inline-flex; align-items:center; gap:6px; cursor:pointer;
+            font-weight:600; font-size:14px; line-height:1; font-family:inherit; display:inline-flex; align-items:center; gap:6px; cursor:pointer;
             transition:background .2s, transform .15s, box-shadow .2s; white-space:nowrap; }
   .pv-btn:hover { background:#f4f5f8; } .pv-btn:active { transform:scale(.97); }
   .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(61,61,245,.32); }
@@ -1546,7 +1549,7 @@ await (async function presentation() {
   .pv-dock { position:absolute; left:50%; bottom:20px; transform:translateX(-50%); display:flex; gap:6px; padding:6px;
              max-width:calc(100vw - 32px); overflow-x:auto; z-index:5; scrollbar-width:none; }
   .pv-chip { height:36px; padding:0 16px; border-radius:10px; border:0; background:transparent; color:var(--sub);
-             font:600 14px/36px inherit; font-family:inherit; cursor:pointer; white-space:nowrap; transition:background .25s, color .25s; }
+             font-weight:600; font-size:14px; line-height:1; font-family:inherit; cursor:pointer; white-space:nowrap; transition:background .25s, color .25s; }
   .pv-chip:hover { color:var(--ink); background:rgba(27,29,34,.05); }
   .pv-chip.on { background:var(--ink); color:#fff; }
   .pv-focus { position:absolute; left:16px; bottom:84px; padding:14px 16px; width:280px; z-index:5;
@@ -1559,10 +1562,44 @@ await (async function presentation() {
   .pv-modal h3 { margin:0 0 4px; font-size:20px; line-height:28px; } .pv-modal .sub { margin:0 0 16px; font-size:14px; color:var(--sub); }
   .pv-qr { display:flex; justify-content:center; padding:16px; background:#f6f7f9; border-radius:14px; margin-bottom:16px; }
   .pv-url { display:flex; gap:8px; } .pv-url input { flex:1; height:36px; border:1px solid var(--line); border-radius:10px; padding:0 10px;
-            font:14px inherit; font-family:inherit; color:var(--sub); background:#f6f7f9; min-width:0; }
+            font-size:14px; font-family:inherit; color:var(--sub); background:#f6f7f9; min-width:0; }
   .pv-hint { position:absolute; left:50%; top:88px; transform:translateX(-50%); font-size:12px; color:var(--sub); z-index:4;
-             background:var(--glass); padding:6px 12px; border-radius:999px; transition:opacity .6s; pointer-events:none; }
-  @media (max-width:640px) { .pv-title span, .pv-btn .lb { display:none; } .pv-btn { padding:0 10px; } .pv-focus { left:8px; right:8px; width:auto; bottom:76px; } }`;
+             background:var(--glass); padding:6px 12px; border-radius:999px; transition:opacity .6s; pointer-events:none; white-space:nowrap; }
+  #pvScrim { z-index:30; }   /* share opens above the estimate */
+  .pv-btn[aria-disabled=true] { opacity:.45; pointer-events:none; }
+  a.pv-btn { text-decoration:none; }
+  .pv-quote { width:min(880px, calc(100vw - 32px)); height:min(88vh, 1100px); padding:0; display:flex; flex-direction:column; overflow:hidden; }
+  .pv-qhead { display:flex; align-items:center; gap:8px; padding:14px 14px 14px 24px; border-bottom:1px solid var(--line); }
+  .pv-qhead h3 { margin:0; flex:1; }
+  .pv-qbody { flex:1; overflow:auto; background:#eef0f3; padding:16px; display:flex; flex-direction:column; align-items:center; gap:12px;
+              -webkit-overflow-scrolling:touch; }
+  .pv-qbody canvas { width:100%; max-width:800px; height:auto; background:#fff; border-radius:6px; box-shadow:0 2px 10px rgba(0,0,0,.08); }
+  .pv-qmsg { margin:auto; text-align:center; color:var(--sub); font-size:14px; line-height:20px; }
+  .pv-spin { width:28px; height:28px; margin:0 auto 12px; border:3px solid rgba(61,61,245,.2); border-top-color:var(--brand);
+             border-radius:50%; animation:pvspin .8s linear infinite; }
+  @keyframes pvspin { to { transform:rotate(360deg); } }
+  .pv-qfoot { display:flex; gap:8px; justify-content:flex-end; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
+  /* touch screens: 44 px targets */
+  @media (pointer:coarse) { .pv-btn, .pv-chip { height:44px; font-size:15px; } .pv-btn svg { width:20px; height:20px; } }
+  @media (max-width:640px) {
+    .pv-bar { left:12px; right:12px; top:calc(12px + env(safe-area-inset-top)); gap:8px; }
+    .pv-title { padding:8px 12px; } .pv-title b { font-size:17px; line-height:24px; } .pv-title span { display:none; }
+    .pv-actions { padding:6px; gap:6px; }
+    .pv-btn { height:44px; padding:0 14px; font-size:15px; border-radius:12px; justify-content:center; }
+    .pv-btn svg { width:20px; height:20px; }
+    .pv-actions .pv-btn:not(.primary) { width:44px; padding:0; }      /* icon only; 견적 보기 keeps its word */
+    .pv-actions .pv-btn:not(.primary) .lb { display:none; }
+    .pv-dock { bottom:calc(16px + env(safe-area-inset-bottom)); }
+    .pv-chip { height:44px; padding:0 18px; font-size:15px; }
+    .pv-focus { left:12px; right:12px; width:auto; bottom:calc(88px + env(safe-area-inset-bottom)); }
+    .pv-focus .pv-btn { width:100%; }
+    .pv-hint { top:calc(84px + env(safe-area-inset-top)); }
+    .pv-modal { width:calc(100vw - 32px); box-sizing:border-box; }
+    .pv-quote { width:100vw; height:100%; border-radius:0; }
+    .pv-qhead { padding-top:calc(14px + env(safe-area-inset-top)); }
+    .pv-qbody { padding:12px 8px; }
+    .pv-qfoot .pv-btn { flex:1; }
+  }`;
   document.head.appendChild(css);
   const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const I = {
@@ -1570,6 +1607,7 @@ await (async function presentation() {
     share: icon('<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/>'),
     quote: icon('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>'),
     close: icon('<path d="M18 6L6 18M6 6l12 12"/>'), copy: icon('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+    down: icon('<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>'),
   };
   const root = document.createElement('div'); root.className = 'pv';
   root.innerHTML = `
@@ -1584,14 +1622,22 @@ await (async function presentation() {
     </div>
     <div class="pv-card pv-dock" id="pvDock"></div>
     <div class="pv-card pv-focus" id="pvFocus"><small id="pvFocusCat"></small><p id="pvFocusName"></p>
-      <button class="pv-btn primary" id="pvFocusQuote">${I.quote}이 공간 견적 보기</button></div>
-    <div class="pv-hint" id="pvHint">드래그로 회전 · 휠로 확대</div>
+      <button class="pv-btn primary" id="pvFocusQuote">${I.quote}견적 보기</button></div>
+    <div class="pv-hint" id="pvHint">${matchMedia('(pointer:coarse)').matches ? '드래그로 회전 · 두 손가락으로 확대' : '드래그로 회전 · 휠로 확대'}</div>
+    <div class="pv-scrim" id="pvQuoteScrim"><div class="pv-modal pv-quote" role="dialog" aria-label="견적서">
+      <div class="pv-qhead"><h3>견적서</h3><button class="pv-btn" id="pvQuoteX" aria-label="닫기">${I.close}</button></div>
+      <div class="pv-qbody" id="pvQuoteBody"></div>
+      <div class="pv-qfoot">
+        <a class="pv-btn" id="pvQuoteDl" download="견적서.pdf" aria-disabled="true">${I.down}다운로드</a>
+        <button class="pv-btn primary" id="pvQuoteShare" aria-disabled="true">${I.share}공유</button></div>
+    </div></div>
     <div class="pv-scrim" id="pvScrim"><div class="pv-modal">
-      <h3>공유하기</h3><p class="sub">휴대폰 카메라로 QR을 찍으면 바로 열립니다.</p>
+      <h3 id="pvShareTitle">공유하기</h3><p class="sub" id="pvShareSub"></p>
       <div class="pv-qr"><canvas id="pvQr" width="192" height="192"></canvas></div>
       <div class="pv-url"><input id="pvUrl" readonly><button class="pv-btn" id="pvCopy">${I.copy}복사</button></div>
-      <div style="display:flex;justify-content:flex-end;margin-top:16px;gap:8px">
-        ${EMBED ? `<a class="pv-btn" href="${shareUrl}" target="_blank" rel="noopener">새 창으로 열기</a>` : ''}
+      <div style="display:flex;justify-content:flex-end;margin-top:16px;gap:8px;flex-wrap:wrap">
+        ${navigator.share ? `<button class="pv-btn" id="pvNative">${I.share}다른 앱으로 보내기</button>` : ''}
+        ${EMBED ? `<a class="pv-btn" id="pvOpenNew" href="${shareUrl}" target="_blank" rel="noopener">새 창으로 열기</a>` : ''}
         <button class="pv-btn" id="pvShareClose">닫기</button></div>
     </div></div>`;
   document.body.appendChild(root);
@@ -1602,6 +1648,14 @@ await (async function presentation() {
   const V = (a) => new THREE.Vector3().fromArray(a);
   const ease = t => (t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
   let fly = null, mode = 'overview', touring = true, sway = null, raf = 0;
+  // Portrait phones see a narrow slice of the landscape framing: back off until the flat fits the width.
+  if (camera.aspect < 1 && !qs.get('cam')) {
+    const s = new THREE.Box3().setFromObject(sp?.root || scene).getBoundingSphere(new THREE.Sphere());
+    const halfW = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.aspect);
+    const off = camera.position.clone().sub(controls.target);
+    const need = s.radius / Math.sin(halfW) * 0.9;
+    if (Number.isFinite(need) && off.length() < need) { camera.position.copy(controls.target).add(off.setLength(need)); controls.update(); }
+  }
   const home = { pos: camera.position.clone(), target: controls.target.clone() };
   function tick(now) {
     raf = 0;
@@ -1697,39 +1751,130 @@ await (async function presentation() {
     dock.firstChild.classList.add('on');
   } else dock.style.display = 'none';
 
-  // ---- estimate: the editor shows it (modal parent) or opens with the project
-  function quote(r) {
-    const msg = { source: 'scene-bake-viewer', type: 'estimate', projectId: pid, roomId: r ? r.id : null, productId: r ? r.main.id : null };
-    if (EMBED && window.parent !== window) window.parent.postMessage(msg, '*');
-    else window.open(editorUrl, '_blank', 'noopener');
+  // ---- estimate (견적서): the same table as the editor's 실시간 견적서 (furniture, finishes, prices) as a PDF,
+  // shown here with download and share. Inside the editor (?embed=1) the editor makes the PDF on request.
+  // A shared link carries it as ?quote=<time>/<file>.pdf: estimate-pdf-generator stores it on this host
+  // under /estimates/<projectId>/, and nothing outside that folder is accepted.
+  const QUOTE_DIR = `/estimates/${encodeURIComponent(pid)}/`;
+  const okQuote = p => typeof p === 'string' && /^\d+\/[^/?#\\]+\.pdf$/.test(p) && !p.includes('..');
+  let quotePath = okQuote(qs.get('quote')) ? qs.get('quote') : null;
+  const quoteUrl = () => location.origin + QUOTE_DIR + quotePath;
+  const viewerLink = (extra = {}) => {
+    const u = new URL(shareUrl);
+    if (quotePath) u.searchParams.set('quote', quotePath);
+    for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
+    return u.href;
+  };
+  if (!EMBED && !quotePath) { el('pvQuote').style.display = 'none'; el('pvFocusQuote').style.display = 'none'; }
+  const qBody = el('pvQuoteBody');
+  const qMsg = (text, spin) => {
+    const box = Object.assign(document.createElement('div'), { className: 'pv-qmsg' });
+    if (spin) box.appendChild(Object.assign(document.createElement('div'), { className: 'pv-spin' }));
+    box.append(text);   // text, not HTML: an error message can come from the editor
+    qBody.replaceChildren(box);
+  };
+  const qReady = on => { el('pvQuoteDl').setAttribute('aria-disabled', on ? 'false' : 'true'); el('pvQuoteShare').setAttribute('aria-disabled', on ? 'false' : 'true'); };
+  let asking = null, shownQuote = null, pdfjs = null;
+  function askEditor() {
+    return asking ||= new Promise((resolve, reject) => {
+      const done = (fn, v) => { clearTimeout(timer); removeEventListener('message', onMsg); asking = null; fn(v); };
+      const onMsg = e => {
+        if (e.source !== window.parent || e.data?.source !== 'scene-bake-host') return;
+        if (e.data.type === 'quote-error') return done(reject, new Error(e.data.message || '견적서를 만들지 못했습니다.'));
+        if (e.data.type !== 'quote') return;
+        let u = null;
+        try { u = new URL(e.data.permalink); } catch {}
+        const p = u && u.origin === location.origin && u.pathname.startsWith(QUOTE_DIR) ? u.pathname.slice(QUOTE_DIR.length) : null;
+        okQuote(p) ? done(resolve, p) : done(reject, new Error('견적서 주소가 올바르지 않습니다.'));
+      };
+      const timer = setTimeout(() => done(reject, new Error('견적서를 만드는 데 시간이 너무 걸립니다. 다시 눌러 주세요.')), 90000);
+      addEventListener('message', onMsg);
+      window.parent.postMessage({ source: 'scene-bake-viewer', type: 'estimate', projectId: pid }, '*');
+    });
   }
-  el('pvQuote').onclick = () => quote(active);
-  el('pvFocusQuote').onclick = () => quote(active);
+  async function renderPdf(url) {
+    if (!pdfjs) {
+      const base = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
+      pdfjs = await import(base + 'pdf.min.mjs');
+      // the worker comes from the CDN: a same-origin blob module imports it (a cross-origin worker URL is refused)
+      try {
+        pdfjs.GlobalWorkerOptions.workerPort = new Worker(URL.createObjectURL(
+          new Blob([`import "${base}pdf.worker.min.mjs";`], { type: 'text/javascript' })), { type: 'module' });
+      } catch { pdfjs.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs'; }
+    }
+    const doc = await pdfjs.getDocument({ url }).promise;
+    const width = Math.min(800, qBody.clientWidth - 16), dpr = Math.min(devicePixelRatio || 1, 2);
+    qBody.innerHTML = '';
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const vp = page.getViewport({ scale: width / page.getViewport({ scale: 1 }).width * dpr });
+      const c = Object.assign(document.createElement('canvas'), { width: Math.round(vp.width), height: Math.round(vp.height) });
+      qBody.appendChild(c);
+      await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+    }
+  }
+  async function openQuote() {
+    if (touring) setTour(false);
+    el('pvQuoteScrim').classList.add('show');
+    if (quotePath && shownQuote === quotePath) return;
+    qReady(false);
+    if (!quotePath) {
+      qMsg('견적서를 만들고 있어요', true);
+      try { quotePath = await askEditor(); } catch (e) { qMsg(e.message); return; }
+      el('pvUrl').value = viewerLink();
+    }
+    el('pvQuoteDl').href = quoteUrl();
+    qMsg('견적서를 불러오고 있어요', true);
+    try { await renderPdf(quoteUrl()); shownQuote = quotePath; } catch (e) { qMsg('견적서를 화면에 보여주지 못했습니다. 다운로드로 열어 주세요.'); }
+    qReady(true);
+  }
+  const closeQuote = () => el('pvQuoteScrim').classList.remove('show');
+  el('pvQuote').onclick = openQuote;
+  el('pvFocusQuote').onclick = openQuote;
+  el('pvQuoteX').onclick = closeQuote;
+  el('pvQuoteScrim').onclick = e => { if (e.target === el('pvQuoteScrim')) closeQuote(); };
+  el('pvQuoteShare').onclick = () => openShare(viewerLink({ open: 'quote' }), '견적서 공유', 'QR을 찍으면 견적서와 3D를 함께 볼 수 있어요.');
   if (EMBED) el('pvClose').onclick = () => window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*');
 
-  // ---- share: QR + link
-  el('pvUrl').value = shareUrl;
-  async function openShare() {
+  // ---- share: QR + link (the 3D view, or the estimate with the 3D view)
+  let shareLink = shareUrl;
+  async function openShare(url = viewerLink(), title = '공유하기', sub = '휴대폰 카메라로 QR을 찍으면 바로 열립니다.') {
+    shareLink = url;
+    el('pvShareTitle').textContent = title; el('pvShareSub').textContent = sub; el('pvUrl').value = url;
+    if (el('pvOpenNew')) el('pvOpenNew').href = url;
     el('pvScrim').classList.add('show');
     try {
       const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
-      await QR.toCanvas(el('pvQr'), shareUrl, { width: 192, margin: 1, color: { dark: '#1b1d22', light: '#f6f7f9' } });
-    } catch (e) { el('pvQr').replaceWith(Object.assign(document.createElement('div'), { textContent: 'QR을 만들지 못했습니다. 주소를 복사해 주세요.' })); }
+      await QR.toCanvas(el('pvQr'), url, { width: 192, margin: 1, color: { dark: '#1b1d22', light: '#f6f7f9' } });
+    } catch (e) { el('pvQr')?.replaceWith(Object.assign(document.createElement('div'), { textContent: 'QR을 만들지 못했습니다. 주소를 복사해 주세요.' })); }
   }
   const closeShare = () => el('pvScrim').classList.remove('show');
-  el('pvShare').onclick = openShare;
+  el('pvShare').onclick = () => {
+    openShare();
+    // inside the editor: put the estimate into the shared link too, so a phone that scans the QR gets 견적 보기
+    if (EMBED && !quotePath) askEditor().then(p => {
+      quotePath = p;
+      if (el('pvScrim').classList.contains('show') && el('pvShareTitle').textContent === '공유하기') openShare();
+    }, () => {});
+  };
   el('pvShareClose').onclick = closeShare;
   el('pvScrim').onclick = e => { if (e.target === el('pvScrim')) closeShare(); };
+  if (el('pvNative')) el('pvNative').onclick = () => navigator.share({ title: document.title, url: shareLink }).catch(() => {});
   el('pvCopy').onclick = async () => {
-    try { await navigator.clipboard.writeText(shareUrl); } catch { el('pvUrl').select(); document.execCommand('copy'); }
+    try { await navigator.clipboard.writeText(shareLink); } catch { el('pvUrl').select(); document.execCommand('copy'); }
     el('pvCopy').innerHTML = `${I.copy}복사됨`; setTimeout(() => { el('pvCopy').innerHTML = `${I.copy}복사`; }, 1600);
   };
   addEventListener('keydown', e => {
-    if (e.key === 'Escape') { if (el('pvScrim').classList.contains('show')) closeShare(); else if (EMBED) window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*'); }
+    if (e.key === 'Escape') {
+      if (el('pvScrim').classList.contains('show')) closeShare();
+      else if (el('pvQuoteScrim').classList.contains('show')) closeQuote();
+      else if (EMBED) window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*');
+    }
     if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
-  window.__present = { rooms, show, setTour, setDebug };
+  window.__present = { rooms, show, setTour, setDebug, openQuote };
   if (qs.get('cam') || qs.get('ab')) setTour(false); else run();   // QA / compare links keep a still camera
+  if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
 
 viewerReady = true;
