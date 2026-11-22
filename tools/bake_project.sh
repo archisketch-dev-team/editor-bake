@@ -95,7 +95,9 @@ if [ ! -f "$SCENE" ] || { [ "$ENV_NAME" = dev ] && [ ! -f "$PRODUCT_SOURCES" ]; 
     mkdir -p "$data_dir"
     (
       cd "$RENDER_REPO"
-      ENV=development DEPLOYMENT=dev DEBUG=true DATA_DIR="$data_dir" \
+      # ENABLE_CULLING=false: the render camera's view must not decide the furniture. A render shot keeps only
+      # what its camera sees (prod 1p-kTB62TB6DyX4-mV4jFA: 691 items -> 53 in view), a bake needs every room.
+      ENV=development DEPLOYMENT=dev DEBUG=true ENABLE_CULLING=false DATA_DIR="$data_dir" \
         API_HOST=https://dev-api.archisketch.com CDN_URL=https://dev-resources.archisketch.com \
         BUCKET_NAME=dev-archisketch-resources \
         BAKE_PRODUCT_LOD_SOURCES="$source_file" SCENE_BAKE_OUTPUT="$data_dir/space.blend" \
@@ -112,7 +114,7 @@ PY
 )
   [ -n "$data_dir" ] || { echo "DATA_DIR not found in $RENDER_REPO/common/setting/local.py" >&2; exit 1; }
   rm -f "$data_dir/space.blend"
-  RUN_BLENDER_VERSION=5.3.0 RUN_REPO_ROOT="$RENDER_REPO" DATA_DIR="$data_dir" BAKE_PRODUCT_LOD_SOURCES="$source_file" \
+  RUN_ENABLE_CULLING=0 RUN_BLENDER_VERSION=5.3.0 RUN_REPO_ROOT="$RENDER_REPO" DATA_DIR="$data_dir" BAKE_PRODUCT_LOD_SOURCES="$source_file" \
     "$RUNNER" "$UUID" "$PROJECT" "$ENV_NAME" > "$ROOT/runs/$NAME.scene.log" 2>&1
   fi
   [ -f "$data_dir/space.blend" ] || { echo "scene not created, see $ROOT/runs/$NAME.scene.log" >&2; exit 1; }
@@ -141,6 +143,9 @@ peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs
 eb_blender=$(sed -n 's/^EB_BLENDER=//p' "$BASE_ENV" | tail -1)
 "${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_info.py" -- "$RUN/web" \
   > "$ROOT/runs/$NAME.scene_info.log" 2>&1 || echo "scene_info failed (viewer without room tour)" >&2
+# CAD-style plan (web/plan.svg: walls cut at 1 m, doors, furniture, room area / size, dimensions). Optional too.
+"${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_plan.py" -- "$RUN/web" "$PROJECT" \
+  > "$ROOT/runs/$NAME.scene_plan.log" 2>&1 || echo "scene_plan failed (viewer without 도면)" >&2
 
 if [ "${BAKE_PUBLISH:-1}" = 0 ]; then
   printf '%s\t%s\t%s\t%s\tscene %ss\tbake %ss\tpeak %sGB\tlocal %s\n' "$(date -Is)" "$ENV_NAME" "$PROJECT" "$UUID" \

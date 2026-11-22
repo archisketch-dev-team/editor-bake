@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 WEB = Path(sys.argv[sys.argv.index('--') + 1])
 SCALE = 0.1                                   # scene units -> metres, as the web export
@@ -45,8 +45,14 @@ def kind(o, cls):
 
 
 def world_box(o):
-    pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
-    for c in o.children_recursive:
+    if o.instance_type == 'COLLECTION' and o.instance_collection:
+        # a repeated product: the render engine places it as a collection instance (same props as an item)
+        col = o.instance_collection
+        base = o.matrix_world @ Matrix.Translation(-col.instance_offset)
+        pts = [base @ c.matrix_world @ Vector(p) for c in col.all_objects if c.type == 'MESH' for p in c.bound_box]
+    else:
+        pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+    for c in (o.children_recursive if not pts or o.instance_type != 'COLLECTION' else []):
         if c.type == 'MESH':
             pts += [c.matrix_world @ Vector(p) for p in c.bound_box]
     lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
@@ -78,7 +84,10 @@ for o in bpy.data.objects:
                   'height': float(prop(r, 'height', 2600) or 2600) / 1000, 'lo': lo, 'hi': hi, 'items': []})
 
 items_root = bpy.data.objects.get('items')
-for o in (items_root.children if items_root else []):
+# the first placement of each product sits under 'items'; the others are collection instances
+instances = [o for o in bpy.context.scene.objects
+             if o.instance_type == 'COLLECTION' and o.instance_collection and not o.hide_render]
+for o in [*(items_root.children if items_root else []), *instances]:
     cls = str(prop(o, 'semanticClass')).lower()
     if not prop(o, 'id') or cls in SKIP:
         continue
@@ -86,7 +95,9 @@ for o in (items_root.children if items_root else []):
     c = (lo + hi) / 2
     front = (o.matrix_world.to_3x3() @ Vector((0, -1, 0)))   # products face their local -Y (sofa -> coffee table)
     front.z = 0
-    room = next((r for r in rooms if r['lo'].x <= c.x <= r['hi'].x and r['lo'].y <= c.y <= r['hi'].y), None)
+    # smallest room around it: an outer hall's box holds the rooms inside it too
+    room = min((r for r in rooms if r['lo'].x <= c.x <= r['hi'].x and r['lo'].y <= c.y <= r['hi'].y),
+               key=lambda r: (r['hi'].x - r['lo'].x) * (r['hi'].y - r['lo'].y), default=None)
     if room is None:
         continue
     room['items'].append({'id': prop(o, 'id'), 'name': prop(o, 'productName'), 'class': kind(o, cls),

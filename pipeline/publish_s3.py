@@ -99,6 +99,8 @@ lut_key = lut_hash.hexdigest()
 named.update({'index.html', 'bake_status.json', 'run_info.json'})
 if (web / 'scene_info.json').is_file():
     named.add('scene_info.json')     # rooms + main furniture for the viewer room tour (pipeline/scene_info.py)
+if (web / 'plan.svg').is_file():
+    named.add('plan.svg')            # CAD-style plan for the viewer 도면 tab (pipeline/scene_plan.py)
 for rel in sorted(named):
     p = web / rel
     if p.is_file() and wanted(rel):

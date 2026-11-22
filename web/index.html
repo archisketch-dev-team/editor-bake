@@ -1586,7 +1586,7 @@ await (async function presentation() {
   .pv-card { background:var(--glass); backdrop-filter:blur(18px) saturate(1.4); -webkit-backdrop-filter:blur(18px) saturate(1.4);
              border:1px solid rgba(255,255,255,.6); box-shadow:0 8px 28px rgba(20,22,30,.12); border-radius:16px; pointer-events:auto; }
   .pv-title { padding:10px 16px; display:flex; flex-direction:column; }
-  .pv-title b { font-size:20px; line-height:28px; font-weight:700; letter-spacing:-.2px; }
+  .pv-title b { font-size:20px; line-height:28px; font-weight:700; letter-spacing:-.2px; white-space:nowrap; }
   .pv-title span { font-size:14px; line-height:20px; color:var(--sub); }
   .pv-actions { margin-left:auto; display:flex; gap:8px; padding:8px; }
   .pv-btn { height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink);
@@ -1604,6 +1604,14 @@ await (async function presentation() {
   .pv-chip.on { background:var(--ink); color:#fff; }
   .pv-div { flex:none; width:1px; margin:6px 4px; background:rgba(27,29,34,.12); }
   .pv-labels { position:absolute; inset:0; pointer-events:none; z-index:4; opacity:0; transition:opacity .4s; }
+  .pv-cad { position:absolute; inset:0; z-index:4; background:#fff; overflow:hidden; touch-action:none; cursor:grab;
+            opacity:0; pointer-events:none; transition:opacity .35s; }
+  .pv-cad.show { opacity:1; pointer-events:auto; }
+  .pv-cad:active { cursor:grabbing; }
+  .pv-cad img { position:absolute; left:0; top:0; transform-origin:0 0; user-select:none; -webkit-user-drag:none; max-width:none; }
+  .pv-cadbar { position:absolute; right:16px; bottom:20px; display:flex; gap:8px; padding:6px; z-index:6; }
+  .pv-cadbar.hide { display:none; }
+  @media (max-width:640px) { .pv-cadbar { right:12px; bottom:calc(88px + env(safe-area-inset-bottom)); } }
   .pv-labels.show { opacity:1; }
   .pv-label { position:absolute; left:0; top:0; padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.9);
               box-shadow:0 2px 8px rgba(20,22,30,.12); font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; }
@@ -1636,6 +1644,8 @@ await (async function presentation() {
   .pv-qfoot { display:flex; gap:8px; justify-content:flex-end; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
   /* touch screens: 44 px targets */
   @media (pointer:coarse) { .pv-btn, .pv-chip { height:44px; font-size:15px; } .pv-btn svg { width:20px; height:20px; } }
+  /* narrow phones with the close button (in the editor modal): the buttons need the whole row */
+  @media (max-width:420px) { .pv.embed .pv-title { display:none; } }
   @media (max-width:640px) {
     .pv-bar { left:12px; right:12px; top:calc(12px + env(safe-area-inset-top)); gap:8px; }
     .pv-title { padding:8px 12px; } .pv-title b { font-size:17px; line-height:24px; } .pv-title span { display:none; }
@@ -1663,8 +1673,9 @@ await (async function presentation() {
     quote: icon('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>'),
     close: icon('<path d="M18 6L6 18M6 6l12 12"/>'), copy: icon('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
     down: icon('<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>'),
+    fit: icon('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   };
-  const root = document.createElement('div'); root.className = 'pv';
+  const root = document.createElement('div'); root.className = EMBED ? 'pv embed' : 'pv';
   root.innerHTML = `
     <div class="pv-bar">
       <div class="pv-card pv-title"><b>고품질 3D</b><span>${rooms.length ? `공간 ${rooms.length}곳 · 드래그로 둘러보세요` : '드래그로 둘러보세요'}</span></div>
@@ -1676,6 +1687,10 @@ await (async function presentation() {
       </div>
     </div>
     <div class="pv-labels" id="pvLabels"></div>
+    <div class="pv-cad" id="pvCad" aria-label="도면"><img id="pvCadImg" alt="도면" draggable="false"></div>
+    <div class="pv-card pv-cadbar hide" id="pvCadBar">
+      <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
+      <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
     <div class="pv-card pv-dock" id="pvDock"></div>
     <div class="pv-card pv-focus" id="pvFocus"><small id="pvFocusCat"></small><p id="pvFocusName"></p>
       <button class="pv-btn primary" id="pvFocusQuote">${I.quote}견적 보기</button></div>
@@ -1789,6 +1804,7 @@ await (async function presentation() {
     active = r;
     root.querySelectorAll('.pv-chip[data-id]').forEach(b => b.classList.toggle('on', b.dataset.id === (r ? r.id : '')));
     const f = el('pvFocus');
+    if (cad.on) { cad.fit(r); return; }
     if (mode === 'plan') {
       const p = planPose(r ? V(r.min) : flat.min, r ? V(r.max) : flat.max, r ? 1.25 : 1.16);
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();   // planClip() again on arrival
@@ -1837,7 +1853,6 @@ await (async function presentation() {
   function setPlan(on) {
     if ((mode === 'plan') === on) return;
     setTour(false); sway = null;
-    root.querySelectorAll('.pv-chip[data-view]').forEach(b => b.classList.toggle('on', (b.dataset.view === 'plan') === on));
     el('pvFocus').classList.remove('show');
     if (on) {
       mode = 'plan';
@@ -1886,10 +1901,84 @@ await (async function presentation() {
     const b = document.createElement('button'); b.className = 'pv-chip'; b.textContent = label; b.onclick = onclick;
     Object.assign(b.dataset, data); dock.appendChild(b); return b;
   };
-  chip('3D', () => setPlan(false), { view: '3d' }).classList.add('on');
-  chip('평면', () => setPlan(true), { view: 'plan' });
+  // ---- 도면 (CAD): web/plan.svg from pipeline/scene_plan.py (walls cut at 1 m, doors, furniture, area, size,
+  // dimensions; 1 unit = 1 mm, x = viewer X, y = viewer Z). Drag pans, wheel / pinch zooms, room chips zoom in.
+  // a wide plan on a tall phone screen (or the other way) is turned 90° so it fills the screen
+  const cad = { on: false, s: 1, x: 0, y: 0, rot: 0, vb: null };
+  const cadBox = el('pvCad'), cadImg = el('pvCadImg');
+  const cadApply = () => { cadImg.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
+  cad.fit = r => {
+    if (!cad.vb) return;
+    const [vx, vy, vw, vh] = cad.vb;
+    const box = r ? [r.min[0] * 1000, r.min[2] * 1000, (r.max[0] - r.min[0]) * 1000, (r.max[2] - r.min[2]) * 1000] : [vx, vy, vw, vh];
+    const W = cadBox.clientWidth, H = cadBox.clientHeight, top = 84, bottom = W < 640 ? 170 : 88;   // clear of the bars
+    const Hv = H - top - bottom;
+    cad.rot = (W < Hv) !== (vw < vh) ? 90 : 0;
+    const [bw, bh] = cad.rot ? [box[3], box[2]] : [box[2], box[3]];                    // on screen
+    const k = Math.min(W / (bw * 1.1), Hv / (bh * 1.1));                               // screen px per mm
+    cad.s = k * vw / cadImg.naturalWidth;                                              // image px -> screen px
+    const cx = box[0] + box[2] / 2 - vx, cy = box[1] + box[3] / 2 - vy;               // box centre in the image (mm)
+    // rotate(90deg) sends (x, y) to (-y, x)
+    cad.x = W / 2 - (cad.rot ? -cy : cx) * k;
+    cad.y = top + Hv / 2 - (cad.rot ? cx : cy) * k;
+    cadImg.style.transition = 'transform .5s cubic-bezier(.2,.7,.2,1)'; cadApply();
+    setTimeout(() => { cadImg.style.transition = ''; }, 520);
+  };
+  function setView(view) {
+    root.querySelectorAll('.pv-chip[data-view]').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+    const toCad = view === 'cad';
+    if (toCad !== cad.on) {
+      cad.on = toCad;
+      cadBox.classList.toggle('show', toCad); el('pvCadBar').classList.toggle('hide', !toCad);
+      if (toCad) {
+        setTour(false); el('pvFocus').classList.remove('show'); el('pvLabels').classList.remove('show');
+        const hint = el('pvHint');
+        hint.textContent = matchMedia('(pointer:coarse)').matches ? '드래그로 이동 · 두 손가락으로 확대' : '드래그로 이동 · 휠로 확대';
+        hint.style.opacity = '1'; clearTimeout(hint._t); hint._t = setTimeout(() => { hint.style.opacity = '0'; }, 3000);
+        cad.fit(active);
+      }
+      else if (mode === 'plan') el('pvLabels').classList.add('show');
+    }
+    if (!toCad) setPlan(view === 'plan');
+  }
+  fetch('plan.svg').then(r => (r.ok ? r.text() : null)).then(text => {
+    const m = text && text.match(/viewBox="([-\d. ]+)"/);
+    if (!m) return;
+    cad.vb = m[1].trim().split(/\s+/).map(Number);
+    cadImg.onload = () => { if (cad.on) cad.fit(active); };
+    cadImg.src = 'plan.svg';
+    el('pvCadDl').href = 'plan.svg';
+    const b = chip('도면', () => setView('cad'), { view: 'cad' });
+    dock.insertBefore(b, el('pvDiv') || null);
+  }).catch(() => {});
+  // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
+  const touches = new Map();
+  let pinch = null;
+  cadBox.addEventListener('pointerdown', e => { cadBox.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); });
+  cadBox.addEventListener('pointermove', e => {
+    const prev = touches.get(e.pointerId); if (!prev) return;
+    touches.set(e.pointerId, [e.clientX, e.clientY]);
+    if (touches.size === 1) { cad.x += e.clientX - prev[0]; cad.y += e.clientY - prev[1]; cadApply(); return; }
+    const [a, b] = [...touches.values()];
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]), cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2;
+    if (pinch) zoomAt(cx, cy, d / pinch.d, cx - pinch.cx, cy - pinch.cy);
+    pinch = { d, cx, cy };
+  });
+  const lift = e => { touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
+  cadBox.addEventListener('pointerup', lift); cadBox.addEventListener('pointercancel', lift);
+  function zoomAt(px, py, f, dx = 0, dy = 0) {
+    const r = cadBox.getBoundingClientRect(), x = px - r.left, y = py - r.top;
+    const s = Math.min(Math.max(cad.s * f, 0.02), 40); f = s / cad.s;
+    cad.x = x - (x - cad.x) * f + dx; cad.y = y - (y - cad.y) * f + dy; cad.s = s; cadApply();
+  }
+  cadBox.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+  addEventListener('resize', () => { if (cad.on) cad.fit(active); });
+  el('pvCadFit').onclick = () => cad.fit(null);
+
+  chip('3D', () => setView('3d'), { view: '3d' }).classList.add('on');
+  chip('평면', () => setView('plan'), { view: 'plan' });
   if (rooms.length) {
-    dock.appendChild(Object.assign(document.createElement('span'), { className: 'pv-div' }));
+    dock.appendChild(Object.assign(document.createElement('span'), { className: 'pv-div', id: 'pvDiv' }));
     chip('전체', () => show(null), { id: '' }).classList.add('on');
     rooms.forEach(r => chip(r.name, () => show(r), { id: r.id }));
   }
@@ -2024,7 +2113,7 @@ await (async function presentation() {
     }
     if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
-  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan };
+  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView };
   if (qs.get('cam') || qs.get('ab')) setTour(false); else run();   // QA / compare links keep a still camera
   if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
