@@ -483,4 +483,5 @@ info = {'optimizations': opt, 'baked_ready_s': h.get('baked_ready'), 'optimized_
 json.dump(info, open(os.path.join(web, 'run_info.json'), 'w'), ensure_ascii=False, indent=1)
 PY
 echo "$(date -Is) PIPELINE DONE $FROM..$TO" | tee -a "$EB_LOG_DIR/pipeline.log"
-column -t "$EB_LOG_DIR/steps.tsv" | tail -50
+# column(1) is not in the render image (util-linux bsdextrautils): print the steps without it there.
+if command -v column >/dev/null; then column -t "$EB_LOG_DIR/steps.tsv" | tail -50; else tail -50 "$EB_LOG_DIR/steps.tsv"; fi
