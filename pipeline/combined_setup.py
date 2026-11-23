@@ -8,8 +8,11 @@ With bake_dir the bake also runs and the image is saved there as <object>_combin
 (the saved blend stays unbaked).
 """
 import json, os, sys, time
+from pathlib import Path
 import bpy
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gpu_wait
 
 T_START = time.perf_counter()
 
@@ -60,66 +63,77 @@ if os.environ.get('LM_NO_SOLVER') == '1':
                 n_off += 1
     print('SOLVER_OFF', n_off, flush=True)
 
-# UDIM tiles that the SimpleBake UV actually uses: the page of every face centre, plus every page
-# a UV corner lies clearly inside. A corner a hair outside its page edge (v = -0.0001 next to a
-# bottom-row page, prod office 2026-11-23) named page 996, which is no UDIM page: Blender made no
-# tile for it and the bake stopped on the missing file.
-uv = np.empty(len(me.loops) * 2, dtype=np.float32)
-me.uv_layers[UV].data.foreach_get('uv', uv)
-uv = uv.reshape(-1, 2)
-_EPS = 1e-3
+def atlas_tiles(mesh):
+    """Face centres and corners clearly inside a page. Ignore roundoff across an atlas edge."""
+    uv = np.empty(len(mesh.loops) * 2, np.float32)
+    mesh.uv_layers[UV].data.foreach_get('uv', uv)
+    uv = uv.reshape(-1, 2)
+    starts = np.empty(len(mesh.polygons), np.int32)
+    counts = np.empty_like(starts)
+    mesh.polygons.foreach_get('loop_start', starts)
+    mesh.polygons.foreach_get('loop_total', counts)
+    found = set()
+    outside = 0
+    # Work in face ranges: never build per-corner Python integers or a scene-sized floor array.
+    for first in range(0, len(starts), 131072):
+        face_starts = starts[first:first + 131072]
+        count = counts[first:first + 131072]
+        corners = uv[face_starts[0]:face_starts[-1] + count[-1]]
+        centres = np.add.reduceat(corners, face_starts - face_starts[0], axis=0) / count[:, None]
+        for coords, interior_only in ((centres, False), (corners, True)):
+            cell = np.floor(coords)
+            ok = (cell[:, 0] >= 0) & (cell[:, 0] < 10) & (cell[:, 1] >= 0)
+            if interior_only:
+                frac = coords - cell
+                ok &= ((frac > 1e-3) & (frac < 1 - 1e-3)).all(axis=1)
+            else:
+                outside += np.count_nonzero(~ok)
+            cells = cell[ok]
+            found.update(np.unique(1001 + cells[:, 0] + 10 * cells[:, 1]).astype(int).tolist())
+    if outside:
+        print('UV_OUTSIDE_ATLAS faces', outside, flush=True)
+    return sorted(found)
 
-
-def _page(u, v):
-    fu, fv = np.floor(u), np.floor(v)
-    ok = (fu >= 0) & (fu < 10) & (fv >= 0)
-    return (1001 + fu + 10 * fv).astype(int), ok
-
-
-_ls = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_start', _ls)
-_lt = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', _lt)
-_ft, _fok = _page(np.add.reduceat(uv[:, 0], _ls) / _lt, np.add.reduceat(uv[:, 1], _ls) / _lt)
-_lp, _lok = _page(uv[:, 0], uv[:, 1])
-_fr = uv - np.floor(uv)
-_lok &= ((_fr > _EPS) & (_fr < 1 - _EPS)).all(1)
-tiles = sorted(set(_ft[_fok].tolist()) | set(_lp[_lok].tolist()))
-_out = int((~_fok).sum())
-if _out:
-    print('UV_OUTSIDE_ATLAS faces', _out, flush=True)
-# LM_TILES=1001,1004: bake only these atlas pages (one worker / GPU per page group). The whole
-# scene stays loaded, so every page still gets the shadows of all space and furniture; faces
-# whose UV lies on another page have no image tile here and are not baked by this worker.
-if os.environ.get('LM_TILES'):
-    want_tiles = {int(t) for t in os.environ['LM_TILES'].split(',')}
-    if not want_tiles <= set(tiles):
-        raise SystemExit(f'LM_TILES {sorted(want_tiles)} not all in the atlas pages {tiles}')
-    tiles = [t for t in tiles if t in want_tiles]
 
 img_name = f'{obj_name}_combined'
 old = bpy.data.images.get(img_name)
+requested = os.environ.get('LM_TILES', '').split()
+# Only the pipeline's saved setup has this marker. Older or user-provided blends scan the UV.
+if requested and os.environ.get('LM_PAGE_CHECKPOINT') and old and old.get('atlas_uv') == UV:
+    atlas = sorted(tile.number for tile in old.tiles)
+else:
+    atlas = atlas_tiles(me)
+groups = [sorted({int(t) for t in group.split(',')}) for group in requested] or [atlas]
+if not all(group and set(group).issubset(atlas) for group in groups):
+    raise ValueError(f'LM_TILES {requested} outside atlas {atlas}')
+if len(groups) > 1 and (not bake_dir or os.environ.get('LM_NO_SAVE') != '1'
+                        or os.environ.get('LM_ALPHA_SHEET') != '0' or os.environ.get('LM_ORIENT') == '1'
+                        or os.environ.get('LM_SKIP_COMBINED') == '1'):
+    raise ValueError('Multiple tile groups require a prepared page worker')
+tiles = groups[0]
 if old:
     bpy.data.images.remove(old)
-# Page split setup run (LM_SKIP_COMBINED=1): it only orients, bakes the alpha sheet and saves the
-# setup blend; every page worker removes this image and makes its own pages at tile_px. Blank
-# full-size pages here cost 4.2 GB (21 x 4096 float) plus 5.9 GB more when packed (prod office,
-# 2026-11-23, 16 GB before the probe), and each later stage that opens the setup blend loads them
-# again. A small placeholder keeps the same image, tiles and nodes in the blend.
-img_px = 64 if os.environ.get('LM_SKIP_COMBINED') == '1' else tile_px
-# Coverage: the bake image has an alpha channel cleared to 0. Cycles writes alpha 1 on every
-# texel it bakes (margin included), so combined_post can tell an unwritten texel (alpha 0)
-# from a written black one (alpha 1, RGB 0: a real deep shadow). RGB > 0 used to be the test.
-img = bpy.data.images.new(img_name, img_px, img_px, alpha=True, float_buffer=True, tiled=True)
-img.tiles[0].number = tiles[0]
-for t in tiles[1:]:
-    img.tiles.new(tile_number=t)
-for t in img.tiles:  # new UDIM tiles have no pixel buffer until filled
-    img.tiles.active = t
-    with bpy.context.temp_override(edit_image=img):
-        bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=img_px, height=img_px, float=True, alpha=True)
-img.file_format = 'OPEN_EXR'
+
+
+def target_image(numbers, size):
+    # Coverage alpha is zero until Cycles writes the texel (including the bake margin).
+    image = bpy.data.images.new(img_name, size, size, alpha=True, float_buffer=True, tiled=True)
+    image.tiles[0].number = numbers[0]
+    for number in numbers[1:]:
+        image.tiles.new(tile_number=number)
+    for tile in image.tiles:
+        image.tiles.active = tile
+        with bpy.context.temp_override(edit_image=image):
+            bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=size, height=size, float=True, alpha=True)
+    image.file_format = 'OPEN_EXR'
+    return image
+
+
+setup_only = os.environ.get('LM_SKIP_COMBINED') == '1'
+img = target_image(tiles, 64 if setup_only else tile_px)
+if setup_only and not requested:
+    img['atlas_uv'] = UV
 print('MEM', 'combined_image', len(tiles), json.dumps(_rss_gb()), flush=True)
-# Pack the blank UDIMs only when a setup blend will be saved. Page workers
-# already have initialized buffers and write their baked EXRs directly.
 if os.environ.get('LM_NO_SAVE') != '1':
     blank_dir = os.path.join(os.path.dirname(os.path.abspath(dst)), 'bake_blank')
     os.makedirs(blank_dir, exist_ok=True)
@@ -248,6 +262,7 @@ def use_gpu():
         for i, d in enumerate(devs):
             d.use = i in sel
         used = [d.name for d in devs if d.use]
+        _DEVICE['ids'] = [d.id for d in devs if d.use]
         if not used:
             raise SystemExit(f'DEVICE error: LM_GPU_IDS={ids} selects none of {[d.name for d in devs]}')
         scene.cycles.device = 'GPU'
@@ -263,7 +278,9 @@ def use_gpu():
 
 
 def bake_device_line(label):
-    """The device state Cycles will read, right before a bake call."""
+    """The device state Cycles will read, right before a bake call. Waits while another job keeps the GPU busy."""
+    if _DEVICE.get('type', 'CPU') != 'CPU':
+        gpu_wait.wait_idle(_DEVICE.get('ids', []), label)
     prefs = bpy.context.preferences.addons['cycles'].preferences
     print('BAKE_DEVICE', label, json.dumps({
         'scene_device': scene.cycles.device, 'compute_device_type': prefs.compute_device_type,
@@ -341,6 +358,87 @@ def web_alpha_unresolved(materials):
     return bad
 
 
+B_ROWS = 3
+
+
+def add_back_faces(obj):
+    me = obj.data
+    # Both sides in ONE bake: a flipped copy of the mesh, FLIP_GAP behind the surface,
+    # its UV moved B_ROWS UDIM rows up (furn_lm.add_flipped_copy). The post step keeps
+    # the lit side per texel. Only for the bake; the saved blend above stays one-sided.
+    # 'sheet': only the open-sheet regions orient_probe marked (curtains, shades).
+    FLIP_GAP = 0.002
+    dme = me.copy()
+    if os.environ.get('LM_TWO_SIDED') == 'sheet':
+        import bmesh
+        sh = np.zeros(len(dme.polygons), bool)
+        dme.attributes['lm_sheet'].data.foreach_get('value', sh)
+        bm = bmesh.new(); bm.from_mesh(dme); bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.flatnonzero(~sh)], context='FACES')
+        bm.to_mesh(dme); bm.free()
+    dme.flip_normals()
+    dme.update()
+    co = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('co', co)
+    vn = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('normal', vn)
+    dme.vertices.foreach_set('co', co + vn * FLIP_GAP)
+    duv = np.empty(len(dme.loops) * 2, np.float32); dme.uv_layers[UV].data.foreach_get('uv', duv)
+    duv[1::2] += B_ROWS
+    dme.uv_layers[UV].data.foreach_set('uv', duv)
+    dme.update()
+    dup = bpy.data.objects.new(obj.name + '_B', dme)
+    dup.matrix_world = obj.matrix_world
+    for col in obj.users_collection:
+        col.objects.link(dup)
+    for o in scene.objects:
+        o.select_set(False)
+    dup.select_set(True)
+    obj.select_set(True)
+    vl.objects.active = obj
+    bpy.ops.object.join()
+    me = obj.data
+    me.uv_layers.active = me.uv_layers[UV]
+
+
+def bake_group(img, replace_files):
+    bake_device_line('combined')
+    t0 = phase_begin('combined_bake')
+    bpy.ops.object.bake(type='COMBINED')
+    sec = time.perf_counter() - t0
+    phase_end('combined_bake', t0)
+    t1 = phase_begin('exr_save')
+    os.makedirs(bake_dir, exist_ok=True)
+    img.filepath_raw = os.path.join(bake_dir, f'{img_name}.<UDIM>.exr')
+    if replace_files:
+        # An invalidated EXR can still be hard-linked to another run.
+        for tile in img.tiles:
+            Path(img.filepath_raw.replace('<UDIM>', str(tile.number))).unlink(missing_ok=True)
+    img.save()
+    phase_end('exr_save', t1)
+    stats = []
+    t2 = phase_begin('readback_stats')
+    defer_readback = os.environ.get('LM_DEFER_READBACK') == '1'
+    for t in img.tiles:
+        p = img.filepath_raw.replace('<UDIM>', str(t.number))
+        if os.path.getsize(p) <= 0:
+            raise RuntimeError(f'Missing pixel data in baked EXR: {p}')
+        if not defer_readback:
+            chk = bpy.data.images.load(p)
+            px = np.empty(len(chk.pixels), dtype=np.float32)
+            chk.pixels.foreach_get(px)
+            px = px.reshape(-1, 4)
+            rgb = px[:, :3]
+            lit = px[:, 3] > 0
+            black = lit & (rgb.max(axis=1) <= 0)
+            stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4),
+                          int(black.sum())))
+            bpy.data.images.remove(chk)
+    phase_end('readback_stats', t2)
+    if defer_readback:
+        print('BAKED', obj_name, f'{sec:.1f}s', 'tiles', [t.number for t in img.tiles], '(pixel stats in post)', flush=True)
+    else:
+        print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, written, mean, written_black_texels)', stats, flush=True)
+
+
 if bake_dir:
     use_gpu()
     # LM_ALPHA_SHEET: 'auto' (default) bakes the opacity sheet only when a material's opacity
@@ -412,78 +510,30 @@ if bake_dir:
         # the page workers (LM_TILES, LM_NO_SAVE) bake the Combined pages from that blend
         print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)
         raise SystemExit(0)
-    if os.environ.get('LM_TWO_SIDED') in ('1', 'sheet'):
-        # Both sides in ONE bake: a flipped copy of the mesh, FLIP_GAP behind the surface,
-        # its UV moved B_ROWS UDIM rows up (furn_lm.add_flipped_copy). The post step keeps
-        # the lit side per texel. Only for the bake; the saved blend above stays one-sided.
-        # 'sheet': only the open-sheet regions orient_probe marked (curtains, shades).
-        FLIP_GAP, B_ROWS = 0.002, 3
-        dme = me.copy()
-        if os.environ.get('LM_TWO_SIDED') == 'sheet':
-            import bmesh
-            sh = np.zeros(len(dme.polygons), bool)
-            dme.attributes['lm_sheet'].data.foreach_get('value', sh)
-            bm = bmesh.new(); bm.from_mesh(dme); bm.faces.ensure_lookup_table()
-            bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.flatnonzero(~sh)], context='FACES')
-            bm.to_mesh(dme); bm.free()
-        dme.flip_normals()
-        dme.update()
-        co = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('co', co)
-        vn = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('normal', vn)
-        dme.vertices.foreach_set('co', co + vn * FLIP_GAP)
-        duv = np.empty(len(dme.loops) * 2, np.float32); dme.uv_layers[UV].data.foreach_get('uv', duv)
-        duv[1::2] += B_ROWS
-        dme.uv_layers[UV].data.foreach_set('uv', duv)
-        dme.update()
-        dup = bpy.data.objects.new(obj.name + '_B', dme)
-        dup.matrix_world = obj.matrix_world
-        for col in obj.users_collection:
-            col.objects.link(dup)
-        for o in scene.objects:
-            o.select_set(False)
-        dup.select_set(True)
-        obj.select_set(True)
-        vl.objects.active = obj
-        bpy.ops.object.join()
-        me = obj.data
-        me.uv_layers.active = me.uv_layers[UV]
-        for t in tiles:
-            nt = img.tiles.new(tile_number=t + 10 * B_ROWS)
-            img.tiles.active = nt
-            with bpy.context.temp_override(edit_image=img):
-                bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
-        print('TWO_SIDED faces', len(me.polygons), 'tiles', len(img.tiles), flush=True)
-    bake_device_line('combined')
-    t0 = phase_begin('combined_bake')
-    bpy.ops.object.bake(type='COMBINED')
-    sec = time.perf_counter() - t0
-    phase_end('combined_bake', t0)
-    t1 = phase_begin('exr_save')
-    os.makedirs(bake_dir, exist_ok=True)
-    img.filepath_raw = os.path.join(bake_dir, f'{img_name}.<UDIM>.exr')
-    img.save()
-    phase_end('exr_save', t1)
-    stats = []
-    t2 = phase_begin('readback_stats')
-    defer_readback = os.environ.get('LM_DEFER_READBACK') == '1'
-    for t in img.tiles:
-        p = img.filepath_raw.replace('<UDIM>', str(t.number))
-        if os.path.getsize(p) <= 0:
-            raise RuntimeError(f'Missing pixel data in baked EXR: {p}')
-        if not defer_readback:
-            chk = bpy.data.images.load(p)
-            px = np.empty(len(chk.pixels), dtype=np.float32)
-            chk.pixels.foreach_get(px)
-            px = px.reshape(-1, 4)
-            rgb = px[:, :3]
-            lit = px[:, 3] > 0
-            black = lit & (rgb.max(axis=1) <= 0)
-            stats.append((t.number, round(float(lit.mean()), 3), round(float(rgb[lit].mean()) if lit.any() else 0.0, 4),
-                          int(black.sum())))
-            bpy.data.images.remove(chk)
-    phase_end('readback_stats', t2)
-    if defer_readback:
-        print('BAKED', obj_name, f'{sec:.1f}s', 'tiles', [t.number for t in img.tiles], '(pixel stats in post)', flush=True)
-    else:
-        print('BAKED', obj_name, f'{sec:.1f}s', 'tiles (number, written, mean, written_black_texels)', stats, flush=True)
+    two_sided = os.environ.get('LM_TWO_SIDED') in ('1', 'sheet')
+    if two_sided:
+        add_back_faces(obj)
+    checkpoint_dir = os.environ.get('LM_PAGE_CHECKPOINT')
+    if checkpoint_dir:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import page_checkpoint
+    for index, group in enumerate(groups):
+        back = [t + 10 * B_ROWS for t in group] if two_sided else []
+        if index:
+            # Drop the previous buffers before allocating the next 4K pages.
+            bpy.data.images.remove(img)
+            img = target_image(group + back, tile_px)
+            for material in mats:
+                material.node_tree.nodes['BAKE_TARGET'].image = img
+        else:
+            for number in back:
+                tile = img.tiles.new(tile_number=number)
+                img.tiles.active = tile
+                with bpy.context.temp_override(edit_image=img):
+                    bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
+        print('BAKE_GROUP', group, 'faces', len(obj.data.polygons), flush=True)
+        bake_group(img, replace_files=bool(checkpoint_dir))
+        if checkpoint_dir:
+            marker, files = page_checkpoint.group_files(Path(checkpoint_dir), Path(src), Path(bake_dir), group)
+            page_checkpoint.save(marker, os.environ['LM_PAGE_KEY'], files)
 print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)

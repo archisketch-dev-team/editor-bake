@@ -30,6 +30,9 @@ SW="$R/space"; SOUT="$R/space_out"; FW="$R/furn"; FOUT="$R/furn_out"; P="$R/preb
 RAW="$R/bake/raw"; POST="$R/bake/post"; DN="$R/bake/dn"; PNG="$R/bake/png"; WEB="$R/web"; QAD="$R/qa"
 export EB_LOG_DIR="$R/logs"
 mkdir -p "$SW" "$SOUT" "$FW" "$FOUT" "$P" "$RAW" "$POST" "$DN" "$PNG" "$WEB" "$QAD" "$EB_LOG_DIR"
+# A second writer could otherwise erase or replace a page between baking it and recording it.
+exec 9>"$R/.pipeline.lock"
+flock -n 9 || { echo "A pipeline is already writing $R" >&2; exit 1; }
 check_tools
 if [ $FRESH = 1 ]; then
   EB_MODEL_CACHE="$R/model_cache_test"
@@ -248,22 +251,26 @@ bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]  
   local tag="$1" in="$2" out="$3" obj="$4" spp="$5"; shift 5
   local mlog="$EB_LOG_DIR/bake_$tag.gpu.csv" blog="$EB_LOG_DIR/bake_$tag.blender.log" rc=0 defer_readback=0
   if want post; then defer_readback=1; fi
-  "$EB_REPO/lib/gpu_monitor.sh" "$mlog" &
+  "$EB_REPO/lib/gpu_monitor.sh" "$mlog" 9>&- &
   local mp=$!
   env LM_SAMPLES="$spp" LM_NO_SOLVER=1 LM_DEFER_READBACK="$defer_readback" "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
     --python "$EB_PIPE/combined_setup.py" -- "$in" "$out" "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
   kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
-  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|TWO_SIDED|ALPHA_SHEET|LIGHT_PATHS|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
+  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|BAKE_GROUP|TWO_SIDED|ALPHA_SHEET|LIGHT_PATHS|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
   if [ $rc -ne 0 ]; then tail -30 "$blog"; return $rc; fi
   python3 "$EB_QA/bake_timing.py" "$blog" "$mlog" "$QAD/bake_timing_$tag.json"
 }
 # Page split (EB_PAGE_GROUPS="1001,1004 1002,1003", off by default: production has one GPU):
-# one setup run (orient probe, setup blend, alpha sheet), then one worker per page group on
-# the saved setup blend. Worker k gets GPU EB_GPU_IDS[k mod n]; EB_PAGE_PARALLEL=1 starts
-# them together (one GPU each), else in turn.
+# One setup prepares orientation and opacity. A serial GPU reuses the same geometry across
+# successive groups; multi-GPU jobs keep the per-group GPU assignment.
 bake_pages() {
   local spp="$1" in="$P/furniture_prebake_in.blend" setup="$P/furniture_prebake_combined.blend" k=0 pids=() rc=0
-  bake_obj furniture_setup "$in" "$setup" Furniture_High "$spp" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE" || return $?
+  if [ "${EB_STAGE_CACHE:-1}" != 1 ] || ! page_state check-setup; then
+    rm -f "$PAGE_STATE/setup.json" "$RAW"/Furniture_High_combined.*.exr "$RAW"/Furniture_High_alpha.*.png || return $?
+    bake_obj furniture_setup "$in" "$setup" Furniture_High "$spp" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE" || return $?
+    page_state save-setup || return $?
+  fi
+  local -a gpus
   IFS=',' read -ra gpus <<< "${EB_GPU_IDS:-0}"
   local groups="$EB_PAGE_GROUPS"
   if [[ "$groups" == auto:* ]]; then   # auto:N = the atlas pages of this scene, N per worker (any floorplan)
@@ -281,23 +288,47 @@ PY
 ) || return $?
     echo "$(date -Is) page groups: $groups" | tee -a "$EB_LOG_DIR/pipeline.log"
   fi
-  for grp in $groups; do
+  local -a page_groups
+  read -ra page_groups <<< "${groups//$'\n'/ }"
+  (( ${#page_groups[@]} )) || { echo 'Empty furniture page list' >&2; return 1; }
+  local remaining
+  remaining=$(page_state pending "${page_groups[@]}") || return $?
+  echo "Furniture page groups to bake: ${remaining:-none}"
+  local batch_size=1
+  # Reuse the loaded scene and the flipped mesh. Each bake call still holds one group of tiles.
+  # Periodically exit Blender to bound its allocator's high-water mark on large floorplans.
+  if [ "${EB_PAGE_PARALLEL:-0}" = 0 ] && [ "${#gpus[@]}" = 1 ]; then batch_size=4; fi
+  while (( k < ${#page_groups[@]} )); do
+    local span=("${page_groups[@]:k:batch_size}") batch=() group
+    for group in "${span[@]}"; do
+      [[ " $remaining " == *" $group "* ]] && batch+=("$group")
+    done
+    if (( ! ${#batch[@]} )); then k=$((k + ${#span[@]})); continue; fi
     local gid="${gpus[$((k % ${#gpus[@]}))]}"
-    mkdir -p "$P/pages/w$k"
+    mkdir -p "$P/pages/w$k" || return $?
+    local args=("furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp"
+      LM_PAGE_CHECKPOINT="$PAGE_STATE" LM_PAGE_KEY="$K_BF" LM_TILES="${batch[*]}" LM_NO_SAVE=1
+      LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid")
     if [ "${EB_PAGE_PARALLEL:-0}" = 1 ]; then
-      bake_obj "furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp" \
-        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" & pids+=($!)
+      bake_obj "${args[@]}" & pids+=($!)
     else
-      bake_obj "furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp" \
-        LM_TILES="$grp" LM_NO_SAVE=1 LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" || return $?
+      bake_obj "${args[@]}" || return $?
     fi
-    k=$((k + 1))
+    k=$((k + ${#span[@]}))
   done
   for p in "${pids[@]}"; do wait "$p" || rc=$?; done
-  return $rc
+  (( rc == 0 )) || return "$rc"
+  page_state save-complete "${page_groups[@]}"
+}
+PAGE_STATE="$SK/furniture_pages"
+page_state() {
+  python3 "$EB_PIPE/page_checkpoint.py" "$1" "$PAGE_STATE" "$K_BF" "$P/furniture_prebake_nf.blend" \
+    "$P/furniture_prebake_combined.blend" "$RAW" "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${@:2}"
 }
 K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$LM_LIGHT_PATHS")
-K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT")
+K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py page_checkpoint.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT" \
+  "$EB_BLENDER" "${LM_PROBE_LIGHT_PATHS:-scene}" "${LM_PROBE_BACK_FACES:-2000000}" "${LM_ALPHA_TILES_PER_BAKE:-2}" \
+  "${EB_PAGE_HEAVY_FACES:-3000000}" "${EB_GPU_IDS:-0}")
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1
@@ -305,9 +336,11 @@ is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and it
 }
 # Both bakes cached (identical scene): keep the status the last run reached instead of going back to baking.
 BAKES_CACHED=0
+furniture_complete=1
+if [ -n "${EB_PAGE_GROUPS:-}" ] && ! page_state check-complete; then furniture_complete=0; fi
 is_cached bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr" \
   && is_cached bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend" \
-  && BAKES_CACHED=1
+  && [ "$furniture_complete" = 1 ] && BAKES_CACHED=1
 if { want bake_space || want bake_furniture; } && [ -f "$FW/furn_unwrap_high.blend" ] && [ "$BAKES_CACHED" = 0 ]; then
   python3 "$EB_PIPE/bake_status.py" "$WEB" baking --atlas-hash "$(atlas_hash)"
   if [ -n "${EB_PREVIEW_WEB:-}" ] && [ -f "$EB_PREVIEW_WEB/bake_status.json" ]; then
@@ -325,12 +358,13 @@ if want bake_space && fresh bake_space "$K_BS" "$RAW/Space_Lightmap_combined.100
   step bake_space bake_obj space "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap "$EB_SPACE_SAMPLES" LM_ALPHA_SHEET=0
   done_stage bake_space "$K_BS"
 fi
-if want bake_furniture && fresh bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend"; then
+if want bake_furniture && { [ "$furniture_complete" = 0 ] || fresh bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend"; }; then
+  rm -f "$SK/bake_furniture" "$PAGE_STATE/complete.json"
   ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
-  rm -f "$RAW"/Furniture_High_combined.*.exr "$RAW"/Furniture_High_alpha.*.png
   if [ -n "${EB_PAGE_GROUPS:-}" ]; then
     step bake_furniture bake_pages "$EB_FURN_SAMPLES"
   else
+    rm -f "$PAGE_STATE/setup.json" "$RAW"/Furniture_High_combined.*.exr "$RAW"/Furniture_High_alpha.*.png
     step bake_furniture bake_obj furniture "$P/furniture_prebake_in.blend" "$P/furniture_prebake_combined.blend" Furniture_High \
       "$EB_FURN_SAMPLES" LM_ORIENT=1 LM_PROBE_PX=512 LM_TWO_SIDED=sheet LM_ALPHA_SHEET="$ALPHA_MODE"
   fi
