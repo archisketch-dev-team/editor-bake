@@ -183,6 +183,66 @@ def block_pack(blocks, tile, density):
         density *= .85
 
 
+# Scene face budget (high mode). Offices repeat the same chair / desk hundreds of times: a prod office
+# (1p-kTB62TB6DyX4-mV4jFA, 691 placements, 79k-face chairs) needed > 18 GB just to join the pieces and
+# would have shipped a ~800 MB GLB. Above the budget, products placed more than once are simplified
+# first (one ratio for all of them, every placement alike), single pieces only if that is not enough.
+FACE_BUDGET = int(os.environ.get('LM_FACE_BUDGET', 3_000_000))
+MIN_REPEAT_RATIO = float(os.environ.get('LM_MIN_REPEAT_RATIO', 0.04))
+MIN_SINGLE_RATIO = float(os.environ.get('LM_MIN_SINGLE_RATIO', 0.3))
+MIN_KEEP_FACES = 1500                    # a mesh never goes below this many faces (small parts stay as they are)
+
+
+def face_plan(srcs):
+    """Decimate ratio per source piece name so the scene fits FACE_BUDGET, and a summary."""
+    placements = {}                      # product -> {placement: faces}
+    piece_of = {}
+    for name, src, _ in srcs:
+        if ':' in name:                  # collection instance: '<instancer>:<object>'
+            inst = bpy.data.objects.get(name.split(':', 1)[0])
+            place = inst.name if inst else name
+            pid = str(inst.get('id', '')) if inst else ''
+        else:                            # the first placement under 'items'
+            top = src
+            while top.parent and top.parent.name != 'items':
+                top = top.parent
+            place, pid = top.name, str(top.get('id', ''))
+        pid = pid or place
+        faces = len(src.data.polygons) if src.type == 'MESH' else 0
+        placements.setdefault(pid, {}).setdefault(place, 0)
+        placements[pid][place] += faces
+        piece_of[name] = (pid, faces)
+    total = sum(f for p in placements.values() for f in p.values())
+    rep_f = sum(f for p in placements.values() if len(p) > 1 for f in p.values())
+    single_f = total - rep_f
+    r_rep = r_single = 1.0
+    if HIGH and total > FACE_BUDGET:
+        if rep_f:
+            r_rep = min(1.0, max(MIN_REPEAT_RATIO, (FACE_BUDGET - single_f) / rep_f))
+        if single_f + r_rep * rep_f > FACE_BUDGET and single_f:
+            r_single = min(1.0, max(MIN_SINGLE_RATIO, (FACE_BUDGET - r_rep * rep_f) / single_f))
+    ratios = {}
+    for name, (pid, faces) in piece_of.items():
+        r = r_rep if len(placements[pid]) > 1 else r_single
+        if r < 1 and faces > MIN_KEEP_FACES:
+            ratios[name] = max(r, MIN_KEEP_FACES / faces)
+    summary = {'faces': total, 'budget': FACE_BUDGET, 'repeated_faces': rep_f, 'ratio_repeated': round(r_rep, 3),
+               'ratio_single': round(r_single, 3), 'products': len(placements),
+               'repeated_products': sum(1 for p in placements.values() if len(p) > 1)}
+    return ratios, summary
+
+
+def decimate(o, ratio):
+    """Collapse-decimate the object's mesh in place (UVs and attributes are interpolated)."""
+    bpy.ops.object.select_all(action='DESELECT')
+    o.select_set(True)
+    bpy.context.view_layer.objects.active = o
+    dec = o.modifiers.new('budget', 'DECIMATE')
+    dec.decimate_type = 'COLLAPSE'
+    dec.ratio = ratio
+    bpy.ops.object.modifier_apply(modifier=dec.name)
+
+
 MIN_UV2_FILL = float(os.environ.get('LM_MIN_UV2_FILL', 0.1))
 MAX_UV2_DEGENERATE = 0.05
 
@@ -659,6 +719,9 @@ def unwrap():
     scene = bpy.data.scenes['Scene']
     tick('open')
     srcs, instancers = sources(scene)
+    ratios, budget = face_plan(srcs)
+    tick('face_budget', **budget, decimated=len(ratios))
+    light_memo = {}          # (model cache key, ratio) -> simplified mesh in scale space, shared by placements
     for o in {s[1] for s in srcs}:
         for m in o.modifiers:
             if m.type == 'SOLIDIFY' or (m.type == 'NODES' and 'fur' in m.name.lower()):
@@ -675,6 +738,7 @@ def unwrap():
         me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=depsgraph)
         ckey = model_cache_key(me, mw) if (HIGH and MODEL_CACHE) else None
         prepared = None
+        ratio = ratios.get(name)
         if ckey:
             # Model work happens in 'scale space' (local x |scale|): the same for every
             # placement of the model, so the clean-up result does not depend on where the
@@ -683,15 +747,29 @@ def unwrap():
             sc = mw.to_scale()
             S = Matrix.Diagonal((abs(sc.x), abs(sc.y), abs(sc.z), 1.0))
             place = mw @ S.inverted()
-            me.transform(S)
-            cached = load_model_cache(ckey, me)
-            o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
-            scene.collection.objects.link(o)
-            if cached is not None:
+            memo = light_memo.get((ckey, ratio)) if ratio else None
+            if memo is not None:
+                # a repeated product: copy the simplified mesh made for its first placement
                 bpy.data.meshes.remove(me)
-                prepared = (_uv_fill(o.data, UV), 'model_cache', {})
+                o = bpy.data.objects.new(name[:50] + '_lm', memo.copy())
+                scene.collection.objects.link(o)
+                prepared = (_uv_fill(o.data, UV), 'model_cache', {'face_budget': round(ratio, 3)})
             else:
-                prepared = prepare_model(o, src, ckey)
+                me.transform(S)
+                cached = load_model_cache(ckey, me)
+                o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
+                scene.collection.objects.link(o)
+                if cached is not None:
+                    bpy.data.meshes.remove(me)
+                    prepared = (_uv_fill(o.data, UV), 'model_cache', {})
+                else:
+                    prepared = prepare_model(o, src, ckey)
+                if ratio:
+                    # simplify after the clean-up / UV2 (the cache keeps the full model); the collapse keeps
+                    # UV2 on the kept vertices, so the lightmap layout stays valid
+                    decimate(o, ratio)
+                    prepared = (_uv_fill(o.data, UV), prepared[1], {**prepared[2], 'face_budget': round(ratio, 3)})
+                    light_memo[(ckey, ratio)] = o.data.copy()
             me = o.data
             me.transform(place)
             if place.determinant() < 0:
@@ -711,6 +789,8 @@ def unwrap():
             bpy.ops.mesh.select_all(action='SELECT')
             bpy.ops.mesh.remove_doubles(threshold=1e-4)
             bpy.ops.object.mode_set(mode='OBJECT')
+            if ratio:
+                decimate(o, ratio)
         if not HIGH and len(me.polygons) > target_polygons(before, light=True):
             target = target_polygons(before, light=True)
             dec = o.modifiers.new('decimate', 'DECIMATE')
