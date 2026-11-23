@@ -600,40 +600,41 @@ def export_space(packed_file):
     materials = [high_material(material) for material in mesh.materials] or [high_material(None)]
     material_ids = np.empty(len(mesh.polygons), np.int32)
     mesh.polygons.foreach_get('material_index', material_ids)
-    # Ceiling faces (facing down) get parts of their own: the viewer draws a ceiling part one-sided
-    # (manifest 'ceiling', FrontSide), so it disappears when the camera looks from above.
-    normals = np.empty(len(mesh.polygons) * 3, np.float32)
-    mesh.polygons.foreach_get('normal', normals)
-    rot = np.array(space.matrix_world.to_3x3().normalized())
-    centres = np.empty(len(mesh.polygons) * 3, np.float32)
-    mesh.polygons.foreach_get('center', centres)
-    wz = (centres.reshape(-1, 3) @ np.array(space.matrix_world.to_3x3()).T)[:, 2] + space.matrix_world.translation.z
-    # Down-facing AND in the upper half of the space: some render-engine floors face down (2026-11-19
-    # residential: a whole hallway floor vanished from above when every down-facing face counted as ceiling).
-    upper = wz > (wz.min() + wz.max()) / 2
-    down = (((normals.reshape(-1, 3) @ rot.T)[:, 2] < -0.9) & upper).astype(np.int32)
-    keys = sorted(set(zip(material_ids.tolist(), tiles.tolist(), down.tolist())))
+    ceiling = np.empty(len(mesh.polygons), np.int32)
+    if (attribute := mesh.attributes.get('bake_ceiling')) is not None:
+        attribute.data.foreach_get('value', ceiling)
+    else:
+        # Older unwraps have no source tags. The height check keeps downward-facing floors visible.
+        normals = np.empty((len(mesh.polygons), 3), np.float32)
+        mesh.polygons.foreach_get('normal', normals.ravel())
+        rot = np.array(space.matrix_world.to_3x3().normalized())
+        centres = np.empty_like(normals)
+        mesh.polygons.foreach_get('center', centres.ravel())
+        wz = centres @ np.array(space.matrix_world.to_3x3())[2] + space.matrix_world.translation.z
+        ceiling[:] = ((normals @ rot[2]) < -0.9) & (wz > (wz.min() + wz.max()) / 2)
+    face_keys = list(zip(material_ids.tolist(), tiles.tolist(), ceiling.tolist()))
+    keys = sorted(set(face_keys))
     key_ids = {key: i for i, key in enumerate(keys)}
     mesh.materials.clear()
-    for material_id, tile, is_down in keys:
-        mesh.materials.append(bpy.data.materials.new(f'Space_{material_id}_{tile}_{is_down}'))
-    mesh.polygons.foreach_set('material_index', [key_ids[k] for k in zip(material_ids.tolist(), tiles.tolist(), down.tolist())])
+    for material_id, tile, ceiling_kind in keys:
+        mesh.materials.append(bpy.data.materials.new(f'Space_{material_id}_{tile}_{ceiling_kind}'))
+    mesh.polygons.foreach_set('material_index', [key_ids[k] for k in face_keys])
     mesh.update()
 
     parts = split_by_material(space)
-    entries, ceiling_parts = [], set()
+    entries = []
     bpy.ops.object.select_all(action='DESELECT')
     for part in parts:
-        material_id, tile, is_down = map(int, part.data.materials[0].name.split('_')[-3:])
+        material_id, tile, ceiling_kind = map(int, part.data.materials[0].name.split('_')[-3:])
         material = materials[material_id]
-        part.name = part.data.name = f'space_m{material_id}_t{tile}' + ('_c' if is_down else '')
-        if is_down:
-            ceiling_parts.add(part.name)
+        suffix = ('', '_c', '_ce')[ceiling_kind]
+        part.name = part.data.name = f'space_m{material_id}_t{tile}{suffix}'
         part.data.materials.clear()
         part.location *= UNIT
         part.scale *= UNIT
         part.select_set(True)
-        entries.append({'name': part.name, 'tile': tile, 'ceiling': part.name in ceiling_parts, 'color': material['color'],
+        entries.append({'name': part.name, 'tile': tile, 'ceiling': bool(ceiling_kind),
+                        'ceiling_double_sided': ceiling_kind == 2, 'color': material['color'],
                         'color_factor': material['color_factor'], 'normal': material['normal'],
                         'mapping': material['mapping'], 'color_repeat': True})
 

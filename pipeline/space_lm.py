@@ -31,6 +31,7 @@ SAMPLES = int(os.environ.get('LM_SAMPLES', 12))  # sweep 12/16/24/32/128: cleane
 TIME_LIMIT = float(os.environ.get('LM_TIME_LIMIT', 10))
 import numpy as np
 UV = 'SimpleBake'  # SimpleBake bakes onto a UV map with this name
+CEILING = 'bake_ceiling'  # face attribute: 0 = other, 1 = flat roof, 2 = edited ceiling
 t0 = time.perf_counter()
 report_path = OUT / f'report_{stage}.json'
 report = {'stage': stage, 'timings': {}}
@@ -90,6 +91,9 @@ def orient_into_rooms(parts):
                 twin_centre[o.name] = sum(pts, Vector()) / len(pts)
     stats = {'floor': 0, 'roof': 0, 'wall': 0, 'wall_unknown': 0, 'faces': 0}
     for o in parts:
+        # Edited ceilings already have wound faces on the molded and sloped parts.
+        if o.name.startswith('roof-'):
+            continue
         mw = o.matrix_world
         bm = bmesh.new()
         bm.from_mesh(o.data)
@@ -159,6 +163,11 @@ def unwrap():
     for o in parts:
         if o.data.users > 1:
             o.data = o.data.copy()
+        # Keep the source type after joining. Ceiling-editor areas, moldings and
+        # light troughs have the roof- prefix, including their vertical faces.
+        ceiling = o.data.attributes.new(CEILING, 'INT', 'FACE')
+        kind = 2 if o.name.startswith('roof-') else int(o.name.startswith('roof'))
+        ceiling.data.foreach_set('value', np.full(len(o.data.polygons), kind, dtype=np.int32))
         o.select_set(True)
     bpy.context.view_layer.objects.active = parts[0]
     # Drop the mirrored parent (scale -0.015) into the mesh, so face winding is
@@ -224,7 +233,9 @@ def unwrap():
     bpy.ops.object.mode_set(mode='OBJECT')
     nz = np.empty(len(space.data.polygons) * 3, np.float32)
     space.data.polygons.foreach_get('normal', nz)
-    is_floor = nz.reshape(-1, 3)[:, 2] > 0.9
+    ceiling = np.empty(len(space.data.polygons), np.int32)
+    space.data.attributes[CEILING].data.foreach_get('value', ceiling)
+    is_floor = (nz.reshape(-1, 3)[:, 2] > 0.9) & (ceiling == 0)
     result = []
     # Each group is packed from tile 1001 (UVPM's start_tile_x was ignored here),
     # then the floor loops are moved right past the wall / ceiling tiles.
