@@ -263,43 +263,243 @@ c_loops, c_lines = chain(boxes)                  # counters, boxes: grey
 blocks = []
 
 # ---------------------------------------------------------------- furniture / doors / windows (top view)
-placements = []                                   # (class, name, world-space vertices)
+# Each product is drawn as a CAD block: its real top view, rastered from the mesh as a height map (highest point
+# per cell). The silhouette is the outline; steps in height are the inner lines (seat / back / arms of a chair,
+# pillows on a mattress, a monitor on a desk), so the drawing shows what the product is, not just its hull.
+# A block is made once per product and placed with <use>: the 105 desks of an office cost one drawing.
+# Block coordinates: mm, x right, y down (as the plan), z up, in the product's own frame (scale applied, rotation not).
+JUMP_MM = 35.0                # a height step larger than this inside the product is drawn as a line
 
 
 def sample(co, limit=4000):
     return co if len(co) <= limit else co[np.linspace(0, len(co) - 1, limit).astype(int)]
 
 
+def surface_points(co, tri, cell):
+    """Points covering every triangle at least every half cell (vertices, centroids, barycentric grids)."""
+    p = co[tri]
+    e = np.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 1], p[:, 0] - p[:, 2]], 1)[:, :, :2]
+    n = np.clip(np.ceil(np.linalg.norm(e, axis=2).max(1) / (cell * 0.5)), 1, 48).astype(int)
+    out = [co]
+    for k in np.unique(n):
+        t = p[n == k]
+        if k == 1:
+            out.append(t.mean(1))
+            continue
+        i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1))
+        m = (i + j) <= k
+        w = np.stack([i[m], j[m], k - i[m] - j[m]], 1) / k
+        step = max(1, 2_000_000 // len(w))
+        for s in range(0, len(t), step):
+            out.append(np.einsum('qa,kab->kqb', w, t[s:s + step]).reshape(-1, 3))
+    return np.concatenate(out)
+
+
+def simplify(line, tol, closed=False):
+    """Douglas-Peucker: the cell staircase of a slanted or round edge becomes straight segments."""
+    p = np.asarray(line, np.float64)
+    if closed:
+        p = np.vstack([p, p[:1]])
+    if len(p) < 3:
+        return p.tolist()
+    keep = np.zeros(len(p), bool)
+    keep[[0, -1]] = True
+    stack = [(0, len(p) - 1)]
+    while stack:
+        s, e = stack.pop()
+        if e <= s + 1:
+            continue
+        d, seg = p[e] - p[s], p[s + 1:e] - p[s]
+        L = math.hypot(*d)
+        dist = np.abs(seg[:, 0] * d[1] - seg[:, 1] * d[0]) / L if L > 1e-9 else np.hypot(seg[:, 0], seg[:, 1])
+        k = int(np.argmax(dist))
+        if dist[k] > tol:
+            keep[s + 1 + k] = True
+            stack += [(s, s + 1 + k), (s + 1 + k, e)]
+    q = p[keep]
+    return (q[:-1] if closed else q).tolist()
+
+
+def spread(a, f):
+    """3 x 3 neighbourhood reduce (the grid has an empty border, so the wrap of np.roll is harmless)."""
+    r = a.copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            r = f(r, np.roll(np.roll(a, dy, 0), dx, 1))
+    return r
+
+
+def trace_loops(occ):
+    """Closed outlines of the occupied cells, in grid corner coordinates (x = column, y = row).
+    Boundary edges run clockwise with the cells on the right; at a corner shared by two diagonal cells the
+    trace turns right, so every loop closes (a plain endpoint chain breaks there and loses the outline)."""
+    out = {}
+    pad = np.pad(occ, 1)
+    c = pad[1:-1, 1:-1]
+    for (dy, dx), (p, q) in (((-1, 0), ((0, 0), (1, 0))), ((0, 1), ((1, 0), (1, 1))),
+                             ((1, 0), ((1, 1), (0, 1))), ((0, -1), ((0, 1), (0, 0)))):
+        nb = pad[1 + dy:pad.shape[0] - 1 + dy, 1 + dx:pad.shape[1] - 1 + dx]
+        i, j = np.nonzero(c & ~nb)
+        for i0, j0 in zip(i.tolist(), j.tolist()):
+            out.setdefault((j0 + p[0], i0 + p[1]), []).append((j0 + q[0], i0 + q[1]))
+    loops = []
+    while out:
+        start = next(iter(out))
+        loop, cur, d = [start], start, None
+        while True:
+            nxt = out.get(cur)
+            if not nxt:
+                break
+            if len(nxt) > 1 and d is not None:
+                right = (-d[1], d[0])
+                nxt.sort(key=lambda v: 0 if (v[0] - cur[0], v[1] - cur[1]) == right else 1)
+            v = nxt.pop(0)
+            if not nxt:
+                del out[cur]
+            d = (v[0] - cur[0], v[1] - cur[1])
+            cur = v
+            if cur == start:
+                break
+            loop.append(cur)
+        loops.append(loop)
+    return loops
+
+
+def make_block(co, tri):
+    lo, hi = co.min(0), co.max(0)
+    size = hi - lo
+    cell = max(float(max(size[0], size[1])) / 110, 5.0)       # ≈ 110 cells on the long side
+    nx, ny = int(size[0] // cell) + 3, int(size[1] // cell) + 3
+    ox, oy = lo[0] - cell, lo[1] - cell
+    pts = surface_points(co, tri, cell) if len(tri) else co
+    idx = ((pts[:, 1] - oy) // cell).astype(np.int64) * nx + ((pts[:, 0] - ox) // cell).astype(np.int64)
+    H = np.full(ny * nx, -np.inf)
+    np.maximum.at(H, idx, pts[:, 2])
+    H = H.reshape(ny, nx)
+    occ = np.isfinite(H)
+    closed = ~spread(~spread(occ, np.logical_or), np.logical_or)     # fill one-cell pinholes of the sampling
+    near = spread(H, np.maximum)
+    H = np.where(closed & ~occ, near, H)
+    occ = closed
+    Hz = np.where(occ, H, 0.0)
+    inner = []
+    # height steps on the cell borders: between columns (vertical segments) and between rows (horizontal segments)
+    for a, b, ha, hb, vertical in ((occ[:, :-1], occ[:, 1:], Hz[:, :-1], Hz[:, 1:], True),
+                                   (occ[:-1], occ[1:], Hz[:-1], Hz[1:], False)):
+        i, j = np.nonzero(a & b & (np.abs(ha - hb) > JUMP_MM))
+        for i0, j0 in zip(i.tolist(), j.tolist()):
+            if vertical:
+                x = ox + (j0 + 1) * cell
+                inner.append([(x, oy + i0 * cell), (x, oy + (i0 + 1) * cell)])
+            else:
+                y = oy + (i0 + 1) * cell
+                inner.append([(ox + j0 * cell, y), (ox + (j0 + 1) * cell, y)])
+    loops = [[(ox + x * cell, oy + y * cell) for x, y in l] for l in trace_loops(occ)]
+    loops = [q for q in (simplify(l, cell * 0.75, True) for l in loops) if len(q) >= 3 and area_mm2(q) > cell * cell * 4]
+    i_loops, i_lines = chain(inner)
+    lines = [simplify(l + l[:1], cell * 0.75) for l in i_loops] + [simplify(l, cell * 0.75) for l in i_lines]
+    lines = [q for q in lines if sum(math.dist(q[k - 1], q[k]) for k in range(1, len(q))) > cell * 3]
+    return {'loops': loops, 'lines': lines, 'w': float(size[0]), 'd': float(size[1]), 'zmin': float(lo[2]), 'zmax': float(hi[2]),
+            'hull': hull([tuple(p) for p in np.round(sample(co)[:, :2], 1).tolist()])}
+
+
+def frame(M):
+    """Turn about the world up axis only (the product frame itself may be tilted: GLB imports are Y-up).
+    Returns the turn, the block key part (scale, mirror) and the SVG matrix block -> plan mm."""
+    A = M[:3, :3]
+    ax = next((A[:, i] for i in range(3) if math.hypot(A[0, i], A[1, i]) > 0.5 * np.linalg.norm(A[:, i])), A[:, 0])
+    t = math.atan2(ax[1], ax[0])
+    c, s = math.cos(t), math.sin(t)
+    rz = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    shape = rz.T @ A                                    # what is left after the turn: scale, tilt, mirror
+    key = tuple(np.round(shape, 3).ravel())
+    return rz, key, (c, -s, s, c, MM * M[0, 3], -MM * M[1, 3])
+
+
+def to_block(local, M, rz):
+    """Product-frame points -> block mm: world size and orientation, without the turn and the position."""
+    L = (local @ (rz.T @ M[:3, :3]).T) * MM
+    L[:, 1] *= -1
+    return L
+
+
+def xf_apply(xf, pts):
+    a, b, c, d, e, f = xf
+    return [(a * x + c * y + e, b * x + d * y + f) for x, y in pts]
+
+
+blocks_by_key, shapes = {}, []
+
+
+def place(cls, name, M, key, local_geometry):
+    rz, shape, xf = frame(M)
+    key = (key, shape)
+    if key not in blocks_by_key:
+        co, tri = local_geometry()
+        if not len(co):
+            return
+        blocks_by_key[key] = make_block(to_block(co, M, rz), tri)
+        blocks_by_key[key]['id'] = f'b{len(blocks_by_key)}'
+    blk = blocks_by_key[key]
+    if blk['zmin'] / MM + M[2, 3] - z0 > CEILING_ITEM_M * 1000 / MM:
+        return                                         # ceiling lights, upper decor
+    if blk['zmax'] - blk['zmin'] < 50 and blk['w'] * blk['d'] > 20e6:
+        return                                         # a floor finish placed as a product (an office's 바닥재)
+    poly = hull(xf_apply(xf, blk['hull']))
+    if len(poly) >= 3 and area_mm2(poly) > 2500:       # skip specks under 5 x 5 cm
+        shapes.append({'kind': 'opening' if cls in OPENING else 'furniture', 'name': name, 'poly': poly,
+                       'xf': xf, 'block': blk, 'top': blk['zmax'] / MM + M[2, 3]})
+
+
+def gather(meshes, to_local=None):
+    cos, tris, n = [], [], 0
+    for m in meshes:
+        co, tri = world_mesh(m, depsgraph)
+        if to_local is not None:
+            co = co @ to_local[:3, :3].T + to_local[:3, 3]
+        cos.append(co)
+        tris.append(tri + n)
+        n += len(co)
+    return (np.concatenate(cos), np.concatenate(tris)) if cos else (np.zeros((0, 3)), np.zeros((0, 3), np.int64))
+
+
 items = bpy.data.objects.get('items')
 for top in (items.children if items else []):
     meshes = [c for c in [top, *top.children_recursive] if c.type == 'MESH' and not c.hide_render]
-    pts = [sample(world_mesh(m, depsgraph)[0]) for m in meshes]
-    if pts:
-        placements.append((str(prop(top, 'semanticClass')).lower(), prop(top, 'productName'), np.concatenate(pts)))
+    if not meshes:
+        continue
+    M = np.array(top.matrix_world, np.float64)
+    name = prop(top, 'productName') or prop(top, 'categoryLabelKo')
+    place(str(prop(top, 'semanticClass')).lower(), name, M, ('item', top.name),
+          lambda meshes=meshes, M=M: gather(meshes, np.linalg.inv(M)))
 for inst in bpy.context.scene.objects:
     if inst.instance_type != 'COLLECTION' or not inst.instance_collection or inst.hide_render:
         continue
     col = inst.instance_collection
-    base = np.array(inst.matrix_world @ Matrix.Translation(-col.instance_offset), np.float64)
+    meshes = [o for o in col.all_objects if o.type == 'MESH']
+    if not meshes:
+        continue
     # the instancer carries the product props itself; fall back to the source objects
     src = inst if (prop(inst, 'semanticClass') or prop(inst, 'productName')) else next(
         (o for o in col.all_objects if prop(o, 'semanticClass') or prop(o, 'productName')), None)
-    pts = []
-    for o in col.all_objects:
-        if o.type == 'MESH':
-            co = sample(world_mesh(o, depsgraph)[0])      # o.matrix_world inside the collection space
-            pts.append(co @ base[:3, :3].T + base[:3, 3])
-    if pts:
-        placements.append((str(prop(src, 'semanticClass')).lower() if src else '', prop(src, 'productName') if src else '',
-                           np.concatenate(pts)))
+    M = np.array(inst.matrix_world @ Matrix.Translation(-col.instance_offset), np.float64)
+    # o.matrix_world of a collection object is its place inside the collection: already the product frame
+    place(str(prop(src, 'semanticClass')).lower() if src else '',
+          (prop(src, 'productName') or prop(src, 'categoryLabelKo')) if src else '', M, ('col', col.name),
+          lambda meshes=meshes: gather(meshes))
 
-shapes = []
-for cls, name, co in placements:
-    if co[:, 2].min() - z0 > CEILING_ITEM_M * 1000 / MM:
-        continue
-    poly = hull([plan(x, y) for x, y in np.round(co[:, :2], 3)])
-    if len(poly) >= 3 and area_mm2(poly) > 2500:          # skip specks under 5 x 5 cm
-        shapes.append(('opening' if cls in OPENING else 'furniture', name, poly))
+# one number per product name (most placed first), shown on the plan and in the furniture list
+# drawn low to high: a rug first, the armchair standing on it over the rug
+furn = sorted((sh for sh in shapes if sh['kind'] == 'furniture'), key=lambda sh: sh['top'])
+kinds = {}
+for sh in furn:
+    k = kinds.setdefault(sh['name'].strip() or '가구', {'count': 0, 'w': sh['block']['w'], 'd': sh['block']['d']})
+    k['count'] += 1
+order = sorted(kinds, key=lambda n: (-kinds[n]['count'], -kinds[n]['w'] * kinds[n]['d']))
+for i, n in enumerate(order, 1):
+    kinds[n]['num'] = i
+for sh in furn:
+    sh['num'] = kinds[sh['name'].strip() or '가구']['num']
 
 # ---------------------------------------------------------------- extents and SVG
 allpts = [p for l in walls + loops + c_loops for p in l] + [p for l in open_lines + c_lines for p in l] + [p for r in rooms for p in r['poly']]
@@ -308,10 +508,27 @@ x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
 W, H = x1 - x0, y1 - y0
 unit = max(W, H) / 100                 # text and line sizes follow the plan size (≈ 1 % of the long side)
 pad = unit * 9
-vb = (x0 - pad, y0 - pad, W + 2 * pad, H + 2 * pad + unit * 4)
 fs, sw = unit * 1.3, unit * 0.08
+# furniture list to the right of the plan: number, name, count, size
+lfs = fs * 0.62
+row = lfs * 2.5
+per_col = max(1, int(H // row))
+cols_n = math.ceil(len(order) / per_col) if order else 0
+col_w = lfs * 21
+legend_w = (pad * 0.6 + cols_n * col_w) if cols_n else 0
+vb = (x0 - pad, y0 - pad, W + 2 * pad + legend_w, H + 2 * pad + unit * 4)
 
-out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
+
+def text_w(text, size):
+    return sum(size * (1.0 if ord(ch) > 0x2e80 else 0.6) for ch in text)
+
+
+def short(text, n):
+    return text if len(text) <= n else text[:n - 1] + '…'
+
+
+out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+       f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
        f'width="{vb[2] / 100:.0f}mm" height="{vb[3] / 100:.0f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
        '<title>도면</title>',
@@ -321,12 +538,30 @@ out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb[0]:.0f} {vb[1]:.0f
 out.append(f'<g id="rooms" fill="#f6f7f9" stroke="#c9ccd2" stroke-width="{sw:.1f}">')
 out += [f'<path d="{path(r["poly"])}"/>' for r in rooms]
 out.append('</g>')
-# furniture under the walls
-out.append(f'<g id="furniture" fill="none" stroke="#8a8f98" stroke-width="{sw * 1.2:.1f}" stroke-linejoin="round">')
-out += [f'<path d="{path(p)}"><title>{html.escape(n)}</title></path>' for k, n, p in shapes if k == 'furniture']
+# furniture under the walls: one block per product in <defs>, placed with <use>
+used = {}
+for sh in shapes:
+    if sh['kind'] == 'furniture':
+        used[sh['block']['id']] = sh['block']
+out.append('<defs>')
+for bid, blk in used.items():
+    out.append(f'<g id="{bid}">')
+    if blk['loops']:
+        out.append(f'<path fill="#fff" fill-rule="evenodd" stroke="#4b5160" stroke-width="{sw * 1.1:.1f}" '
+                   f'd="{" ".join(path(l) for l in blk["loops"])}"/>')
+    if blk['lines']:
+        out.append(f'<path fill="none" stroke="#9aa1ad" stroke-width="{sw * 0.7:.1f}" '
+                   f'd="{" ".join(path(l, False) for l in blk["lines"])}"/>')
+    out.append('</g>')
+out.append('</defs>')
+out.append('<g id="furniture" stroke-linejoin="round" stroke-linecap="round">')
+for sh in furn:
+    xf = ' '.join(f'{v:.4f}' if i < 4 else f'{v:.1f}' for i, v in enumerate(sh['xf']))
+    out.append(f'<use xlink:href="#{sh["block"]["id"]}" href="#{sh["block"]["id"]}" transform="matrix({xf})">'
+               f'<title>{sh["num"]}. {html.escape(sh["name"])}</title></use>')
 out.append('</g>')
 out.append(f'<g id="openings" fill="#fff" stroke="#3d6fd8" stroke-width="{sw * 1.4:.1f}">')
-out += [f'<path d="{path(p)}"><title>{html.escape(n)}</title></path>' for k, n, p in shapes if k == 'opening']
+out += [f'<path d="{path(sh["poly"])}"><title>{html.escape(sh["name"])}</title></path>' for sh in shapes if sh['kind'] == 'opening']
 out.append('</g>')
 # walls: cut outlines filled black (even-odd keeps holes), loose cut lines stroked
 out.append(f'<g id="walls" fill="#1b1d22" fill-rule="evenodd" stroke="#1b1d22" stroke-width="{sw * 1.6:.1f}" stroke-linejoin="miter">')
@@ -376,13 +611,26 @@ def label_spot(r):
         ok &= ~inside(q, px, py)
     if not ok.any():
         return (min(rx) + max(rx)) / 2, (min(ry) + max(ry)) / 2, None
+    # keep the room name off the furniture where the room has free floor
+    near = [s['poly'] for s in furn if min(p[0] for p in s['poly']) < max(rx) and max(p[0] for p in s['poly']) > min(rx)
+            and min(p[1] for p in s['poly']) < max(ry) and max(p[1] for p in s['poly']) > min(ry)]
+    free = ok.copy()
+    for q in near:
+        free &= ~inside(q, px, py)
+    walls_only = inner
+    if free.sum() >= 4:
+        ok, inner = free, [*inner, *near]
     px, py = px[ok], py[ok]
     d = edge_dist([poly, *inner], px, py)
     i = int(np.argmax(d))
-    return float(px[i]), float(py[i]), float(d[i])
+    # text size follows the distance to the walls (furniture only moves the spot)
+    room_d = edge_dist([poly, *walls_only], px[i:i + 1], py[i:i + 1])[0]
+    return float(px[i]), float(py[i]), float(room_d)
 
 
-out.append(f'<g id="labels" text-anchor="middle" fill="#1b1d22">')
+# room names first, so the furniture badges keep clear of them (drawn last, on top)
+taken = []
+room_labels = [f'<g id="labels" text-anchor="middle" fill="#1b1d22">']
 for r in rooms:
     poly = r['poly']
     a = area_mm2(poly)
@@ -396,11 +644,53 @@ for r in rooms:
     name = r['label'] or tour.get(r['id'], '')
     lines = ([(name, 1.0, 700)] if name else []) + [(f'{a / 1e6:.1f}㎡', 0.85, 500), (f'{fmt(w)} × {fmt(d)}', 0.7, 400)]
     y = cy - (len(lines) - 1) * fs * k * 0.6
+    half = max(text_w(t, fs * size * k) for t, size, _ in lines) / 2
+    taken.append((cx - half, y - fs * k * 0.6, cx + half, y + (len(lines) - 0.5) * fs * k * 1.2))
     for text, size, weight in lines:
-        out.append(f'<text x="{cx:.0f}" y="{y:.0f}" font-size="{fs * size * k:.0f}" font-weight="{weight}" '
+        room_labels.append(f'<text x="{cx:.0f}" y="{y:.0f}" font-size="{fs * size * k:.0f}" font-weight="{weight}" '
                    f'dominant-baseline="middle">{html.escape(text)}</text>')
         y += fs * k * 1.2
+room_labels.append('</g>')
+
+
+# furniture: the product number in a small dark badge, and the name when it fits inside the product.
+# What stands highest is labelled first; a badge that would cover another one moves inside its product or is left
+# to the furniture list.
+out.append('<g id="furniture-labels" text-anchor="middle" font-weight="700">')
+for sh in sorted(furn, key=lambda sh: -sh['top']):
+    xs_, ys_ = [p[0] for p in sh['poly']], [p[1] for p in sh['poly']]
+    bw, bh = max(xs_) - min(xs_), max(ys_) - min(ys_)
+    cx, cy = (max(xs_) + min(xs_)) / 2, (max(ys_) + min(ys_)) / 2
+    rb = min(max(min(bw, bh) * 0.28, unit * 0.25), unit * 0.6)
+    if min(bw, bh) < rb * 2.2:
+        continue                                                       # listed only in the legend
+    name = short(sh['name'].strip(), 12)
+    nfs = rb * 0.95
+    with_name = name and text_w(name, nfs) < bw * 0.9 and bh > rb * 2 + nfs * 2.2
+    half_w = max(rb, text_w(name, nfs) / 2 if with_name else 0)
+    half_h = rb + (nfs * 1.6 if with_name else 0)
+    spot = None
+    for fx, fy in ((0, 0), (0, 0.25), (0, -0.25), (-0.25, 0), (0.25, 0)):
+        px_, py_ = cx + fx * bw, cy + fy * bh
+        box = (px_ - half_w, py_ - half_h, px_ + half_w, py_ + half_h)
+        if not any(box[0] < t[2] and t[0] < box[2] and box[1] < t[3] and t[1] < box[3] for t in taken):
+            spot = (px_, py_, box)
+            break
+    if spot is None:
+        continue
+    cx, cy, box = spot
+    taken.append(box)
+    by = cy - (nfs * 0.75 if with_name else 0)
+    out.append(f'<circle cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
+               f'<text x="{cx:.0f}" y="{by:.0f}" font-size="{rb * 1.1:.0f}" fill="#fff" '
+               f'dominant-baseline="central">{sh["num"]}</text>')
+    if with_name:
+        out.append(f'<text x="{cx:.0f}" y="{by + rb + nfs * 0.8:.0f}" font-size="{nfs:.0f}" font-weight="500" '
+                   f'fill="#4b5160" dominant-baseline="central">{html.escape(name)}</text>')
 out.append('</g>')
+
+
+out += room_labels
 
 
 # overall dimensions: top (width) and left (depth), CAD style with ticks
@@ -432,9 +722,26 @@ out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<rect x="{x0:.0f}" y="{sb_y:.0f}" width="1000" height="{unit * .5:.0f}"/>'
            f'<text x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
            f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">{html.escape(TITLE)} · 단위 mm · 1:100 · 벽 단면 {CUT_M:g} m</text></g>')
+# furniture list (legend): number, name, count, size of the product
+if order:
+    lx0 = x1 + pad * 0.6
+    out.append(f'<g id="furniture-list" font-size="{lfs:.0f}" fill="#1b1d22">'
+               f'<text x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록</text>')
+    for i, n in enumerate(order):
+        k = kinds[n]
+        x = lx0 + (i // per_col) * col_w
+        y = y0 + (i % per_col) * row + lfs
+        out.append(f'<circle cx="{x + lfs * 0.8:.0f}" cy="{y:.0f}" r="{lfs * 0.8:.0f}" fill="#2b3240"/>'
+                   f'<text x="{x + lfs * 0.8:.0f}" y="{y:.0f}" fill="#fff" font-size="{lfs * 0.85:.0f}" font-weight="700" '
+                   f'text-anchor="middle" dominant-baseline="central">{k["num"]}</text>'
+                   f'<text x="{x + lfs * 2.1:.0f}" y="{y:.0f}" dominant-baseline="central" font-weight="500">'
+                   f'{html.escape(short(n, 12))} <tspan fill="#6b7079">× {k["count"]}</tspan></text>'
+                   f'<text x="{x + lfs * 2.1:.0f}" y="{y + lfs * 1.05:.0f}" font-size="{lfs * 0.75:.0f}" fill="#6b7079" '
+                   f'dominant-baseline="central">{fmt(k["w"])} × {fmt(k["d"])} mm</text>')
+    out.append('</g>')
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
 (WEB / 'plan.svg').write_text('\n'.join(out), encoding='utf-8')
 print('SCENE_PLAN', f'rooms {len(rooms)} walls {len(walls)} of {len(caps)}, columns {len(loops)}, '
-      f'furniture {sum(k == "furniture" for k, _, _ in shapes)} openings {sum(k == "opening" for k, _, _ in shapes)}, '
+      f'furniture {len(furn)} ({len(kinds)} kinds, {len(used)} blocks) openings {len(shapes) - len(furn)}, '
       f'{W / 1000:.1f} x {H / 1000:.1f} m')
