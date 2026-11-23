@@ -19,7 +19,8 @@ SCALE = 0.1                                   # scene units -> metres, as the we
 # what the user looks at in a room, most important first (semanticClass of the render engine)
 SKIP = {'ceiling_light', 'wall_light', 'floor_light', 'light', 'lighting', 'door', 'window', 'curtain', 'blind', 'rug', 'carpet'}
 ROOM_NAME = {'sofa': '거실', 'bed': '침실', 'dining_table': '다이닝', 'desk': '서재', 'kitchen': '주방', 'sink_cabinet': '주방',
-             'bathtub': '욕실', 'toilet': '욕실', 'washbasin': '욕실', 'wardrobe': '드레스룸'}
+             'bathtub': '욕실', 'toilet': '욕실', 'washbasin': '욕실', 'wardrobe': '드레스룸',
+             'meeting_table': '회의실', 'workstation': '업무 공간'}
 
 
 def web(v):
@@ -32,7 +33,9 @@ def web_box(lo, hi):
 
 
 # many products carry no semanticClass: read the name / category too
-KEYWORDS = [('sofa', ('소파', 'sofa', 'landskrona', 'couch')), ('bed', ('침대', 'bed', '매트리스')),
+# offices first: 'Meeting Rm 9인 책상' is a meeting table, not a study desk
+KEYWORDS = [('meeting_table', ('회의', 'meeting', 'conference')), ('workstation', ('workstation', 'worstation', '워크스테이션')),
+            ('sofa', ('소파', 'sofa', 'landskrona', 'couch')), ('bed', ('침대', 'bed', '매트리스')),
             ('dining_table', ('식탁', 'dining')), ('desk', ('책상', 'desk', '모니터', 'monitor', 'pc')),
             ('wardrobe', ('옷장', 'wardrobe')), ('bathtub', ('욕조', 'bathtub')), ('toilet', ('변기', 'toilet'))]
 
@@ -103,6 +106,7 @@ for o in [*(items_root.children if items_root else []), *instances]:
     room['items'].append({'id': prop(o, 'id'), 'name': prop(o, 'productName'), 'class': kind(o, cls),
                           'category': prop(o, 'categoryLabelKo'), 'area': (hi.x - lo.x) * (hi.y - lo.y),
                           'tall': (hi.z - lo.z) * SCALE > 0.3, 'lo': lo, 'hi': hi,
+                          'grounded': (lo.z - room['lo'].z) * SCALE < 0.4,
                           'front': [round(front.x, 3), 0.0, round(-front.y, 3)] if front.length > 1e-6 else None})
 
 out = []
@@ -110,9 +114,22 @@ counts = {}
 for r in sorted(rooms, key=lambda r: -(r['hi'].x - r['lo'].x) * (r['hi'].y - r['lo'].y)):
     if not r['items']:
         continue                              # corridors, balconies without furniture: no tour stop
-    main = sorted(r['items'], key=rank)[0]
-    name = r['label'] or ROOM_NAME.get(main['class']) or next(
-        (ROOM_NAME[i['class']] for i in sorted(r['items'], key=rank) if i['class'] in ROOM_NAME), '공간')
+    if len(r['items']) == 1 and r['items'][0]['class'] not in ROOM_NAME:
+        continue                              # a lone wall board or plant: no tour stop
+    # a product spread over most of the room is a finish (an office's 3,805 m2 '바닥재' item), not its furniture
+    room_area = (r['hi'].x - r['lo'].x) * (r['hi'].y - r['lo'].y)
+    # and it stands on the floor: an idea room's hanging acoustic panels made the camera look at the ceiling
+    pieces = [i for i in r['items'] if i['area'] <= 0.5 * room_area and i['grounded']] \
+        or [i for i in r['items'] if i['area'] <= 0.5 * room_area] or r['items']
+    main = sorted(pieces, key=rank)[0]
+    # the room type with the most standing furniture: an open office has one meeting table and many workstations
+    votes = {}
+    for i in pieces:
+        if i['class'] in ROOM_NAME and i['tall']:
+            votes[ROOM_NAME[i['class']]] = votes.get(ROOM_NAME[i['class']], 0) + i['area']
+    if sum(i['class'] in ('desk', 'workstation') for i in pieces) >= 4:
+        votes = {'업무 공간': 1}               # rows of desks: an office floor, not a study
+    name = r['label'] or (max(votes, key=votes.get) if votes else ROOM_NAME.get(main['class'], '공간'))
     counts[name] = counts.get(name, 0) + 1
     rmin, rmax = web_box(r['lo'], r['hi'])
     mmin, mmax = web_box(main['lo'], main['hi'])

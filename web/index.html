@@ -192,6 +192,11 @@ camera.position.fromArray(cam.position);
 window.__dbg = { THREE, scene, camera };   // for data checks from DevTools (raycast, uniforms)
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.fromArray(cam.target);
+// A released drag glides to a stop (the same damping as the reference viewer): controls.update() in every
+// frame keeps moving and asks for the next frame until the motion dies out.
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+window.__dbg.controls = controls;
 controls.addEventListener('change', requestRender);
 controls.update();
 // Check hook: __view([x,y,z], [tx,ty,tz]) moves the camera (Blender scene units / 10 = metres).
@@ -645,8 +650,9 @@ function lowMaterial(info) {
     });
   }
   return new THREE.ShaderMaterial({
-    // Ceiling faces point down into the room: FrontSide culls them when seen from above.
-    vertexShader: vertex, fragmentShader: fragment, side: info.ceiling ? THREE.FrontSide : THREE.DoubleSide,
+    // Simple roofs face down. Edited ceilings also have sides and trim visible from inside.
+    vertexShader: vertex, fragmentShader: fragment,
+    side: info.ceiling && !info.ceiling_double_sided ? THREE.FrontSide : THREE.DoubleSide,
     uniforms: {
       ...shared,
       uColor: { value: info.color ? tex(info.color, true, info.color_repeat !== false) : white },
@@ -737,6 +743,7 @@ async function addModel(model, list, named = false) {
     if (!o.geometry.attributes.uv1) { console.warn('no lightmap UV', o.name); return; }
     if (!mats.has(info)) mats.set(info, info.opacity ? highMaterial(info) : lowMaterial(info));
     o.material = mats.get(info);
+    if (info.ceiling) o.userData.ceiling = true;
     count++; tris += o.geometry.index ? o.geometry.index.count / 3 : 0;
   });
   scene.add(gltf.scene);
@@ -755,16 +762,25 @@ async function addModel(model, list, named = false) {
 // different LOD levels left holes (black patches on rugs, 2026-11-19).
 const CHUNK = 2.5;
 const cullList = [];
+let planView = false;
 // userData.cellKey matches the LOD levels of one cell: '<node name>|*' for a pipeline cell or an uncut mesh.
 function splitForCulling(root, into = cullList, named = false) {
   const meshes = [];
-  root.traverse(o => { if (o.isMesh && o.geometry.index) meshes.push(o); });
+  root.traverse(o => { if (o.isMesh && (o.geometry.index || o.userData.ceiling)) meshes.push(o); });
+  const ceilingBounds = new THREE.Box3();
+  const addCell = (cell, matrix) => {
+    if (cell.userData.ceiling) {
+      if (!cell.geometry.boundingBox) cell.geometry.computeBoundingBox();
+      cell.userData.ceilingTop = ceilingBounds.copy(cell.geometry.boundingBox).applyMatrix4(matrix).max.y;
+    }
+    into.push(cell);
+  };
   for (const o of meshes) {
     const g = o.geometry;
     g.computeBoundingSphere();
     const wr = g.boundingSphere.radius * o.matrixWorld.getMaxScaleOnAxis();
     o.userData.cellKey = o.name + '|*';
-    if (named || wr <= CHUNK) { into.push(o); continue; }
+    if (named || wr <= CHUNK || !g.index) { addCell(o, o.matrixWorld); continue; }
     const pos = g.attributes.position, idx = g.index.array, m = o.matrixWorld;
     const cells = new Map(), v = new THREE.Vector3();
     for (let t = 0; t < idx.length; t += 3) {
@@ -775,7 +791,7 @@ function splitForCulling(root, into = cullList, named = false) {
       let a = cells.get(key); if (!a) cells.set(key, a = []);
       a.push(idx[t], idx[t + 1], idx[t + 2]);
     }
-    if (cells.size < 2) { into.push(o); continue; }
+    if (cells.size < 2) { addCell(o, m); continue; }
     for (const [key, tri] of cells) {
       const sub = new THREE.BufferGeometry();
       for (const name in g.attributes) sub.setAttribute(name, g.attributes[name]);   // shared buffers
@@ -788,8 +804,9 @@ function splitForCulling(root, into = cullList, named = false) {
       c.name = o.name; c.matrix.copy(o.matrix); c.matrixAutoUpdate = false;
       c.renderOrder = o.renderOrder;
       c.userData.cellKey = o.name + '|' + key;
+      if (o.userData.ceiling) c.userData.ceiling = true;
       o.parent.add(c);
-      into.push(c);
+      addCell(c, m);
     }
     o.parent.remove(o);
   }
@@ -816,23 +833,27 @@ const lodFrustum = new THREE.Frustum();
 const lodProjection = new THREE.Matrix4();
 let canLoadLods = false, loadingLod = false;
 window.__lod = { groups: lodGroups, state: lodState };
+// Slots can share a file: furn_lod.py points a level that would remove under 10 % to LOD0, and web_opt.py points
+// a level that failed its check to the finer one. canonLod maps a level to the coarsest slot with the same file,
+// so each file is loaded once; a slot holding the LOD0 file keeps LOD0's materials.
+const canonLod = [0, 1, 2].map(l => LODS ? Math.max(...[0, 1, 2].filter(m => LODS['lod' + m].model === LODS['lod' + l].model)) : l);
+const lodFull = [0, 1, 2].map(l => !LODS || LODS['lod' + l].model === LODS.lod0.model);
+function lodMaterial(name, level) {
+  const base = lodMaterials.get(name);
+  if (lodFull[level] || !base.isShaderMaterial || base.userData.mirror) return base;
+  if (!lodCutMaterials.has(base)) {
+    const cut = base.clone();
+    cut.uniforms = base.uniforms;
+    cut.defines = { ...(base.defines || {}), LOD_CUT: 1 };
+    cut.userData = base.userData;
+    lodCutMaterials.set(base, cut);
+  }
+  return lodCutMaterials.get(base);
+}
 function refreshLodMaterials() {
   for (const group of lodGroups.values()) {
-    const base = lodMaterials.get(group[2].name);
-    if (!base.isShaderMaterial || base.userData.mirror) {
-      group[2].material = base;
-      if (group[1]) group[1].material = base;
-      continue;
-    }
-    if (!lodCutMaterials.has(base)) {
-      const cut = base.clone();
-      cut.uniforms = base.uniforms;
-      cut.defines = { ...(base.defines || {}), LOD_CUT: 1 };
-      cut.userData = base.userData;
-      lodCutMaterials.set(base, cut);
-    }
-    group[2].material = lodCutMaterials.get(base);
-    if (group[1]) group[1].material = group[2].material;
+    group[2].material = lodMaterial(group[2].name, 2);
+    if (group[1]) group[1].material = lodMaterial(group[2].name, 1);
   }
 }
 if (lodState.ready) {
@@ -857,7 +878,7 @@ async function loadLod(level) {
       if (!o.isMesh) return;
       const group = lodGroups.get(o.name + '|*');
       if (!group) { drop.push(o); return; }
-      o.material = level === 0 ? lodMaterials.get(o.name) : group[2].material;
+      o.material = lodMaterial(group[2].name, level);
       o.userData.cellKey = group[2].userData.cellKey;
       o.onBeforeRender = group[2].onBeforeRender;
       o.visible = false;
@@ -900,6 +921,7 @@ function updateLods(k) {
         want = share < lod2Limit ? 2 : share < lod1Limit ? 1 : 0;
         if (want === 1 && group[2].material.userData.mirror) want = 0;
       }
+      want = canonLod[want];
       if (!lodRequested[want]) requestLevel = Math.min(requestLevel, want);
     }
     // Keep a coarse mesh available to reflection cameras; Three.js culls it for the main view.
@@ -1347,8 +1369,14 @@ const _v = new THREE.Vector3();
 let frame = 0, lastT = performance.now(), fps = 0;
 function cullFar() {
   const k = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));   // px per unit at distance 1
+  const lookingDown = camera.position.y > controls.target.y;
   for (const o of cullList) {
     if (lodGroups.get(o.userData.cellKey)?.[2] === o) continue;   // switched by updateLods
+    const top = o.userData.ceilingTop;
+    if (top !== undefined && (planView || (lookingDown && camera.position.y > top))) {
+      o.visible = false;
+      continue;
+    }
     const s = o.geometry.boundingSphere; if (!s) continue;
     const r = s.radius * o.matrixWorld.getMaxScaleOnAxis();
     if (r > 0.4) { o.visible = true; continue; }
@@ -1359,9 +1387,12 @@ function cullFar() {
   updateLods(k);
 }
 window.__cull = cullFar;   // DevTools: apply culling / LOD for the current camera without waiting for a frame
-controls.addEventListener('end', () => {
+// The room reflection is captured where the camera comes to rest (the drag glides on after 'end').
+let captureOnRest = false;
+controls.addEventListener('end', () => { captureOnRest = true; requestRender(); });
+function controlsAtRest() {
   if (shared.uEnvRoom.value === 1 && (!lastCap || camera.position.distanceTo(lastCap) > 1.0)) captureRoom();
-});
+}
 window.__capture = () => { if (shared.uEnvRoom.value === 1) captureRoom(); };
 window.__probes = probes;
 envSource.onchange = () => {
@@ -1562,7 +1593,7 @@ function autoClip() {
 }
 function renderFrame() {
   renderRequest = 0;
-  controls.update();
+  if (!controls.update() && captureOnRest) { captureOnRest = false; controlsAtRest(); }
   autoClip();
   frame++;
   cullFar();
@@ -1647,6 +1678,11 @@ await (async function presentation() {
             font-size:14px; font-family:inherit; color:var(--sub); background:#f6f7f9; min-width:0; }
   .pv-hint { position:absolute; left:50%; top:88px; transform:translateX(-50%); font-size:12px; color:var(--sub); z-index:4;
              background:var(--glass); padding:6px 12px; border-radius:999px; transition:opacity .6s; pointer-events:none; white-space:nowrap; }
+  .pv-tourbar { position:absolute; left:50%; top:88px; transform:translateX(-50%); display:flex; gap:4px; z-index:5;
+                width:min(360px, calc(100vw - 48px)); opacity:0; transition:opacity .4s; pointer-events:none; }
+  .pv-tourbar.show { opacity:1; }
+  .pv-tourbar i { flex:1; height:3px; border-radius:2px; background:rgba(27,29,34,.16); overflow:hidden; }
+  .pv-tourbar b { display:block; height:100%; background:var(--ink); transform-origin:left; transform:scaleX(0); }
   #pvScrim { z-index:30; }   /* share opens above the estimate */
   .pv-btn[aria-disabled=true] { opacity:.45; pointer-events:none; }
   a.pv-btn { text-decoration:none; }
@@ -1678,6 +1714,7 @@ await (async function presentation() {
     .pv-focus { left:12px; right:12px; width:auto; bottom:calc(88px + env(safe-area-inset-bottom)); }
     .pv-focus .pv-btn { width:100%; }
     .pv-hint { top:calc(84px + env(safe-area-inset-top)); }
+    .pv-tourbar { top:calc(80px + env(safe-area-inset-top)); }
     .pv-modal { width:calc(100vw - 32px); box-sizing:border-box; }
     .pv-quote { width:100vw; height:100%; border-radius:0; }
     .pv-qhead { padding-top:calc(14px + env(safe-area-inset-top)); }
@@ -1699,7 +1736,7 @@ await (async function presentation() {
     <div class="pv-bar">
       <div class="pv-card pv-title"><b>고품질 3D</b><span>${rooms.length ? `공간 ${rooms.length}곳 · 드래그로 둘러보세요` : '드래그로 둘러보세요'}</span></div>
       <div class="pv-card pv-actions">
-        <button class="pv-btn" id="pvTour">${I.pause}<span class="lb">둘러보기</span></button>
+        <button class="pv-btn" id="pvTour">${I.play}<span class="lb">둘러보기</span></button>
         <button class="pv-btn" id="pvShare">${I.share}<span class="lb">공유</span></button>
         <button class="pv-btn primary" id="pvQuote">${I.quote}<span class="lb">견적 보기</span></button>
         ${EMBED ? `<button class="pv-btn" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
@@ -1713,6 +1750,7 @@ await (async function presentation() {
     <div class="pv-card pv-dock" id="pvDock"></div>
     <div class="pv-card pv-focus" id="pvFocus"><small id="pvFocusCat"></small><p id="pvFocusName"></p>
       <button class="pv-btn primary" id="pvFocusQuote">${I.quote}견적 보기</button></div>
+    <div class="pv-tourbar" id="pvTourBar" aria-hidden="true"></div>
     <div class="pv-hint" id="pvHint">${matchMedia('(pointer:coarse)').matches ? '드래그로 회전 · 두 손가락으로 확대' : '드래그로 회전 · 휠로 확대'}</div>
     <div class="pv-scrim" id="pvQuoteScrim"><div class="pv-modal pv-quote" role="dialog" aria-label="견적서">
       <div class="pv-qhead"><h3>견적서</h3><button class="pv-btn" id="pvQuoteX" aria-label="닫기">${I.close}</button></div>
@@ -1735,10 +1773,13 @@ await (async function presentation() {
   const el = id => root.querySelector('#' + id);
   setTimeout(() => { el('pvHint').style.opacity = '0'; }, 4000);
 
-  // ---- camera motion: eased fly-to, slow turntable for the overview, gentle sway inside a room
+  // ---- camera motion: eased flights (between rooms an arc over the walls), the 둘러보기 tour; still otherwise
   const V = (a) => new THREE.Vector3().fromArray(a);
   const ease = t => (t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-  let fly = null, mode = 'overview', touring = true, sway = null, raf = 0;
+  const easeSine = t => (1 - Math.cos(Math.PI * t)) / 2;
+  const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const UP = new THREE.Vector3(0, 1, 0);
+  let fly = null, mode = 'overview', touring = false, raf = 0;
   // Portrait phones see a narrow slice of the landscape framing: back off until the flat fits the width.
   if (camera.aspect < 1 && !qs.get('cam')) {
     const s = new THREE.Box3().setFromObject(sp?.root || scene).getBoundingSphere(new THREE.Sphere());
@@ -1748,39 +1789,101 @@ await (async function presentation() {
     if (Number.isFinite(need) && off.length() < need) { camera.position.copy(controls.target).add(off.setLength(need)); controls.update(); }
   }
   const home = { pos: camera.position.clone(), target: controls.target.clone() };
+  // Tour: the rooms by type (living room first), then the whole flat, round and round. Each stop is a
+  // flight there and a slow turn around its main furniture; the bar under the title shows the progress.
+  const ROOM_ORDER = ['거실', '다이닝', '주방', '업무 공간', '회의실', '침실', '서재'];
+  const roomRank = r => { const i = ROOM_ORDER.indexOf(r.name.replace(/\s*\d+$/, '')); return i < 0 ? ROOM_ORDER.length : i; };
+  const tour = { stops: rooms.map((r, i) => [r, i]).sort((a, b) => roomRank(a[0]) - roomRank(b[0]) || a[1] - b[1]).map(x => x[0]),
+                 i: -1, dwell: null, bars: [] };
+  if (tour.stops.length) tour.stops.push(null);           // null = the whole flat
+  const DWELL = REDUCED ? 4000 : 6500;                       // ms at a stop
+  for (let j = 0; j < tour.stops.length; j++) {
+    const seg = document.createElement('i'), fill = document.createElement('b');
+    seg.appendChild(fill); el('pvTourBar').appendChild(seg); tour.bars.push(fill);
+  }
+  function tourProgress(k) {
+    tour.bars.forEach((b, j) => { b.style.transform = `scaleX(${j < tour.i ? 1 : j === tour.i ? Math.min(1, k) : 0})`; });
+  }
+  function nextStop() {
+    if (!touring || !tour.stops.length) return;
+    tour.i = (tour.i + 1) % tour.stops.length;
+    const r = tour.stops[tour.i];
+    if (tour.i === 0) tourProgress(0);
+    show(r, () => {
+      if (!touring) return;
+      // turn ~26° around the target and come 7 % closer, eased in and out; alternate the direction
+      tour.dwell = { t0: performance.now(), ms: DWELL, target: controls.target.clone(), share: 0.25,
+                     off: camera.position.clone().sub(controls.target), turn: REDUCED ? 0 : (tour.i % 2 ? -0.45 : 0.45),
+                     push: REDUCED ? 0 : (r ? 0.07 : 0.05) };
+      run();
+    }, true);
+  }
   function tick(now) {
     raf = 0;
     if (fly) {
       const t = Math.min(1, (now - fly.t0) / fly.ms), k = ease(t);
-      camera.position.lerpVectors(fly.p0, fly.p1, k);
+      if (fly.c) {     // quadratic Bézier through fly.c
+        const a = (1 - k) * (1 - k), b = 2 * (1 - k) * k, c = k * k;
+        camera.position.set(0, 0, 0).addScaledVector(fly.p0, a).addScaledVector(fly.c, b).addScaledVector(fly.p1, c);
+      } else camera.position.lerpVectors(fly.p0, fly.p1, k);
       controls.target.lerpVectors(fly.t0v, fly.t1, k);
       if (fly.f1 != null) { camera.fov = THREE.MathUtils.lerp(fly.f0, fly.f1, k); camera.updateProjectionMatrix(); }
       placeLabels();
+      if (touring && fly.tour) tourProgress(0.25 * t);
       if (t >= 1) { const done = fly.done; fly = null; controls.enabled = true; done && done(); }
-    } else if (touring && mode === 'overview') {
+    } else if (touring && tour.dwell) {
+      const d = tour.dwell, t = Math.min(1, (now - d.t0) / d.ms), k = easeSine(t);
+      camera.position.copy(d.target).add(d.off.clone().applyAxisAngle(UP, d.turn * k).multiplyScalar(1 - d.push * k));
+      controls.target.copy(d.target);
+      tourProgress(d.share + (1 - d.share) * t);
+      if (t >= 1) { tour.dwell = null; nextStop(); }
+    } else if (touring && !tour.stops.length) {
+      // no rooms in scene_info.json: a slow turntable of the whole flat
       const off = camera.position.clone().sub(controls.target);
-      off.applyAxisAngle(new THREE.Vector3(0, 1, 0), 0.0016);
+      off.applyAxisAngle(UP, 0.0016);
       camera.position.copy(controls.target).add(off);
-    } else if (touring && sway) {
-      const a = Math.sin((now - sway.t0) / 4200) * 0.32;        // ±18°, ~26 s per swing
-      const off = sway.off.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), a);
-      camera.position.copy(sway.target).add(off);
     }
     requestRender();
     if (fly || touring) raf = requestAnimationFrame(tick);
   }
   const run = () => { if (!raf) raf = requestAnimationFrame(tick); };
-  function flyTo(p1, t1, ms = 1500, done, fov = null) {
+  function flyTo(p1, t1, ms = 1500, done, fov = null, opts = {}) {
     controls.enabled = false;
-    fly = { p0: camera.position.clone(), t0v: controls.target.clone(), p1, t1, ms, t0: performance.now(), done, f0: camera.fov, f1: fov };
+    controls._sphericalDelta?.set(0, 0, 0); controls._panOffset?.set(0, 0, 0);   // no glide left over from a drag
+    const p0 = camera.position.clone();
+    let c = null;
+    if (opts.arc) {
+      // Between rooms: up over the walls and down into the next room (the ceilings hide from above).
+      // From / to the high overview: straight up out of the room, or across and then straight down.
+      const roof = flat.max.y + 0.8, d = Math.hypot(p1.x - p0.x, p1.z - p0.z);
+      if (p0.y < roof && p1.y < roof && d > 0.5) {
+        const peak = Math.max(roof + 0.6, Math.max(p0.y, p1.y) + Math.min(d * 0.35, 12));
+        c = p0.clone().add(p1).multiplyScalar(.5);
+        c.y = 2 * peak - (p0.y + p1.y) / 2;                   // the curve's top (halfway) is at peak
+      } else if (p0.y >= roof && p1.y < roof) c = new THREE.Vector3(p1.x, p0.y, p1.z);
+      else if (p0.y < roof && p1.y >= roof) c = new THREE.Vector3(p0.x, p1.y, p0.z);
+      if (c) ms = Math.min(3400, Math.max(ms, 1300 + 45 * p0.distanceTo(p1)));
+    }
+    if (REDUCED) ms = Math.min(ms, 700);
+    fly = { p0, t0v: controls.target.clone(), p1, t1, c, ms, t0: performance.now(), done, f0: camera.fov, f1: fov, tour: !!opts.tour };
     run();
   }
+  const tourBar = el('pvTourBar');
   function setTour(on) {
-    if (mode === 'plan') on = false;   // the plan stays still
+    if (mode === 'plan' || cad.on) on = false;   // the plan and the drawing stay still
+    const was = touring;
     touring = on;
-    el('pvTour').setAttribute('aria-disabled', mode === 'plan' ? 'true' : 'false');
-    el('pvTour').innerHTML = `${on ? I.pause : I.play}<span class="lb">둘러보기</span>`;
-    if (on) { if (sway) { sway.t0 = performance.now(); sway.off = camera.position.clone().sub(controls.target); } run(); }
+    tour.dwell = null;
+    el('pvTour').setAttribute('aria-disabled', mode === 'plan' || cad.on ? 'true' : 'false');
+    el('pvTour').innerHTML = on ? `${I.pause}<span class="lb">멈추기</span>` : `${I.play}<span class="lb">둘러보기</span>`;
+    tourBar.classList.toggle('show', on && tour.stops.length > 0);
+    if (on && !was) {
+      el('pvHint').style.opacity = '0';
+      // carry on from the room on screen, else start at the first room
+      tour.i = active ? tour.stops.indexOf(active) : -1;
+      tourProgress(0);
+      if (tour.stops.length) nextStop(); else run();
+    }
   }
   // the user takes over: stop the automatic motion (the button turns it back on)
   renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; controls.enabled = true; });
@@ -1791,13 +1894,30 @@ await (async function presentation() {
   // longest clear line (walls, doors and other furniture block it). The room box alone fails for L-shaped
   // rooms: its centre can sit behind a wall.
   const ray = new THREE.Raycaster();
+  // Inside a room a portrait phone gets a wider lens: at the landscape lens it saw ~24° across, so the
+  // camera, held back by the opposite wall, showed only part of the sofa.
+  const roomFov = () => (camera.aspect < 1
+    ? Math.min(80, THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(FOV_3D) / 2) / Math.max(camera.aspect, 0.5))))
+    : FOV_3D);
+  const lensHalfW = () => Math.atan(Math.tan(THREE.MathUtils.degToRad(roomFov()) / 2) * camera.aspect);
+  // a column or a wall right beside the camera fills a side of the picture: test both screen edges
+  function sideBlocked(eye, look) {
+    return [-1, 1].filter(s => {
+      ray.set(eye, look.clone().applyAxisAngle(UP, s * lensHalfW() * 0.8)); ray.far = 1.2;
+      return ray.intersectObjects(scene.children, true).some(h => h.object.visible && h.object.isMesh);
+    }).length;
+  }
   function roomPose(r) {
     const mn = V(r.main.min), mx = V(r.main.max), c = mn.clone().add(mx).multiplyScalar(.5);
     const rmn = V(r.min), rmx = V(r.max);
     const size = mx.clone().sub(mn);
+    if (Math.max(size.x, size.z) > 4) return cornerPose(r);   // stair seating, office benches: frame the room
     const eyeY = Math.min(1.45, (r.height || 2.6) - 0.6);
-    const want = THREE.MathUtils.clamp(Math.max(size.x, size.z) * 1.3 + 1.4, 2.0, 5.5);
+    // far enough that the furniture fits the screen width too (portrait phones see a narrow slice)
+    const halfW = lensHalfW();
+    const fitW = (Math.max(size.x, size.z) / 2 + 0.3) / Math.tan(halfW);
     const half = Math.hypot(size.x, size.z) / 2;
+    const want = THREE.MathUtils.clamp(Math.max(Math.max(size.x, size.z) * 1.3 + 1.4, fitW), 2.0, camera.aspect < 1 ? 7.5 : 5.5);
     let best = null;
     const front = r.main.front ? new THREE.Vector3().fromArray(r.main.front).normalize() : null;
     for (let k = 0; k < 16; k++) {
@@ -1811,15 +1931,51 @@ await (async function presentation() {
       const inside = eye.x > rmn.x && eye.x < rmx.x && eye.z > rmn.z && eye.z < rmx.z;
       // look at the furniture from its front (sofa seat, bed foot): weight the directions it faces
       const facing = front ? 0.4 + 1.6 * Math.max(0, dir.dot(front)) : 1;
-      const score = facing * ((inside ? 1 : 0.3) * Math.min(d, want) + (d >= want ? 0.5 : 0));
-      if (d > 1.2 && (!best || score > best.score)) best = { eye, score };
+      let score = facing * ((inside ? 1 : 0.3) * Math.min(d, want) + (d >= want ? 0.5 : 0));
+      if (d <= 1.2 || (best && score <= best.score)) continue;
+      score *= 1 - 0.3 * sideBlocked(eye, dir.clone().negate());
+      if (!best || score > best.score) best = { eye, score };
     }
     const eye = best ? best.eye : new THREE.Vector3(c.x + want, eyeY, c.z);
     const target = new THREE.Vector3(c.x, Math.max(0.35, mn.y + size.y * 0.45), c.z);
     return { eye, target };
   }
+  // The whole room from its best corner: an eye inside a corner of the room box, a little above head height,
+  // looking at the room centre. The corner (and the step in from it) that sees the longest way towards the
+  // centre wins; one with a wall beside the lens loses.
+  function cornerPose(r) {
+    const rmn = V(r.min), rmx = V(r.max);
+    const eyeY = Math.min(2.0, (r.height || 2.6) - 0.5);
+    const centre = rmn.clone().add(rmx).multiplyScalar(.5).setY(eyeY);
+    let best = null;
+    const below = new THREE.Vector3(0, -1, 0);
+    for (const [sx, sz] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const corner = new THREE.Vector3(sx ? rmx.x : rmn.x, eyeY, sz ? rmx.z : rmn.z);
+      const look = centre.clone().sub(corner), L = look.length();
+      look.normalize();
+      // a few steps in along the diagonal: the box corner of a jagged facade lies in a wall or outside;
+      // the eye must stand above a floor (no floor under a wall, and walls cannot be hit from inside)
+      for (const f of [0.05, 0.1, 0.18]) {
+        const eye = corner.clone().addScaledVector(look, L * f);
+        ray.set(eye, below); ray.far = eyeY + 0.3;
+        const floor = ray.intersectObjects(scene.children, true).find(h => h.object.visible && h.object.isMesh);
+        if (!floor || floor.point.y > 0.3) continue;
+        ray.set(eye, look); ray.far = L * (1 - f);
+        const hit = ray.intersectObjects(scene.children, true).find(h => h.object.visible && h.object.isMesh);
+        const score = (hit ? hit.distance : L * (1 - f)) / L * (1 - 0.3 * sideBlocked(eye, look));
+        if (!best || score > best.score) best = { eye, score, look, L: L * (1 - f) };
+      }
+    }
+    if (!best) {                                             // no floor found: from above the room centre
+      const c = rmn.clone().add(rmx).multiplyScalar(.5);
+      return { eye: c.clone().add(new THREE.Vector3(0.01, Math.max(rmx.x - rmn.x, rmx.z - rmn.z) * 0.8, 0.01)), target: c };
+    }
+    const target = best.eye.clone().addScaledVector(best.look, best.L * 0.75).setY(0.9);
+    return { eye: best.eye, target };
+  }
   let active = null;
-  function show(r) {
+  function show(r, done = null, fromTour = false) {
+    if (touring && !fromTour) setTour(false);            // a room chip ends the tour
     active = r;
     root.querySelectorAll('.pv-chip[data-id]').forEach(b => b.classList.toggle('on', b.dataset.id === (r ? r.id : '')));
     const f = el('pvFocus');
@@ -1836,17 +1992,21 @@ await (async function presentation() {
       }, PLAN_FOV);
       return;
     }
+    f.classList.remove('show');
     if (!r) {
-      f.classList.remove('show'); mode = 'overview'; sway = null;
-      flyTo(home.pos.clone(), home.target.clone(), 1600, () => setTour(true));
+      mode = 'overview';
+      flyTo(home.pos.clone(), home.target.clone(), 1600, done, FOV_3D, { arc: true, tour: fromTour });
       return;
     }
     el('pvFocusCat').textContent = `${r.name} · ${r.main.category || '메인 가구'}`;
     el('pvFocusName').textContent = r.main.name || '';
-    f.classList.add('show');
     const { eye, target } = roomPose(r);
-    mode = 'room'; sway = null;
-    flyTo(eye, target, 1700, () => { sway = { target, off: eye.clone().sub(target), t0: performance.now() }; setTour(true); });
+    mode = 'room';
+    flyTo(eye, target, 1700, () => {
+      void f.offsetWidth;                                   // restart the card's fade-in on every arrival
+      f.classList.add('show');
+      done && done();
+    }, roomFov(), { arc: true, tour: fromTour });
   }
   // ---- 평면 (plan): the same baked 3D seen straight from above through a narrow lens (12°), so walls stand
   // almost upright like a drawing. Drag pans, pinch / wheel zooms, two fingers turn. Room names float on top.
@@ -1871,7 +2031,8 @@ await (async function presentation() {
   controls.addEventListener('change', () => { if (mode === 'plan' && !fly) planClip(); placeLabels(); });
   function setPlan(on) {
     if ((mode === 'plan') === on) return;
-    setTour(false); sway = null;
+    planView = on;
+    setTour(false);
     el('pvFocus').classList.remove('show');
     if (on) {
       clipLock = true;
@@ -1896,7 +2057,7 @@ await (async function presentation() {
       el('pvTour').setAttribute('aria-disabled', 'false');
       flyTo(home.pos.clone(), home.target.clone(), 1300, () => {
         clipLock = false;
-        if (active) show(active); else setTour(true);
+        if (active) show(active);
       }, FOV_3D);
     }
   }
@@ -2134,7 +2295,7 @@ await (async function presentation() {
     if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
   window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView };
-  if (qs.get('cam') || qs.get('ab')) setTour(false); else run();   // QA / compare links keep a still camera
+  setTour(false);   // still until 둘러보기 is pressed
   if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
 
