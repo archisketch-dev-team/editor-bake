@@ -212,6 +212,12 @@ def use_gpu():
         if not used:
             raise SystemExit(f'DEVICE error: LM_GPU_IDS={ids} selects none of {[d.name for d in devs]}')
         scene.cycles.device = 'GPU'
+    # LM_TEX_LIMIT (e.g. 512): smaller material textures in the bake. Irradiance barely depends on texture
+    # detail; a 691-placement office loaded 724 full textures and passed the 18 GB agent memory limit.
+    lim = os.environ.get('LM_TEX_LIMIT')
+    if lim and lim != 'OFF':
+        scene.cycles.texture_limit_render = lim
+        scene.render.use_simplify = True
     _DEVICE.update(requested=want, available=avail, type=kind, used=used)
     print('DEVICE', json.dumps(_DEVICE), flush=True)
     return _DEVICE

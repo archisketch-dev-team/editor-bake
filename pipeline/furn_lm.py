@@ -190,7 +190,7 @@ def block_pack(blocks, tile, density):
 FACE_BUDGET = int(os.environ.get('LM_FACE_BUDGET', 3_000_000))
 MIN_REPEAT_RATIO = float(os.environ.get('LM_MIN_REPEAT_RATIO', 0.04))
 MIN_SINGLE_RATIO = float(os.environ.get('LM_MIN_SINGLE_RATIO', 0.3))
-MIN_KEEP_FACES = 1500                    # a mesh never goes below this many faces (small parts stay as they are)
+MIN_KEEP_FACES = int(os.environ.get('LM_MIN_KEEP_FACES', 1500))   # a mesh never goes below this (small parts stay)
 
 
 def face_plan(srcs):

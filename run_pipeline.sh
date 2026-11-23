@@ -113,7 +113,12 @@ if [ -n "${EB_LOD0_ERROR:-}" ]; then
   SRC_SCENE="$L0"
 fi
 K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py)")
-FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4)
+FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4
+  # scene face budget (pipeline/furn_lm.py face_plan): part of the furn_unwrap cache key
+  LM_FACE_BUDGET="${EB_FACE_BUDGET:-3000000}" LM_MIN_REPEAT_RATIO="${EB_MIN_REPEAT_RATIO:-0.04}"
+  LM_MIN_SINGLE_RATIO="${EB_MIN_SINGLE_RATIO:-0.3}" LM_MIN_KEEP_FACES="${EB_MIN_KEEP_FACES:-1500}")
+# material texture limit for the bakes (combined_setup.py), e.g. 512; OFF = full size
+export LM_TEX_LIMIT="${EB_BAKE_TEX_LIMIT:-OFF}"
 ALPHA_MODE="${EB_ALPHA_SHEET:-auto}"
 # Cycles light paths for both bakes: scene (the blend's own values) or a preset of combined_setup.py (lp2)
 export LM_LIGHT_PATHS="${EB_LIGHT_PATHS:-scene}"
@@ -287,7 +292,7 @@ PY
   return $rc
 }
 K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$LM_LIGHT_PATHS")
-K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS")
+K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT")
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1
