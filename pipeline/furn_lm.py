@@ -1433,13 +1433,64 @@ def push_regions(bm, pid, pairs):
     return moved
 
 
+def faces_near_other_piece(co, lv, ls_, pid):
+    """Faces whose box (+1 mm) overlaps the box (+1 mm) of a face of another placement.
+    Every point the coplanar test probes lies on the tested face, and a face it can hit is within
+    1 mm of that point, so their boxes overlap: a face outside this set cannot have a hit.
+    Small faces go through a 5 cm voxel grid (a voxel under the boxes of two placements marks
+    both); the few big ones (floor / ceiling panels across the office) are compared box to box."""
+    n = len(ls_)
+    fmin = np.minimum.reduceat(co[lv], ls_, axis=0) - COPLANAR_TOL
+    fmax = np.maximum.reduceat(co[lv], ls_, axis=0) + COPLANAR_TOL
+    lo = np.floor(fmin / NEAR_VOXEL).astype(np.int64)
+    hi = np.floor(fmax / NEAR_VOXEL).astype(np.int64)
+    span = hi - lo + 1
+    count = span.prod(1)
+    big = count > NEAR_BIG_VOXELS
+    near = np.zeros(n, bool)
+    small = np.flatnonzero(~big)
+    if len(small):
+        c = count[small]
+        face = np.repeat(small, c)
+        off = np.arange(len(face)) - np.repeat(np.cumsum(c) - c, c)
+        base = lo[small].min(0)
+        dims = hi[small].max(0) - base + 1
+        sx, sy = span[face, 0], span[face, 1]
+        key = ((lo[face, 2] - base[2] + off // (sx * sy)) * dims[1]
+               + lo[face, 1] - base[1] + (off // sx) % sy) * dims[0] + lo[face, 0] - base[0] + off % sx
+        del off, sx, sy
+        npid = int(pid.max()) + 1
+        voxel_piece = np.unique(key * npid + pid[face])
+        voxels, pieces_in = np.unique(voxel_piece // npid, return_counts=True)
+        near[face[np.isin(key, voxels[pieces_in >= 2])]] = True
+        del key, face, voxel_piece
+    extent = fmax - fmin
+    order = []
+    for axis in range(3):
+        o = np.argsort(fmin[:, axis], kind='stable')
+        order.append((o, fmin[o, axis], float(extent[:, axis].max())))
+    for j in np.flatnonzero(big):
+        axis = int(np.argmin(extent[j]))     # thin axis of the panel: a narrow sorted window
+        o, s, reach = order[axis]
+        idx = o[np.searchsorted(s, fmin[j, axis] - reach):np.searchsorted(s, fmax[j, axis], 'right')]
+        hit = np.all((fmin[idx] <= fmax[j]) & (fmax[idx] >= fmin[j]), 1) & (pid[idx] != pid[j])
+        if hit.any():
+            near[idx[hit]] = True
+            near[j] = True
+    return near
+
+
 def cross_piece_coplanar(obj):
     """Coplanar overlaps BETWEEN placements (kitchen: upper / lower cabinet sides, worktop and
     carcass tops of neighbouring units). The per-model clean-up never sees them and the scene
     step had dropped only exact copies, so they z-fought on the web. Only faces whose centre
-    lies inside another placement's box (+1 mm) are tested, against faces of other placements."""
+    lies inside another placement's box (+1 mm) are tested, against faces of other placements.
+    That box filter alone kept 99.9 % of an office's 5.04 M faces (2026-11-23: one placement's box
+    spans the whole floor) and the test took 285 s; faces_near_other_piece first keeps the 24 %
+    that can touch another placement at all, so the same faces are tested as before."""
     me = obj.data
     n = len(me.polygons)
+    t0 = time.perf_counter()
     pid = np.empty(n, np.int32); me.attributes['lm_piece'].data.foreach_get('value', pid)
     cen = np.empty(n * 3, np.float32); me.polygons.foreach_get('center', cen); cen = cen.reshape(-1, 3)
     nv = len(me.vertices)
@@ -1447,22 +1498,37 @@ def cross_piece_coplanar(obj):
     ls_ = np.empty(n, np.int64); me.polygons.foreach_get('loop_start', ls_)
     lt_ = np.empty(n, np.int64); me.polygons.foreach_get('loop_total', lt_)
     lv = np.empty(len(me.loops), np.int64); me.loops.foreach_get('vertex_index', lv)
+    near = np.flatnonzero(faces_near_other_piece(co, lv, ls_, pid))
+    # placement boxes as before: vertices of no face count for placement 0
     vpid = np.zeros(nv, np.int32); vpid[lv] = np.repeat(pid, lt_)
-    pieces = np.unique(pid)
-    lo = {p: co[vpid == p].min(0) - COPLANAR_TOL for p in pieces}
-    hi = {p: co[vpid == p].max(0) + COPLANAR_TOL for p in pieces}
-    cand = np.zeros(n, bool)
-    for p in pieces:
-        inside = np.all((cen >= lo[p]) & (cen <= hi[p]), 1) & (pid != p)
-        cand |= inside
+    vo = np.argsort(vpid, kind='stable')
+    pieces, first = np.unique(vpid[vo], return_index=True)
+    lo = np.minimum.reduceat(co[vo], first, axis=0) - COPLANAR_TOL
+    hi = np.maximum.reduceat(co[vo], first, axis=0) + COPLANAR_TOL
+    c, p_ = cen[near], pid[near]
+    inside = np.zeros(len(near), bool)
+    face_pieces = set(np.unique(pid).tolist())
+    # x-sorted centres: each placement box looks only at the centres in its x range
+    xo = np.argsort(c[:, 0], kind='stable')
+    xs = c[xo, 0]
+    for k, p in enumerate(pieces):
+        if int(p) not in face_pieces:
+            continue
+        idx = xo[np.searchsorted(xs, lo[k, 0], 'left'):np.searchsorted(xs, hi[k, 0], 'right')]
+        hit = np.all((c[idx, 1:] >= lo[k, 1:]) & (c[idx, 1:] <= hi[k, 1:]), 1) & (p_[idx] != p)
+        inside[idx[hit]] = True
+    cand = near[inside]
+    t_filter = round(time.perf_counter() - t0, 1)
     t0 = time.perf_counter()
-    k = remove_coplanar_overlaps(obj, only=np.flatnonzero(cand).tolist(), pid=pid)
-    print('FURN_LM cross-piece coplanar: candidates', int(cand.sum()), 'of', n,
-          round(time.perf_counter() - t0, 1), 's', flush=True)
+    k = remove_coplanar_overlaps(obj, only=cand.tolist(), pid=pid)
+    print('FURN_LM cross-piece coplanar: near', len(near), 'candidates', len(cand), 'of', n,
+          'filter', t_filter, 's test', round(time.perf_counter() - t0, 1), 's', flush=True)
     return k
 
 
 COPLANAR_TOL = 0.01   # 1 mm in 10 cm scene units
+NEAR_VOXEL = 0.5      # 5 cm voxels of faces_near_other_piece
+NEAR_BIG_VOXELS = 4096  # faces over more voxels than this are compared box to box
 PUSH_BACK = 0.005     # 0.5 mm: rear layer of a partial coplanar overlap
 # One-pass two-sided bake: a flipped copy (FLIP_GAP behind the surface, UV2 moved
 # B_ROWS UDIM rows up) is joined to the bake target, so light / shadow / AO of both
