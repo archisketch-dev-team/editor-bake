@@ -15,6 +15,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 WEB = Path(sys.argv[sys.argv.index('--') + 1])
+PIECE_CAP = 80                                # pieces listed per room (largest footprint first)
 SCALE = 0.1                                   # scene units -> metres, as the web export
 # what the user looks at in a room, most important first (semanticClass of the render engine)
 SKIP = {'ceiling_light', 'wall_light', 'floor_light', 'light', 'lighting', 'door', 'window', 'curtain', 'blind', 'rug', 'carpet'}
@@ -133,8 +134,18 @@ for r in sorted(rooms, key=lambda r: -(r['hi'].x - r['lo'].x) * (r['hi'].y - r['
     counts[name] = counts.get(name, 0) + 1
     rmin, rmax = web_box(r['lo'], r['hi'])
     mmin, mmax = web_box(main['lo'], main['hi'])
+    # every standing product of the room for the viewer's 집기 list (click = zoom + info). size_mm is the model's
+    # bounding box (width x depth x height), not a catalogue size. Finishes spread over the room are left out.
+    listed = sorted((i for i in r['items'] if i['area'] <= 0.5 * room_area and (i['name'] or i['category'])),
+                    key=lambda i: -i['area'])[:PIECE_CAP]
+    plist = []
+    for i in listed:
+        pmin, pmax = web_box(i['lo'], i['hi'])
+        plist.append({'id': i['id'], 'name': i['name'] or i['category'], 'category': i['category'], 'class': i['class'],
+                      'min': pmin, 'max': pmax,
+                      'size_mm': [round((pmax[0] - pmin[0]) * 1000), round((pmax[2] - pmin[2]) * 1000), round((pmax[1] - pmin[1]) * 1000)]})
     out.append({
-        'id': r['id'], 'name': name, 'height': r['height'],
+        'id': r['id'], 'name': name, 'height': r['height'], 'pieces': plist,
         'min': rmin, 'max': rmax,
         'main': {'id': main['id'], 'name': main['name'], 'category': main['category'], 'class': main['class'],
                  'min': mmin, 'max': mmax, 'front': main['front']},
@@ -148,5 +159,5 @@ for name, n in counts.items():                # 침실, 침실 -> 침실 1, 침�
                 k += 1
                 r['name'] = f'{name} {k}'
 WEB.mkdir(parents=True, exist_ok=True)
-(WEB / 'scene_info.json').write_text(json.dumps({'version': 1, 'rooms': out}, ensure_ascii=False, indent=1))
+(WEB / 'scene_info.json').write_text(json.dumps({'version': 2, 'rooms': out}, ensure_ascii=False, indent=1))
 print('SCENE_INFO', len(out), 'rooms', [r['name'] for r in out])

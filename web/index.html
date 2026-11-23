@@ -7,13 +7,13 @@
 <title>고품질 3D 뷰어</title>
 <style>
   html, body { margin: 0; height: 100%; background: #202124; color: #e8eaed; font: 13px/1.4 sans-serif; overflow: hidden; }
-  #ui { position: absolute; top: 10px; left: 10px; background: rgba(32,33,36,.88); padding: 10px 12px; border-radius: 6px; width: 260px;
+  #ui { display: none; position: absolute; top: 10px; left: 10px; background: rgba(32,33,36,.88); padding: 10px 12px; border-radius: 6px; width: 260px;
         max-height: calc(100vh - 20px); overflow-y: auto; overflow-x: hidden; box-sizing: border-box; }
   #ui label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
   #ui input[type=range] { flex: 1; }
   #stat { margin-top: 6px; color: #9aa0a6; white-space: pre-line; }
   /* the tuning panel is the author's look-dev setting: hidden for users (?debug=1 / Shift+D shows it) */
-  html:not(.eb-debug) #ui { display: none; }
+  html.eb-debug #ui { display: block; }
   /* first load: a small card with steps and a bar instead of an empty grey screen */
   #pvLoad { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
             background: radial-gradient(circle at 50% 40%, #eceef1, #d5d6d8); transition: opacity .6s;
@@ -1630,97 +1630,171 @@ await (async function presentation() {
 
   const css = document.createElement('style');
   css.textContent = `
-  .pv { --ink:#1b1d22; --sub:#6b7079; --line:rgba(27,29,34,.08); --glass:rgba(255,255,255,.82); --brand:#3d3df5;
-        font-family:Pretendard,'Apple SD Gothic Neo','Noto Sans KR',system-ui,sans-serif; color:var(--ink); }
-  .pv-bar { position:absolute; left:16px; right:16px; top:16px; display:flex; align-items:center; gap:12px; pointer-events:none; z-index:5; }
-  .pv-card { background:var(--glass); backdrop-filter:blur(18px) saturate(1.4); -webkit-backdrop-filter:blur(18px) saturate(1.4);
-             border:1px solid rgba(255,255,255,.6); box-shadow:0 8px 28px rgba(20,22,30,.12); border-radius:16px; pointer-events:auto; }
-  .pv-title { padding:10px 16px; display:flex; flex-direction:column; }
-  .pv-title b { font-size:20px; line-height:28px; font-weight:700; letter-spacing:-.2px; white-space:nowrap; }
-  .pv-title span { font-size:14px; line-height:20px; color:var(--sub); }
-  .pv-actions { margin-left:auto; display:flex; gap:8px; padding:8px; }
+  .pv { --ink:#26252b; --sub:#82808a; --line:#e9e7ec; --brand:#6046ef; --weak:#f0edff; --sh:0 8px 28px rgba(28,25,37,.12);
+        --top:64px; --sheet:0px;
+        font-family:Pretendard,'Apple SD Gothic Neo','Noto Sans KR',system-ui,sans-serif; color:var(--ink); font-size:14px; line-height:20px; }
+  .pv *, .pv *::before, .pv *::after { box-sizing:border-box; }
+  .pv button { font-family:inherit; }
+  .pv-card { background:#fff; border:1px solid var(--line); box-shadow:var(--sh); border-radius:16px; }
+  /* header */
+  .pv-top { position:absolute; left:0; right:0; top:0; height:var(--top); padding:0 16px; display:flex; align-items:center; gap:16px;
+            background:#fff; border-bottom:1px solid var(--line); z-index:6; }
+  .pv-brand { display:flex; align-items:center; gap:8px; flex:none; }
+  .pv-brand b { font-size:20px; line-height:28px; font-weight:700; letter-spacing:-.2px; white-space:nowrap; }
+  .pv-logo { width:24px; height:24px; color:var(--brand); flex:none; }
+  .pv-crumb { display:flex; align-items:center; gap:2px; min-width:0; flex:1; overflow:hidden; color:var(--sub); }
+  .pv-crumb button { border:0; background:none; font-size:14px; color:inherit; padding:0 6px; height:28px; border-radius:6px; cursor:pointer; white-space:nowrap; }
+  .pv-crumb button:hover { background:#f4f3f6; }
+  .pv-crumb button:last-child { color:var(--ink); font-weight:600; }
+  .pv-crumb i { font-style:normal; color:#b9b7c0; }
+  .pv-actions { margin-left:auto; display:flex; gap:8px; flex:none; }
   .pv-btn { height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--line); background:#fff; color:var(--ink);
-            font-weight:600; font-size:14px; line-height:1; font-family:inherit; display:inline-flex; align-items:center; gap:6px; cursor:pointer;
-            transition:background .2s, transform .15s, box-shadow .2s; white-space:nowrap; }
-  .pv-btn:hover { background:#f4f5f8; } .pv-btn:active { transform:scale(.97); }
-  .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(61,61,245,.32); }
-  .pv-btn.primary:hover { background:#2f2fe0; }
-  .pv-btn svg { width:18px; height:18px; }
-  .pv-dock { position:absolute; left:50%; bottom:20px; transform:translateX(-50%); display:flex; gap:6px; padding:6px;
-             max-width:calc(100vw - 32px); overflow-x:auto; z-index:5; scrollbar-width:none; }
-  .pv-chip { height:36px; padding:0 16px; border-radius:10px; border:0; background:transparent; color:var(--sub);
-             font-weight:600; font-size:14px; line-height:1; font-family:inherit; cursor:pointer; white-space:nowrap; transition:background .25s, color .25s; }
-  .pv-chip:hover { color:var(--ink); background:rgba(27,29,34,.05); }
-  .pv-chip.on { background:var(--ink); color:#fff; }
-  .pv-div { flex:none; width:1px; margin:6px 4px; background:rgba(27,29,34,.12); }
+            font-weight:600; font-size:14px; line-height:1; display:inline-flex; align-items:center; justify-content:center; gap:6px; cursor:pointer;
+            transition:background .2s, transform .15s; white-space:nowrap; text-decoration:none; }
+  .pv-btn:hover { background:#f6f5f8; } .pv-btn:active { transform:scale(.97); }
+  .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(96,70,239,.3); }
+  .pv-btn.primary:hover { background:#4f37dc; }
+  .pv-btn.on { background:var(--weak); border-color:#d9d2ff; color:var(--brand); }
+  .pv-btn svg { width:18px; height:18px; flex:none; }
+  .pv-btn[aria-disabled=true] { opacity:.45; pointer-events:none; }
+  .pv-mob { display:none; }
+  /* left panel: spaces and their furniture */
+  .pv-side { position:absolute; left:16px; top:calc(var(--top) + 16px); width:272px; max-height:calc(100% - var(--top) - 32px); z-index:5;
+             display:flex; flex-direction:column; overflow:hidden; }
+  .pv-sh { display:flex; align-items:center; justify-content:space-between; padding:12px 12px 8px 16px; font-weight:700; font-size:14px; }
+  .pv-sh small { font-weight:500; color:var(--sub); font-size:12px; margin-left:6px; }
+  .pv-sh .pv-btn { width:36px; padding:0; border:0; }
+  .pv-list { overflow-y:auto; padding:0 8px 8px; display:flex; flex-direction:column; gap:2px; min-height:0; }
+  .pv-row { display:flex; align-items:center; gap:8px; width:100%; min-height:40px; padding:6px 10px; border:0; border-radius:10px; background:transparent;
+            text-align:left; font-size:14px; line-height:20px; font-weight:600; color:var(--ink); cursor:pointer; }
+  .pv-row:hover { background:#f6f5f8; }
+  .pv-row.on { background:var(--weak); color:var(--brand); }
+  .pv-row svg { width:18px; height:18px; flex:none; }
+  .pv-row span { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .pv-row em { font-style:normal; font-weight:500; font-size:12px; color:var(--sub); flex:none; }
+  .pv-sub { padding:4px 0 6px 12px; margin-left:18px; border-left:2px solid var(--line); display:flex; flex-direction:column; gap:2px; }
+  .pv-sub h4 { margin:4px 8px 4px; font-size:12px; line-height:16px; font-weight:600; color:var(--sub); }
+  .pv-piece { display:block; width:100%; text-align:left; border:0; background:transparent; border-radius:8px; padding:6px 8px; cursor:pointer;
+              font-size:14px; line-height:20px; color:var(--ink); }
+  .pv-piece:hover { background:#f6f5f8; }
+  .pv-piece.on { background:var(--weak); color:var(--brand); font-weight:600; }
+  .pv-piece small { display:block; font-size:12px; line-height:16px; color:var(--sub); }
+  .pv-opts { border-top:1px solid var(--line); padding:8px 16px; display:flex; flex-direction:column; }
+  .pv-opt { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:36px; font-size:14px; }
+  .pv-sw { width:40px; height:24px; border-radius:12px; border:0; background:#cfcdd6; position:relative; cursor:pointer; flex:none; transition:background .2s; padding:0; }
+  .pv-sw i { position:absolute; left:2px; top:2px; width:20px; height:20px; border-radius:50%; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.25); transition:transform .2s; }
+  .pv-sw[aria-checked=true] { background:var(--brand); } .pv-sw[aria-checked=true] i { transform:translateX(16px); }
+  .pv-sfoot { display:none; border-top:1px solid var(--line); padding:12px 16px calc(12px + env(safe-area-inset-bottom)); gap:8px; }
+  .pv-sfoot .pv-btn { flex:1; }
+  .pv-dscrim { display:none; }
+  /* right card: selected furniture */
+  .pv-info { position:absolute; right:16px; top:calc(var(--top) + 16px); width:304px; max-height:calc(100% - var(--top) - 32px); overflow-y:auto; padding:16px; z-index:5; display:none; }
+  .pv-info.show { display:block; }
+  .pv-ih { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px; }
+  .pv-ih h2 { margin:0; font-size:14px; line-height:20px; font-weight:700; color:var(--sub); }
+  .pv-handle { display:none; }
+  .pv-info h3 { margin:0; font-size:20px; line-height:28px; font-weight:700; overflow-wrap:anywhere; }
+  .pv-psub { margin:2px 0 12px; color:var(--sub); font-size:14px; }
+  .pv-dl { margin:0; border-top:1px solid var(--line); }
+  .pv-dl div { display:flex; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
+  .pv-dl dt { flex:none; width:44px; color:var(--sub); }
+  .pv-dl dd { margin:0; flex:1; min-width:0; font-weight:600; overflow-wrap:anywhere; }
+  .pv-dl dd small { display:block; font-weight:400; color:var(--sub); font-size:12px; line-height:16px; margin-top:2px; }
+  .pv-note { margin:12px 0 0; font-size:12px; line-height:16px; color:var(--sub); }
+  /* selection outline + room labels (drawn over the picture, so the colour grading does not tint them) */
+  .pv-sel { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:4; opacity:0; transition:opacity .25s; overflow:visible; }
+  .pv-sel.show { opacity:1; }
+  .pv-sel path { fill:rgba(96,70,239,.1); stroke:var(--brand); stroke-width:2.5; stroke-linejoin:round; }
+  .pv-tag { position:absolute; left:0; top:0; z-index:4; padding:5px 10px; border-radius:8px; background:#fff; box-shadow:0 2px 10px rgba(28,25,37,.16);
+            font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; pointer-events:none; opacity:0; transition:opacity .25s; }
+  .pv-tag.show { opacity:1; }
   .pv-labels { position:absolute; inset:0; pointer-events:none; z-index:4; opacity:0; transition:opacity .4s; }
-  .pv-cad { position:absolute; inset:0; z-index:4; background:#fff; overflow:hidden; touch-action:none; cursor:grab;
-            opacity:0; pointer-events:none; transition:opacity .35s; }
+  .pv-labels.show { opacity:1; }
+  .pv-label { position:absolute; left:0; top:0; padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.92);
+              box-shadow:0 2px 8px rgba(20,22,30,.12); font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; }
+  /* bottom centre: view switch */
+  .pv-dock { position:absolute; left:50%; bottom:20px; transform:translateX(-50%); display:flex; gap:4px; padding:6px;
+             max-width:calc(100vw - 16px); z-index:5; border-radius:14px; }
+  .pv-chip { height:36px; padding:0 14px; border-radius:10px; border:0; background:transparent; color:var(--sub); display:inline-flex; align-items:center; gap:6px;
+             font-weight:600; font-size:14px; line-height:1; cursor:pointer; white-space:nowrap; transition:background .2s, color .2s; }
+  .pv-chip svg { width:18px; height:18px; }
+  .pv-chip:hover { color:var(--ink); background:rgba(38,37,43,.05); }
+  .pv-chip.on { background:var(--weak); color:var(--brand); }
+  .pv-layer { display:none; }
+  .pv-roombar { display:none; }
+  .pv-cad { position:absolute; inset:0; z-index:4; background:#fff; overflow:hidden; touch-action:none; cursor:grab; opacity:0; pointer-events:none; transition:opacity .35s; }
   .pv-cad.show { opacity:1; pointer-events:auto; }
   .pv-cad:active { cursor:grabbing; }
   .pv-cad img { position:absolute; left:0; top:0; transform-origin:0 0; user-select:none; -webkit-user-drag:none; max-width:none; }
   .pv-cadbar { position:absolute; right:16px; bottom:20px; display:flex; gap:8px; padding:6px; z-index:6; }
   .pv-cadbar.hide { display:none; }
-  @media (max-width:640px) { .pv-cadbar { right:12px; bottom:calc(88px + env(safe-area-inset-bottom)); } }
-  .pv-labels.show { opacity:1; }
-  .pv-label { position:absolute; left:0; top:0; padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.9);
-              box-shadow:0 2px 8px rgba(20,22,30,.12); font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; }
-  .pv-focus { position:absolute; left:16px; bottom:84px; padding:14px 16px; width:280px; z-index:5;
-              opacity:0; transform:translateY(8px); transition:opacity .35s, transform .35s; pointer-events:none; }
-  .pv-focus.show { opacity:1; transform:none; pointer-events:auto; }
-  .pv-focus small { font-size:12px; color:var(--sub); } .pv-focus p { margin:2px 0 12px; font-size:14px; font-weight:600; line-height:20px; }
+  .pv-hint { position:absolute; left:50%; top:calc(var(--top) + 16px); transform:translateX(-50%); font-size:12px; line-height:16px; color:var(--sub); z-index:4;
+             background:#fff; padding:6px 12px; border-radius:999px; box-shadow:0 2px 10px rgba(28,25,37,.1); transition:opacity .6s; pointer-events:none; white-space:nowrap; }
+  .pv-tourbar { position:absolute; left:50%; top:calc(var(--top) + 16px); transform:translateX(-50%); display:flex; gap:4px; z-index:5;
+                width:min(360px, calc(100vw - 48px)); opacity:0; transition:opacity .4s; pointer-events:none; }
+  .pv-tourbar.show { opacity:1; }
+  .pv-tourbar i { flex:1; height:3px; border-radius:2px; background:rgba(38,37,43,.16); overflow:hidden; }
+  .pv-tourbar b { display:block; height:100%; background:var(--brand); transform-origin:left; transform:scaleX(0); }
   .pv-scrim { position:fixed; inset:0; background:rgba(15,16,20,.36); display:none; align-items:center; justify-content:center; z-index:20; }
   .pv-scrim.show { display:flex; }
+  #pvScrim { z-index:30; }   /* share opens above the estimate */
   .pv-modal { width:360px; padding:24px; border-radius:20px; background:#fff; box-shadow:0 24px 64px rgba(0,0,0,.22); }
   .pv-modal h3 { margin:0 0 4px; font-size:20px; line-height:28px; } .pv-modal .sub { margin:0 0 16px; font-size:14px; color:var(--sub); }
   .pv-qr { display:flex; justify-content:center; padding:16px; background:#f6f7f9; border-radius:14px; margin-bottom:16px; }
   .pv-url { display:flex; gap:8px; } .pv-url input { flex:1; height:36px; border:1px solid var(--line); border-radius:10px; padding:0 10px;
             font-size:14px; font-family:inherit; color:var(--sub); background:#f6f7f9; min-width:0; }
-  .pv-hint { position:absolute; left:50%; top:88px; transform:translateX(-50%); font-size:12px; color:var(--sub); z-index:4;
-             background:var(--glass); padding:6px 12px; border-radius:999px; transition:opacity .6s; pointer-events:none; white-space:nowrap; }
-  .pv-tourbar { position:absolute; left:50%; top:88px; transform:translateX(-50%); display:flex; gap:4px; z-index:5;
-                width:min(360px, calc(100vw - 48px)); opacity:0; transition:opacity .4s; pointer-events:none; }
-  .pv-tourbar.show { opacity:1; }
-  .pv-tourbar i { flex:1; height:3px; border-radius:2px; background:rgba(27,29,34,.16); overflow:hidden; }
-  .pv-tourbar b { display:block; height:100%; background:var(--ink); transform-origin:left; transform:scaleX(0); }
-  #pvScrim { z-index:30; }   /* share opens above the estimate */
-  .pv-btn[aria-disabled=true] { opacity:.45; pointer-events:none; }
-  a.pv-btn { text-decoration:none; }
   .pv-quote { width:min(880px, calc(100vw - 32px)); height:min(88vh, 1100px); padding:0; display:flex; flex-direction:column; overflow:hidden; }
   .pv-qhead { display:flex; align-items:center; gap:8px; padding:14px 14px 14px 24px; border-bottom:1px solid var(--line); }
   .pv-qhead h3 { margin:0; flex:1; }
-  .pv-qbody { flex:1; overflow:auto; background:#eef0f3; padding:16px; display:flex; flex-direction:column; align-items:center; gap:12px;
-              -webkit-overflow-scrolling:touch; }
+  .pv-qbody { flex:1; overflow:auto; background:#eef0f3; padding:16px; display:flex; flex-direction:column; align-items:center; gap:12px; -webkit-overflow-scrolling:touch; }
   .pv-qbody canvas { width:100%; max-width:800px; height:auto; background:#fff; border-radius:6px; box-shadow:0 2px 10px rgba(0,0,0,.08); }
   .pv-qmsg { margin:auto; text-align:center; color:var(--sub); font-size:14px; line-height:20px; }
-  .pv-spin { width:28px; height:28px; margin:0 auto 12px; border:3px solid rgba(61,61,245,.2); border-top-color:var(--brand);
-             border-radius:50%; animation:pvspin .8s linear infinite; }
+  .pv-spin { width:28px; height:28px; margin:0 auto 12px; border:3px solid rgba(96,70,239,.2); border-top-color:var(--brand); border-radius:50%; animation:pvspin .8s linear infinite; }
   @keyframes pvspin { to { transform:rotate(360deg); } }
   .pv-qfoot { display:flex; gap:8px; justify-content:flex-end; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
   /* touch screens: 44 px targets */
-  @media (pointer:coarse) { .pv-btn, .pv-chip { height:44px; font-size:15px; } .pv-btn svg { width:20px; height:20px; } }
-  /* narrow phones with the close button (in the editor modal): the buttons need the whole row */
-  @media (max-width:420px) { .pv.embed .pv-title { display:none; } }
-  @media (max-width:640px) {
-    .pv-bar { left:12px; right:12px; top:calc(12px + env(safe-area-inset-top)); gap:8px; }
-    .pv-title { padding:8px 12px; } .pv-title b { font-size:17px; line-height:24px; } .pv-title span { display:none; }
-    .pv-actions { padding:6px; gap:6px; }
-    .pv-btn { height:44px; padding:0 14px; font-size:15px; border-radius:12px; justify-content:center; }
-    .pv-btn svg { width:20px; height:20px; }
-    .pv-actions .pv-btn:not(.primary) { width:44px; padding:0; }      /* icon only; 견적 보기 keeps its word */
-    .pv-actions .pv-btn:not(.primary) .lb { display:none; }
-    .pv-dock { bottom:calc(16px + env(safe-area-inset-bottom)); }
-    .pv-chip { height:44px; padding:0 18px; font-size:15px; }
-    .pv-focus { left:12px; right:12px; width:auto; bottom:calc(88px + env(safe-area-inset-bottom)); }
-    .pv-focus .pv-btn { width:100%; }
-    .pv-hint { top:calc(84px + env(safe-area-inset-top)); }
-    .pv-tourbar { top:calc(80px + env(safe-area-inset-top)); }
-    .pv-modal { width:calc(100vw - 32px); box-sizing:border-box; }
+  @media (pointer:coarse) { .pv-btn, .pv-chip { height:44px; } .pv-btn svg { width:20px; height:20px; } .pv-row { min-height:44px; } .pv-piece { padding:10px 8px; } }
+  @media (max-width:1100px) { .pv-crumb { display:none; } }
+  /* phones: header, room chip, bottom sheet, drawer */
+  @media (max-width:760px) {
+    .pv { --top:calc(60px + env(safe-area-inset-top)); }
+    .pv-top { padding:env(safe-area-inset-top) 12px 0; gap:8px; }
+    .pv-desk { display:none !important; } .pv-mob { display:inline-flex; }
+    .pv-actions { gap:6px; }
+    .pv-btn { height:44px; padding:0 12px; border-radius:12px; }
+    .pv-btn.icon { width:44px; padding:0; } .pv-btn.icon .lb { display:none; }
+    .pv-roombar { display:flex; gap:8px; position:absolute; left:12px; top:calc(var(--top) + 12px); z-index:5; }
+    .pv-roombar .pv-btn { box-shadow:var(--sh); border-radius:12px; }
+    .pv-menu { position:absolute; left:0; top:52px; min-width:200px; max-width:calc(100vw - 24px); max-height:50vh; overflow-y:auto; padding:6px; display:none; z-index:8; }
+    .pv-menu.show { display:block; }
+    .pv-menu .pv-row { min-height:44px; }
+    .pv-side { position:fixed; left:0; top:0; bottom:0; width:min(86vw, 340px); max-height:none; border-radius:0 20px 20px 0; z-index:26;
+               transform:translateX(-105%); transition:transform .28s; padding-top:env(safe-area-inset-top); }
+    .pv-side.open { transform:none; }
+    .pv-sh .pv-btn { display:inline-flex; }
+    .pv-sfoot { display:flex; }
+    .pv-dscrim { position:fixed; inset:0; background:rgba(15,16,20,.36); z-index:25; display:none; }
+    .pv-dscrim.show { display:block; }
+    .pv-info { left:8px; right:8px; top:auto; bottom:calc(8px + env(safe-area-inset-bottom)); width:auto; max-height:46%; border-radius:20px; z-index:7; padding:8px 16px 16px; }
+    .pv-handle { display:block; width:40px; height:4px; border-radius:2px; background:#d8d6de; margin:0 auto 8px; }
+    .pv-info h3 { font-size:20px; }
+    .pv-wide, .pv-note { display:none !important; }   /* the sheet already says room and category under the name */
+    .pv-dock { bottom:calc(16px + var(--sheet) + env(safe-area-inset-bottom)); padding:4px; gap:2px; }
+    .pv-chip { height:44px; padding:0 10px; font-size:14px; gap:4px; } .pv-chip svg { display:none; }
+    .pv-layer { display:inline-flex; position:absolute; left:50%; transform:translateX(-50%); z-index:5; box-shadow:var(--sh);
+                bottom:calc(16px + 52px + 8px + var(--sheet) + env(safe-area-inset-bottom)); border-radius:12px; }
+    .pv-cadbar { right:12px; bottom:calc(16px + 52px + 8px + env(safe-area-inset-bottom)); }
+    .pv-hint { top:calc(var(--top) + 68px); }
+    .pv-tourbar { top:calc(var(--top) + 68px); }
+    .pv-modal { width:calc(100vw - 32px); }
     .pv-quote { width:100vw; height:100%; border-radius:0; }
     .pv-qhead { padding-top:calc(14px + env(safe-area-inset-top)); }
     .pv-qbody { padding:12px 8px; }
     .pv-qfoot .pv-btn { flex:1; }
-  }`;
+  }
+  @media (max-width:420px) { .pv.embed .pv-brand b { display:none; } }
+  @media (max-width:380px) { .pv-logo { display:none; } .pv-btn { padding:0 10px; } }
+`;
   document.head.appendChild(css);
   const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const I = {
@@ -1731,25 +1805,61 @@ await (async function presentation() {
     down: icon('<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>'),
     fit: icon('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   };
+  Object.assign(I, {
+    home: icon('<path d="M3 11l9-8 9 8M5 9.5V21h14V9.5M10 21v-6h4v6"/>'), chev: icon('<path d="M6 9l6 6 6-6"/>'),
+    chevR: icon('<path d="M9 6l6 6-6 6"/>'), layers: icon('<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>'),
+    image: icon('<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-9 9"/>'),
+    room: icon('<path d="M4 20V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v15M3 20h18M9 20v-6h6v6"/>'),
+    cube: icon('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>'),
+    grid: icon('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/>'),
+    cadI: icon('<rect x="4" y="4" width="16" height="16" rx="1"/><path d="M4 10h7v10M11 14h9"/>'),
+  });
+  const LOGO = `<svg class="pv-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20L10 5l5 10"/><path d="M13 20l8-12"/></svg>`;
   const root = document.createElement('div'); root.className = EMBED ? 'pv embed' : 'pv';
   root.innerHTML = `
-    <div class="pv-bar">
-      <div class="pv-card pv-title"><b>고품질 3D</b><span>${rooms.length ? `공간 ${rooms.length}곳 · 드래그로 둘러보세요` : '드래그로 둘러보세요'}</span></div>
-      <div class="pv-card pv-actions">
-        <button class="pv-btn" id="pvTour">${I.play}<span class="lb">둘러보기</span></button>
-        <button class="pv-btn" id="pvShare">${I.share}<span class="lb">공유</span></button>
-        <button class="pv-btn primary" id="pvQuote">${I.quote}<span class="lb">견적 보기</span></button>
-        ${EMBED ? `<button class="pv-btn" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
+    <header class="pv-top">
+      <div class="pv-brand">${LOGO}<b>고품질 3D</b></div>
+      <nav class="pv-crumb" id="pvCrumb" aria-label="위치"></nav>
+      <div class="pv-actions">
+        <button class="pv-btn pv-mob" id="pvSpaces">${I.room}<span class="lb">공간</span></button>
+        <button class="pv-btn pv-desk js-tour" id="pvTour">${I.play}<span class="lb">둘러보기</span></button>
+        <button class="pv-btn icon pv-shotbtn" id="pvShotTop" aria-label="이미지 저장">${I.image}<span class="lb">이미지 저장</span></button>
+        <button class="pv-btn pv-desk js-share" id="pvShare">${I.share}<span class="lb">공유</span></button>
+        <button class="pv-btn primary" id="pvQuote">${I.quote}<span class="lb">전체 견적</span></button>
+        ${EMBED ? `<button class="pv-btn icon" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
       </div>
+    </header>
+    <div class="pv-dscrim" id="pvDScrim"></div>
+    <aside class="pv-card pv-side" id="pvSide" aria-label="공간 목록">
+      <div class="pv-sh"><span>공간<small id="pvSideCount"></small></span><button class="pv-btn pv-mob" id="pvSideX" aria-label="닫기">${I.close}</button></div>
+      <div class="pv-list" id="pvList"></div>
+      <div class="pv-opts" id="pvOpts">
+        <div class="pv-opt" id="pvOptLayer"><span>공간 레이어</span><button class="pv-sw" id="pvSwLayer" role="switch" aria-checked="true" aria-label="공간 레이어"><i></i></button></div>
+        <div class="pv-opt" id="pvOptPick"><span>가구 선택</span><button class="pv-sw" id="pvSwPick" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div>
+      </div>
+      <div class="pv-sfoot"><button class="pv-btn js-tour" id="pvTour2">${I.play}<span class="lb">둘러보기</span></button>
+        <button class="pv-btn js-share" id="pvShare2">${I.share}<span class="lb">공유</span></button></div>
+    </aside>
+    <div class="pv-roombar" id="pvRoomBar">
+      <div style="position:relative"><button class="pv-btn" id="pvRoomChip"><span id="pvRoomChipT">전체 공간</span>${I.chev}</button>
+        <div class="pv-card pv-menu" id="pvMenu"></div></div>
+      <button class="pv-btn" id="pvAllBtn" style="display:none">전체 공간</button>
     </div>
     <div class="pv-labels" id="pvLabels"></div>
+    <svg class="pv-sel" id="pvSel"><path d=""/></svg><div class="pv-tag" id="pvTag"></div>
     <div class="pv-cad" id="pvCad" aria-label="도면"><img id="pvCadImg" alt="도면" draggable="false"></div>
     <div class="pv-card pv-cadbar hide" id="pvCadBar">
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
+    <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
     <div class="pv-card pv-dock" id="pvDock"></div>
-    <div class="pv-card pv-focus" id="pvFocus"><small id="pvFocusCat"></small><p id="pvFocusName"></p>
-      <button class="pv-btn primary" id="pvFocusQuote">${I.quote}견적 보기</button></div>
+    <aside class="pv-card pv-info" id="pvInfo" aria-label="선택한 가구">
+      <div class="pv-handle"></div>
+      <div class="pv-ih"><h2>선택한 가구</h2><button class="pv-btn" id="pvDesel">선택 해제</button></div>
+      <h3 id="pvPName"></h3><div class="pv-psub" id="pvPSub"></div>
+      <dl class="pv-dl" id="pvPDl"></dl>
+      <p class="pv-note">가구와 그림자는 고정되어 있어요. 선택하면 확대해서 정보만 보여줘요.</p>
+    </aside>
     <div class="pv-tourbar" id="pvTourBar" aria-hidden="true"></div>
     <div class="pv-hint" id="pvHint">${matchMedia('(pointer:coarse)').matches ? '드래그로 회전 · 두 손가락으로 확대' : '드래그로 회전 · 휠로 확대'}</div>
     <div class="pv-scrim" id="pvQuoteScrim"><div class="pv-modal pv-quote" role="dialog" aria-label="견적서">
@@ -1869,13 +1979,16 @@ await (async function presentation() {
     run();
   }
   const tourBar = el('pvTourBar');
+  const tourBtns = root.querySelectorAll('.js-tour');
   function setTour(on) {
     if (mode === 'plan' || cad.on) on = false;   // the plan and the drawing stay still
     const was = touring;
     touring = on;
     tour.dwell = null;
-    el('pvTour').setAttribute('aria-disabled', mode === 'plan' || cad.on ? 'true' : 'false');
-    el('pvTour').innerHTML = on ? `${I.pause}<span class="lb">멈추기</span>` : `${I.play}<span class="lb">둘러보기</span>`;
+    tourBtns.forEach(b => {
+      b.setAttribute('aria-disabled', mode === 'plan' || cad.on ? 'true' : 'false');
+      b.innerHTML = on ? `${I.pause}<span class="lb">멈추기</span>` : `${I.play}<span class="lb">둘러보기</span>`;
+    });
     tourBar.classList.toggle('show', on && tour.stops.length > 0);
     if (on && !was) {
       el('pvHint').style.opacity = '0';
@@ -1888,7 +2001,7 @@ await (async function presentation() {
   // the user takes over: stop the automatic motion (the button turns it back on)
   renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; controls.enabled = true; });
   renderer.domElement.addEventListener('wheel', () => { if (touring) setTour(false); }, { passive: true });
-  el('pvTour').onclick = () => setTour(!touring);
+  tourBtns.forEach(b => { b.onclick = () => { setTour(!touring); closeDrawer(); }; });
 
   // Pick the viewpoint by looking out from the main furniture in 16 directions and keeping the one with the
   // longest clear line (walls, doors and other furniture block it). The room box alone fails for L-shaped
@@ -1973,12 +2086,12 @@ await (async function presentation() {
     const target = best.eye.clone().addScaledVector(best.look, best.L * 0.75).setY(0.9);
     return { eye: best.eye, target };
   }
-  let active = null;
-  function show(r, done = null, fromTour = false) {
-    if (touring && !fromTour) setTour(false);            // a room chip ends the tour
+  let active = null, selected = null, layerOn = true, pickOn = true;
+  function show(r, done = null, fromTour = false, keepSel = false) {
+    if (touring && !fromTour) setTour(false);            // a room pick ends the tour
     active = r;
-    root.querySelectorAll('.pv-chip[data-id]').forEach(b => b.classList.toggle('on', b.dataset.id === (r ? r.id : '')));
-    const f = el('pvFocus');
+    if (!keepSel) selected = null;
+    refreshUi();
     if (cad.on) { cad.fit(r); return; }
     if (mode === 'plan') {
       const p = planPose(r ? V(r.min) : flat.min, r ? V(r.max) : flat.max, r ? 1.25 : 1.16);
@@ -1992,21 +2105,14 @@ await (async function presentation() {
       }, PLAN_FOV);
       return;
     }
-    f.classList.remove('show');
     if (!r) {
       mode = 'overview';
       flyTo(home.pos.clone(), home.target.clone(), 1600, done, FOV_3D, { arc: true, tour: fromTour });
       return;
     }
-    el('pvFocusCat').textContent = `${r.name} · ${r.main.category || '메인 가구'}`;
-    el('pvFocusName').textContent = r.main.name || '';
     const { eye, target } = roomPose(r);
     mode = 'room';
-    flyTo(eye, target, 1700, () => {
-      void f.offsetWidth;                                   // restart the card's fade-in on every arrival
-      f.classList.add('show');
-      done && done();
-    }, roomFov(), { arc: true, tour: fromTour });
+    flyTo(eye, target, 1700, () => done && done(), roomFov(), { arc: true, tour: fromTour });
   }
   // ---- 평면 (plan): the same baked 3D seen straight from above through a narrow lens (12°), so walls stand
   // almost upright like a drawing. Drag pans, pinch / wheel zooms, two fingers turn. Room names float on top.
@@ -2033,31 +2139,28 @@ await (async function presentation() {
     if ((mode === 'plan') === on) return;
     planView = on;
     setTour(false);
-    el('pvFocus').classList.remove('show');
     if (on) {
       clipLock = true;
       mode = 'plan';
-      el('pvTour').setAttribute('aria-disabled', 'true');
+      tourBtns.forEach(b => b.setAttribute('aria-disabled', 'true'));
       camera.far = 2000; camera.updateProjectionMatrix();
       controls.screenSpacePanning = true;
       controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
       controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
-      el('pvLabels').classList.add('show');
       const hint = el('pvHint');
       hint.textContent = matchMedia('(pointer:coarse)').matches ? '드래그로 이동 · 두 손가락으로 확대·회전' : '드래그로 이동 · 휠로 확대 · 오른쪽 드래그로 회전';
       hint.style.opacity = '1'; clearTimeout(hint._t); hint._t = setTimeout(() => { hint.style.opacity = '0'; }, 3500);
-      show(active);
+      show(active, null, false, true);
     } else {
       mode = 'overview';
       Object.assign(controls.mouseButtons, keep.buttons); Object.assign(controls.touches, keep.touches);
       controls.minPolarAngle = keep.min; controls.maxPolarAngle = keep.max; controls.screenSpacePanning = keep.ssp;
       controls.minDistance = 0; controls.maxDistance = Infinity;
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();
-      el('pvLabels').classList.remove('show');
-      el('pvTour').setAttribute('aria-disabled', 'false');
+      tourBtns.forEach(b => b.setAttribute('aria-disabled', 'false'));
       flyTo(home.pos.clone(), home.target.clone(), 1300, () => {
         clipLock = false;
-        if (active) show(active);
+        if (active) show(active, null, false, true);
       }, FOV_3D);
     }
   }
@@ -2067,8 +2170,12 @@ await (async function presentation() {
     return { s, p: new THREE.Vector3((r.min[0] + r.max[0]) / 2, flat.min.y, (r.min[2] + r.max[2]) / 2) };
   });
   const _p = new THREE.Vector3();
+  // room labels: the 공간 레이어, shown from above (overview, plan), not from inside a room
   function placeLabels() {
-    if (mode !== 'plan' || !labels.length) return;
+    drawSel();
+    const vis = layerOn && !cad.on && (mode === 'plan' || mode === 'overview');
+    el('pvLabels').classList.toggle('show', vis);
+    if (!vis || !labels.length) return;
     camera.updateMatrixWorld();
     for (const l of labels) {
       _p.copy(l.p).project(camera);
@@ -2078,8 +2185,8 @@ await (async function presentation() {
   addEventListener('resize', placeLabels);
 
   const dock = el('pvDock');
-  const chip = (label, onclick, data) => {
-    const b = document.createElement('button'); b.className = 'pv-chip'; b.textContent = label; b.onclick = onclick;
+  const chip = (label, onclick, data, ico) => {
+    const b = document.createElement('button'); b.className = 'pv-chip'; b.innerHTML = `${ico || ''}<span>${label}</span>`; b.onclick = onclick;
     Object.assign(b.dataset, data); dock.appendChild(b); return b;
   };
   // ---- 도면 (CAD): web/plan.svg from pipeline/scene_plan.py (walls cut at 1 m, doors, furniture, area, size,
@@ -2092,7 +2199,8 @@ await (async function presentation() {
     if (!cad.vb) return;
     const [vx, vy, vw, vh] = cad.vb;
     const box = r ? [r.min[0] * 1000, r.min[2] * 1000, (r.max[0] - r.min[0]) * 1000, (r.max[2] - r.min[2]) * 1000] : [vx, vy, vw, vh];
-    const W = cadBox.clientWidth, H = cadBox.clientHeight, top = 84, bottom = W < 640 ? 170 : 88;   // clear of the bars
+    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = 84, bottom = W0 < 760 ? 170 : 88;   // clear of the bars
+    const L = W0 >= 760 && rooms.length ? 304 : 0, W = W0 - L;                                          // and of the left panel
     const Hv = H - top - bottom;
     cad.rot = (W < Hv) !== (vw < vh) ? 90 : 0;
     const [bw, bh] = cad.rot ? [box[3], box[2]] : [box[2], box[3]];                    // on screen
@@ -2100,7 +2208,7 @@ await (async function presentation() {
     cad.s = k * vw / cadImg.naturalWidth;                                              // image px -> screen px
     const cx = box[0] + box[2] / 2 - vx, cy = box[1] + box[3] / 2 - vy;               // box centre in the image (mm)
     // rotate(90deg) sends (x, y) to (-y, x)
-    cad.x = W / 2 - (cad.rot ? -cy : cx) * k;
+    cad.x = L + W / 2 - (cad.rot ? -cy : cx) * k;
     cad.y = top + Hv / 2 - (cad.rot ? cx : cy) * k;
     cadImg.style.transition = 'transform .5s cubic-bezier(.2,.7,.2,1)'; cadApply();
     setTimeout(() => { cadImg.style.transition = ''; }, 520);
@@ -2111,14 +2219,14 @@ await (async function presentation() {
     if (toCad !== cad.on) {
       cad.on = toCad;
       cadBox.classList.toggle('show', toCad); el('pvCadBar').classList.toggle('hide', !toCad);
+      el('pvLayerBtn').style.visibility = toCad ? 'hidden' : '';
       if (toCad) {
-        setTour(false); el('pvFocus').classList.remove('show'); el('pvLabels').classList.remove('show');
+        setTour(false); selected = null; refreshUi();
         const hint = el('pvHint');
         hint.textContent = matchMedia('(pointer:coarse)').matches ? '드래그로 이동 · 두 손가락으로 확대' : '드래그로 이동 · 휠로 확대';
         hint.style.opacity = '1'; clearTimeout(hint._t); hint._t = setTimeout(() => { hint.style.opacity = '0'; }, 3000);
         cad.fit(active);
       }
-      else if (mode === 'plan') el('pvLabels').classList.add('show');
     }
     if (!toCad) setPlan(view === 'plan');
   }
@@ -2129,8 +2237,7 @@ await (async function presentation() {
     cadImg.onload = () => { if (cad.on) cad.fit(active); };
     cadImg.src = 'plan.svg';
     el('pvCadDl').href = 'plan.svg';
-    const b = chip('도면', () => setView('cad'), { view: 'cad' });
-    dock.insertBefore(b, el('pvDiv') || null);
+    chip('CAD 평면도 보기', () => setView('cad'), { view: 'cad' }, I.cadI);
   }).catch(() => {});
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
@@ -2156,13 +2263,198 @@ await (async function presentation() {
   addEventListener('resize', () => { if (cad.on) cad.fit(active); });
   el('pvCadFit').onclick = () => cad.fit(null);
 
-  chip('3D', () => setView('3d'), { view: '3d' }).classList.add('on');
-  chip('평면', () => setView('plan'), { view: 'plan' });
-  if (rooms.length) {
-    dock.appendChild(Object.assign(document.createElement('span'), { className: 'pv-div', id: 'pvDiv' }));
-    chip('전체', () => show(null), { id: '' }).classList.add('on');
-    rooms.forEach(r => chip(r.name, () => show(r), { id: r.id }));
+  chip('3D 보기', () => setView('3d'), { view: '3d' }, I.cube).classList.add('on');
+  chip('평면도 보기', () => setView('plan'), { view: 'plan' }, I.grid);
+
+  // ---- 공간 목록 · 집기 목록 · 선택한 가구 (pieces come from scene_info.json; older bakes have rooms only)
+  // Furniture is merged into the baked cells, so a piece is picked by its box, not by its mesh. Selecting only zooms
+  // to it and shows what the model knows: name, category, model size. Nothing moves or hides.
+  const dupe = {};
+  const pieces = [];
+  rooms.forEach(r => (r.pieces || []).forEach((p, i) => {
+    const k = r.id + '|' + p.name; dupe[k] = (dupe[k] || 0) + 1;
+    pieces.push({ room: r, p, key: r.id + ':' + i, n: dupe[k], k, box: new THREE.Box3(V(p.min), V(p.max)) });
+  }));
+  pieces.forEach(s => { s.label = dupe[s.k] > 1 ? `${s.p.name} ${s.n}` : s.p.name; });
+  const fmt = n => Math.round(n).toLocaleString('en-US');
+  const sizeOf = s => {
+    const m = s.p.size_mm || [(s.p.max[0] - s.p.min[0]) * 1000, (s.p.max[2] - s.p.min[2]) * 1000, (s.p.max[1] - s.p.min[1]) * 1000];
+    return `${fmt(m[0])} × ${fmt(m[1])} × ${fmt(m[2])} mm`;
+  };
+  const h = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
+  const txt = (tag, cls, text) => { const n = h(tag, cls); n.textContent = text; return n; };
+  const side = el('pvSide'), isPhone = () => matchMedia('(max-width:760px)').matches;
+  function openDrawer() { side.classList.add('open'); el('pvDScrim').classList.add('show'); }
+  function closeDrawer() { side.classList.remove('open'); el('pvDScrim').classList.remove('show'); }
+  el('pvSpaces').onclick = openDrawer; el('pvSideX').onclick = closeDrawer; el('pvDScrim').onclick = closeDrawer;
+  if (!rooms.length) { side.style.display = 'none'; el('pvSpaces').style.display = 'none'; el('pvRoomBar').style.display = 'none'; el('pvLayerBtn').style.display = 'none'; }
+  el('pvOptPick').style.display = pieces.length ? '' : 'none';
+  el('pvSideCount').textContent = rooms.length ? ` ${rooms.length}곳` : '';
+
+  function rowBtn(ico, text, count, on, fn) {
+    const b = h('button', 'pv-row' + (on ? ' on' : ''), ico);
+    b.append(txt('span', '', text));
+    if (count) b.append(txt('em', '', count));
+    b.onclick = fn; return b;
   }
+  function renderSide() {
+    const list = el('pvList'); list.replaceChildren();
+    list.append(rowBtn(I.home, '전체 공간', '', !active && !selected, () => { show(null); closeDrawer(); }));
+    for (const r of rooms) {
+      const on = active === r, ps = pieces.filter(s => s.room === r);
+      list.append(rowBtn(I.room, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); if (!ps.length) closeDrawer(); }));
+      if (on && ps.length) {
+        const sub = h('div', 'pv-sub'); sub.append(txt('h4', '', `집기 보기 · ${ps.length}개`));
+        for (const s of ps) {
+          const b = h('button', 'pv-piece' + (selected === s ? ' on' : ''));
+          b.append(document.createTextNode(s.label));
+          b.append(txt('small', '', [s.p.category, sizeOf(s)].filter(Boolean).join(' · ')));
+          b.onclick = () => { selectPiece(s); closeDrawer(); };
+          sub.append(b);
+        }
+        list.append(sub);
+        if (selected && selected.room === r) sub.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }
+  function renderInfo() {
+    const box = el('pvInfo');
+    box.classList.toggle('show', !!selected);
+    root.classList.toggle('pv-has-sel', !!selected);
+    if (selected) {
+      const s = selected;
+      el('pvPName').textContent = s.label;
+      el('pvPSub').textContent = [s.room.name, s.p.category].filter(Boolean).join(' · ');
+      const dl = el('pvPDl'); dl.replaceChildren();
+      const row = (k, v, note, cls) => { const d = h('div', cls); d.append(txt('dt', '', k)); const dd = txt('dd', '', v); if (note) dd.append(txt('small', '', note)); d.append(dd); dl.append(d); };
+      row('공간', s.room.name, '', 'pv-wide');
+      if (s.p.category) row('분류', s.p.category, '', 'pv-wide');
+      row('크기', sizeOf(s), '모델 기준 · 가로 × 깊이 × 높이');
+    }
+    // phones: the dock and the layer button sit above the sheet
+    requestAnimationFrame(() => root.style.setProperty('--sheet', selected && isPhone() ? box.offsetHeight + 8 + 'px' : '0px'));
+  }
+  function renderCrumb() {
+    const c = el('pvCrumb'); c.replaceChildren();
+    const part = (t, fn) => { const b = txt('button', '', t); b.onclick = fn; c.append(b); };
+    const sep = () => c.append(txt('i', '', '›'));
+    part('전체 공간', () => show(null));
+    if (active) { sep(); part(active.name, () => show(active)); }
+    if (selected) { sep(); part(selected.label, () => {}); }
+    el('pvRoomChipT').textContent = active ? active.name : '전체 공간';
+    el('pvAllBtn').style.display = active ? '' : 'none';
+    const menu = el('pvMenu'); menu.replaceChildren();
+    menu.append(rowBtn(I.home, '전체 공간', '', !active, () => { menu.classList.remove('show'); show(null); }));
+    rooms.forEach(r => menu.append(rowBtn(I.room, r.name, '', active === r, () => { menu.classList.remove('show'); show(r); })));
+  }
+  el('pvRoomChip').onclick = e => { e.stopPropagation(); el('pvMenu').classList.toggle('show'); };
+  addEventListener('click', () => el('pvMenu').classList.remove('show'));
+  el('pvAllBtn').onclick = () => show(null);
+  function refreshUi() { renderSide(); renderInfo(); renderCrumb(); placeLabels(); }
+  // switches: 공간 레이어 (room names on the picture), 가구 선택 (click a piece to select)
+  const setSw = (id, on) => el(id).setAttribute('aria-checked', on ? 'true' : 'false');
+  const setLayer = on => { layerOn = on; setSw('pvSwLayer', on); el('pvLayerBtn').setAttribute('aria-pressed', on); el('pvLayerBtn').classList.toggle('on', on); placeLabels(); requestRender(); };
+  el('pvSwLayer').onclick = () => setLayer(!layerOn); el('pvLayerBtn').onclick = () => setLayer(!layerOn);
+  el('pvSwPick').onclick = () => { pickOn = !pickOn; setSw('pvSwPick', pickOn); if (!pickOn) clearSel(); };
+  el('pvDesel').onclick = () => clearSel();
+  el('pvLayerBtn').classList.add('on');
+
+  function clearSel() { selected = null; refreshUi(); }
+  function selectPiece(s, fly = true) {
+    if (touring) setTour(false);
+    selected = s; active = s.room;
+    refreshUi();
+    if (fly && !cad.on && mode !== 'plan') {
+      mode = 'room';
+      const { eye, target } = piecePose(s);
+      flyTo(eye, target, 1400, () => drawSel(), roomFov(), { arc: true });
+    }
+  }
+  // frame one piece: the clearest of 16 directions (walls and other furniture block a view), leaning towards where
+  // the camera already is, from a little above
+  function piecePose(s) {
+    const mn = s.box.min, mx = s.box.max, c = mn.clone().add(mx).multiplyScalar(.5), size = mx.clone().sub(mn);
+    const rad = Math.max(size.length() / 2, 0.3), elev = 0.42;
+    const fitAng = Math.min(THREE.MathUtils.degToRad(roomFov()) / 2, lensHalfW());
+    const want = THREE.MathUtils.clamp(rad / Math.sin(fitAng) * 1.2, 1.6, 12);
+    const pref = camera.position.clone().sub(c).setY(0);
+    if (pref.lengthSq() > 1e-4) pref.normalize(); else pref.set(0, 0, 0);
+    const look = c.clone().setY(mn.y + size.y * 0.45);
+    let best = null;
+    for (let k = 0; k < 16; k++) {
+      const a = k / 16 * Math.PI * 2, dir = new THREE.Vector3(Math.cos(a) * Math.cos(elev), Math.sin(elev), Math.sin(a) * Math.cos(elev));
+      ray.set(look.clone().addScaledVector(dir, rad + 0.05), dir); ray.far = want;   // start outside the piece's own mesh
+      const hit = ray.intersectObjects(scene.children, true).find(o => o.object.visible && o.object.isMesh);
+      const d = Math.min(want, hit ? rad + 0.05 + hit.distance - 0.3 : want);
+      const score = d / want + 0.5 * Math.max(0, new THREE.Vector3(dir.x, 0, dir.z).normalize().dot(pref));
+      if (d > rad * 1.05 && (!best || score > best.score)) best = { dir, d, score };
+    }
+    if (!best) best = { dir: new THREE.Vector3(0.7, 0.45, 0.7).normalize(), d: want };
+    const eye = look.clone().addScaledVector(best.dir, best.d);
+    eye.y = Math.max(eye.y, 0.6);
+    return { eye, target: look };
+  }
+  // outline of the selected piece: the silhouette of its box on screen (an SVG over the picture)
+  const _c = new THREE.Vector3(), svgSel = el('pvSel'), tag = el('pvTag');
+  function drawSel() {
+    if (!selected || cad.on) { svgSel.classList.remove('show'); tag.classList.remove('show'); return; }
+    camera.updateMatrixWorld(); camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+    const b = selected.box, pts = [];
+    for (let i = 0; i < 8; i++) {
+      _c.set(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z);
+      if (_c.clone().applyMatrix4(camera.matrixWorldInverse).z > -0.05) { svgSel.classList.remove('show'); tag.classList.remove('show'); return; }
+      _c.project(camera); pts.push([(_c.x + 1) / 2 * innerWidth, (1 - _c.y) / 2 * innerHeight]);
+    }
+    pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+    const cross = (o, p, q) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+    const half = pp => { const o = []; for (const p of pp) { while (o.length > 1 && cross(o[o.length - 2], o[o.length - 1], p) <= 0) o.pop(); o.push(p); } return o; };
+    const lo = half(pts), up = half([...pts].reverse());
+    const hull = [...lo.slice(0, -1), ...up.slice(0, -1)];
+    // round the corners a little: pull each vertex 6 px along its edges and curve through it
+    const n = hull.length, R = 6, parts = [];
+    for (let i = 0; i < n; i++) {
+      const p0 = hull[(i + n - 1) % n], p1 = hull[i], p2 = hull[(i + 1) % n];
+      const u = [p0[0] - p1[0], p0[1] - p1[1]], w = [p2[0] - p1[0], p2[1] - p1[1]];
+      const lu = Math.hypot(...u) || 1, lw = Math.hypot(...w) || 1, ru = Math.min(R, lu / 2), rw = Math.min(R, lw / 2);
+      const a = [p1[0] + u[0] / lu * ru, p1[1] + u[1] / lu * ru], c2 = [p1[0] + w[0] / lw * rw, p1[1] + w[1] / lw * rw];
+      parts.push(`${i ? 'L' : 'M'}${a[0].toFixed(1)} ${a[1].toFixed(1)}Q${p1[0].toFixed(1)} ${p1[1].toFixed(1)} ${c2[0].toFixed(1)} ${c2[1].toFixed(1)}`);
+    }
+    svgSel.firstElementChild.setAttribute('d', parts.join('') + 'Z');
+    svgSel.classList.add('show');
+    const top = Math.min(...hull.map(p => p[1])), cx = hull.reduce((m, p) => m + p[0], 0) / n;
+    tag.textContent = `${selected.room.name} · ${selected.label} 선택됨`;
+    const tw = tag.offsetWidth || 160, ty = Math.max(top - 14, 76 + (isPhone() ? 60 : 0) + 20);
+    tag.style.transform = `translate(${Math.min(Math.max(cx, tw / 2 + 8), innerWidth - tw / 2 - 8)}px, ${ty}px) translate(-50%, -100%)`;
+    tag.classList.add('show');
+  }
+  const _ndc = new THREE.Vector2(), _bx = new THREE.Box3();
+  // the nearest piece under (x, y) that no wall stands in front of
+  function pickAt(cx, cy) {
+    ray.setFromCamera(_ndc.set(cx / innerWidth * 2 - 1, -(cy / innerHeight) * 2 + 1), camera);
+    ray.far = 1e4;
+    const pt = new THREE.Vector3(), hits = [];
+    for (const s of pieces) { _bx.copy(s.box).expandByScalar(0.03); if (ray.ray.intersectBox(_bx, pt)) hits.push({ s, d: pt.distanceTo(ray.ray.origin) }); }
+    hits.sort((a, b) => a.d - b.d);
+    for (const hit of hits.slice(0, 6)) {
+      ray.far = hit.d;
+      if (ray.intersectObjects(scene.children, true).some(o => o.object.visible && o.object.isMesh && o.distance < hit.d - 0.1)) continue;
+      // overlapping boxes (a table inside a bigger zone): the smaller one
+      const vol = s => { const z = s.box.getSize(new THREE.Vector3()); return z.x * z.y * z.z; };
+      return hits.filter(o => o.d <= hit.d + 0.3).map(o => o.s).sort((a, b) => vol(a) - vol(b))[0];
+    }
+    return null;
+  }
+  let down = null;
+  renderer.domElement.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId }; });
+  renderer.domElement.addEventListener('pointerup', e => {
+    if (!down || down.id !== e.pointerId) return;
+    const click = Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6 && performance.now() - down.t < 600 && e.button === 0;
+    down = null;
+    if (!click || !pickOn || !pieces.length || cad.on) return;
+    const s = pickAt(e.clientX, e.clientY);
+    if (s) selectPiece(s); else if (selected) clearSel();
+  });
+  refreshUi();
 
   // ---- estimate (견적서): the same table as the editor's 실시간 견적서 (furniture, finishes, prices) as a PDF,
   // shown here with download and share. Inside the editor (?embed=1) the editor makes the PDF on request.
@@ -2178,7 +2470,7 @@ await (async function presentation() {
     for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
     return u.href;
   };
-  if (!EMBED && !quotePath) { el('pvQuote').style.display = 'none'; el('pvFocusQuote').style.display = 'none'; }
+  if (!EMBED && !quotePath) el('pvQuote').style.display = 'none';
   const qBody = el('pvQuoteBody');
   const qMsg = (text, spin) => {
     const box = Object.assign(document.createElement('div'), { className: 'pv-qmsg' });
@@ -2243,7 +2535,6 @@ await (async function presentation() {
   }
   const closeQuote = () => el('pvQuoteScrim').classList.remove('show');
   el('pvQuote').onclick = openQuote;
-  el('pvFocusQuote').onclick = openQuote;
   el('pvQuoteX').onclick = closeQuote;
   el('pvQuoteScrim').onclick = e => { if (e.target === el('pvQuoteScrim')) closeQuote(); };
   el('pvQuoteShare').onclick = () => openShare(viewerLink({ open: 'quote' }), '견적서 공유', 'QR을 찍으면 견적서와 3D를 함께 볼 수 있어요.');
@@ -2262,7 +2553,8 @@ await (async function presentation() {
     } catch (e) { el('pvQr')?.replaceWith(Object.assign(document.createElement('div'), { textContent: 'QR을 만들지 못했습니다. 주소를 복사해 주세요.' })); }
   }
   const closeShare = () => el('pvScrim').classList.remove('show');
-  el('pvShare').onclick = () => {
+  const onShare = () => {
+    closeDrawer();
     openShare();
     // inside the editor: put the estimate into the shared link too, so a phone that scans the QR gets 견적 보기
     if (EMBED && !quotePath) askEditor().then(p => {
@@ -2270,10 +2562,11 @@ await (async function presentation() {
       if (el('pvScrim').classList.contains('show') && el('pvShareTitle').textContent === '공유하기') openShare();
     }, () => {});
   };
+  root.querySelectorAll('.js-share').forEach(b => { b.onclick = onShare; });
   el('pvShareClose').onclick = closeShare;
   el('pvScrim').onclick = e => { if (e.target === el('pvScrim')) closeShare(); };
   // 이미지 저장: the current view as a PNG (phones: the share sheet, so it can go to the photo album)
-  el('pvShot').onclick = async () => {
+  const saveImage = async () => {
     controls.update(); renderView();
     const url = renderer.domElement.toDataURL('image/png');
     const name = `고품질3D_${new Date().toLocaleDateString('sv-SE')}.png`;
@@ -2281,6 +2574,7 @@ await (async function presentation() {
     if (LOW && navigator.canShare?.({ files: [file] })) { navigator.share({ files: [file], title: name }).catch(() => {}); return; }
     Object.assign(document.createElement('a'), { href: url, download: name }).click();
   };
+  el('pvShot').onclick = saveImage; el('pvShotTop').onclick = saveImage;
   if (el('pvNative')) el('pvNative').onclick = () => navigator.share({ title: document.title, url: shareLink }).catch(() => {});
   el('pvCopy').onclick = async () => {
     try { await navigator.clipboard.writeText(shareLink); } catch { el('pvUrl').select(); document.execCommand('copy'); }
@@ -2290,11 +2584,13 @@ await (async function presentation() {
     if (e.key === 'Escape') {
       if (el('pvScrim').classList.contains('show')) closeShare();
       else if (el('pvQuoteScrim').classList.contains('show')) closeQuote();
+      else if (el('pvSide').classList.contains('open')) closeDrawer();
+      else if (selected) clearSel();
       else if (EMBED) window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*');
     }
     if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
-  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView };
+  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView, selectPiece, clearSel, pieces, pickAt };
   setTour(false);   // still until 둘러보기 is pressed
   if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
