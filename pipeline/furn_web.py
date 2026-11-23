@@ -512,6 +512,14 @@ def split_by_material(src):
         faces = order[bounds[m]:bounds[m + 1]]
         if not len(faces):
             continue
+        # drop faces that use one vertex twice (a decimated piece can leave a few): validate() would remove
+        # them after the loops are laid out and the custom normals would no longer line up (1p-kTB62TB6DyX4-mV4jFA)
+        cnt = lt[faces]
+        ok = np.fromiter((len(set(lv[s:s + c].tolist())) == c for s, c in zip(ls[faces].tolist(), cnt.tolist())),
+                         bool, len(faces))
+        faces = faces[ok]
+        if not len(faces):
+            continue
         cnt = lt[faces]
         loops = np.repeat(ls[faces] - np.r_[0, np.cumsum(cnt)[:-1]], cnt) + np.arange(cnt.sum())
         used, newv = np.unique(lv[loops], return_inverse=True)
@@ -528,7 +536,10 @@ def split_by_material(src):
             nm.attributes.new('sharp_face', 'BOOLEAN', 'FACE').data.foreach_set('value', sharp[faces])
         nm.update()
         nm.validate(clean_customdata=False)
-        nm.normals_split_custom_set(cn[loops].tolist())
+        if len(nm.loops) == len(loops):
+            nm.normals_split_custom_set(cn[loops].tolist())
+        else:                      # validate() still removed something: keep its own smooth normals
+            print('FURN_WEB normals skipped', me.materials[m].name, len(loops), '->', len(nm.loops), flush=True)
         o = bpy.data.objects.new(me.materials[m].name, nm)
         o.matrix_world = src.matrix_world
         src.users_collection[0].objects.link(o)
