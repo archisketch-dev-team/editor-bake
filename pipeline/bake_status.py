@@ -38,6 +38,8 @@ if a.state in FILES:
     st.setdefault('files', {})[a.state] = files
 if a.error:
     st['error'] = a.error
+elif a.state != 'failed':
+    st.pop('error', None)                      # a resumed bake that went on: the old failure no longer holds
 t0 = st['history'][0]['at'] if st['history'] else now
 st['history'].append({'state': a.state, 'at': now, 'since_start_s': round(now - t0, 1)})
 tmp = p.with_name('.bake_status.tmp')

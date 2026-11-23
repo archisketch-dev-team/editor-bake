@@ -16,8 +16,8 @@ ISM_MODE=all: weight 1 on every island texel (the whole sheet is smoothed).
 Margin texels next to an island are refreshed from the island's smoothed edge (ISM_MARGIN rounds).
 
 UV islands: faces joined across an edge whose two ends have the same UV on both sides (vectorised).
-Island id per texel: Python rasterisation for small meshes, a 1-sample Cycles EMIT bake of the island id
-(face attribute, margin 0) for big ones (ISM_BAKE_IDS=auto: > 300 000 faces).
+Island id per texel: vectorised rasterisation of the texels each triangle overlaps (the bake's coverage);
+ISM_BAKE_IDS=1: a 1-sample Cycles EMIT bake of the island id (face attribute, margin 0) instead.
 
 Run: blender -b <prebake_combined.blend> --python island_smooth.py -- <object> <uv_layer> <dn_exr> [<dn_exr> ...]
      (in place; tile number from the file name, <name>.<tile>.exr)
@@ -40,6 +40,18 @@ T0, T1 = float(os.environ.get('ISM_T0', '0.02')), float(os.environ.get('ISM_T1',
 MARGIN = int(os.environ.get('ISM_MARGIN', '4'))
 SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 t_start = time.perf_counter()
+
+
+def mem(tag):
+    """resident / peak memory (GB) at a step: where a heavy floorplan peaks"""
+    try:
+        st = dict(l.split(':', 1) for l in open('/proc/self/status') if l.startswith(('VmRSS', 'VmHWM')))
+        print('ISM_MEM', tag, {k: round(int(v.split()[0]) / 1048576, 2) for k, v in st.items()}, flush=True)
+    except OSError:
+        pass
+
+
+mem('open')
 obj = bpy.data.objects[obj_name]
 me = obj.data
 nf, nl = len(me.polygons), len(me.loops)
@@ -82,29 +94,65 @@ def size_of(p):
 
 SIZES = {int(p.rsplit('.', 2)[-2]): size_of(p) for p in paths}
 use_bake = os.environ.get('ISM_BAKE_IDS', 'auto')
-use_bake = (nf > 300_000) if use_bake == 'auto' else use_bake == '1'
+# auto: the vectorised raster_ids for every mesh (residential: 0.006 % of the texels differ from the bake);
+# ISM_BAKE_IDS=1 still bakes the ids with Cycles
+use_bake = use_bake == '1'
 
 
 def raster_ids(tile, w, h):
+    """Island id per texel, as the lightmap bake covers texels: Blender 5.3 bakes every texel a triangle
+    overlaps (conservative rasterisation), so a texel takes the island of a triangle (fan of each face) that
+    overlaps its square; where triangles overlap, the later face wins. Vectorised by bounding box size.
+    The Cycles id bake this replaces held 7 GB more than the open scene on the 5 M-face office (over 16 GB)
+    and stalled at the agent memory limit (2026-11-23); texel centres only missed 5 % of the baked texels."""
     ids = np.full((h, w), -1, np.int32)
+    faces = np.nonzero(ftile == tile)[0]
+    if not len(faces):
+        return ids
     ox, oy = (tile - 1001) % 10, (tile - 1001) // 10
-    for f in np.nonzero(ftile == tile)[0]:
-        s, n = ls[f], lt[f]
-        P = (uv[s:s + n] - (ox, oy)) * (w, h)
-        for t in range(1, n - 1):
-            (ax, ay), (bx, by), (qx, qy) = P[0], P[t], P[t + 1]
-            x0, y0 = max(int(np.floor(min(ax, bx, qx))), 0), max(int(np.floor(min(ay, by, qy))), 0)
-            x1, y1 = min(int(np.ceil(max(ax, bx, qx))), w), min(int(np.ceil(max(ay, by, qy))), h)
-            if x1 <= x0 or y1 <= y0:
-                continue
-            d = (by - qy) * (ax - qx) + (qx - bx) * (ay - qy)
-            if abs(d) < 1e-12:
-                continue
-            yy, xx = np.mgrid[y0:y1, x0:x1]; px = xx + .5; py = yy + .5
-            l1 = ((by - qy) * (px - qx) + (qx - bx) * (py - qy)) / d
-            l2 = ((qy - ay) * (px - qx) + (ax - qx) * (py - qy)) / d
-            ins = (l1 >= -1e-6) & (l2 >= -1e-6) & (1 - l1 - l2 >= -1e-6)
-            ids[y0:y1, x0:x1][ins] = isl[f]
+    n = lt[faces] - 2                                         # fan triangles per face
+    faces = faces[n > 0]; n = n[n > 0]
+    tri_face = np.repeat(faces, n)
+    k = np.arange(len(tri_face)) - np.repeat(np.cumsum(n) - n, n)   # triangle number inside its face
+    first = ls[tri_face]
+    P = (uv.astype(np.float64) - (ox, oy)) * (w, h)
+    a, b, c = P[first], P[first + 1 + k], P[first + 2 + k]
+    d = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    sgn = np.sign(d)
+    # edges p -> q with the inside on the left (counter-clockwise after the sign)
+    edges = [(a, b), (b, c), (c, a)]
+    lo = np.floor(np.minimum(np.minimum(a, b), c)).astype(np.int64)
+    hi = np.ceil(np.maximum(np.maximum(a, b), c)).astype(np.int64)
+    lo = np.maximum(lo, 0); hi = np.minimum(hi, (w, h))
+    size = hi - lo
+    keep = (size[:, 0] > 0) & (size[:, 1] > 0) & (np.abs(d) >= 1e-12)
+    order = np.flatnonzero(keep)                              # triangle order = face order (later wins)
+    win = np.full(h * w, -1, np.int64)
+    span = size[order].max(1)
+    lower = 0
+    for s in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096):
+        sel = order[(span > lower) & (span <= s)]
+        lower = s
+        if not len(sel):
+            continue
+        gy, gx = np.divmod(np.arange(s * s), s)
+        step = max(1, (1 << 22) // (s * s))
+        for c0 in range(0, len(sel), step):
+            t = sel[c0:c0 + step]
+            ok = (gx[None] < size[t, 0, None]) & (gy[None] < size[t, 1, None])
+            ti, gi = np.nonzero(ok)
+            tt = t[ti]
+            x = lo[tt, 0] + gx[gi]; y = lo[tt, 1] + gy[gi]
+            px, py = x + .5, y + .5
+            ins = np.ones(len(tt), bool)
+            for p, q in edges:
+                ex, ey = (q[tt, 0] - p[tt, 0]) * sgn[tt], (q[tt, 1] - p[tt, 1]) * sgn[tt]
+                # the edge function at the texel corner furthest inside: > 0 when the square reaches in
+                e = ex * (py - p[tt, 1]) - ey * (px - p[tt, 0]) + 0.5 * (np.abs(ex) + np.abs(ey))
+                ins &= e > 1e-9 * (np.abs(ex) + np.abs(ey))
+            np.maximum.at(win, (y * w + x)[ins], tt[ins])
+    hit = win >= 0
+    ids.ravel()[hit] = isl[tri_face[win[hit]]]
     return ids
 
 
@@ -188,7 +236,9 @@ def bake_ids():
             with bpy.context.temp_override(edit_image=img):
                 bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=w, height=h, float=True, alpha=False)
         tn.image = img
+        mem(f'ids_before_bake_{group[0]}')
         bpy.ops.object.bake(type='EMIT')
+        mem(f'ids_after_bake_{group[0]}')
         img.filepath_raw = os.path.join(d, 'ids.<UDIM>.exr'); img.file_format = 'OPEN_EXR'; img.save()
         bpy.data.images.remove(img)
         for t in group:
@@ -210,6 +260,7 @@ hk = hashlib.sha1()
 for arr in (uv, ls, lt, lv):
     hk.update(np.ascontiguousarray(arr).tobytes())
 hk.update(json.dumps(sorted(set(SIZES.values()))).encode())   # sheet size only: one id cache for any subset of sheets
+hk.update(b'conservative-1')   # ids of texels the bake covers (raster_ids); caches of the old centre test differ
 CACHE = os.environ.get('ISM_IDS_CACHE')
 cfile = os.path.join(CACHE, f'{obj_name}_{hk.hexdigest()[:16]}.npz') if CACHE else None
 ids_from = 'bake' if use_bake else 'raster'
@@ -233,6 +284,7 @@ if cache_needs_write or SEAM:
     nxt = np.arange(nl) + 1
     nxt[ls + lt - 1] = ls
     isl = island_labels()
+    mem('island_labels')
     n_isl = int(isl.max()) + 1
     t_isl = time.perf_counter() - start
 
@@ -260,6 +312,7 @@ if cfile and cache_needs_write:
 if os.environ.get('ISM_SAVE_IDS'):
     np.savez_compressed(os.environ['ISM_SAVE_IDS'], **{str(t): v for t, v in ID.items()})
 t_ids += time.perf_counter() - start
+mem('ids')
 
 
 def box(x, r):
@@ -508,6 +561,7 @@ for p in paths:
     else:
         save_tile(p, im, a, out, inside)
         del a, rgb, out
+    mem(f'sheet_{tile}')
 
 seam_st = {}
 if SEAM:
