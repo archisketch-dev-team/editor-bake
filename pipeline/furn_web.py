@@ -219,8 +219,17 @@ if SHEETS_ONLY:
     print('FURN_WEB sheets-only done', flush=True)
     sys.exit(0)
 
+import resource
+
+
+def mem(stage):
+    print('FURN_WEB_MEM', stage, f'{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1048576:.1f}GB peak',
+          flush=True)
+
+
 bpy.ops.wm.open_mainfile(filepath=str(work / ('furn_unwrap_high.blend' if HIGH else 'furn_unwrap.blend')))
 scene = bpy.data.scenes['Scene']
+mem('open')
 
 # ---------------------------------------------------------------- environment
 env_node = next((n for n in scene.world.node_tree.nodes if n.type == 'TEX_ENVIRONMENT' and n.image), None)
@@ -289,6 +298,9 @@ def save_tex(img):
     c.file_format = 'PNG'
     c.save()
     bpy.data.images.remove(c)
+    # img.copy() decoded the source; drop its pixels again. 724 textures of an office stayed decoded at once
+    # (+6.8 GB before the furniture was even split, 1p-kTB62TB6DyX4-mV4jFA).
+    img.buffers_free()
     saved_tex[img.name] = 'ftex/' + path.name
     return saved_tex[img.name]
 
@@ -446,6 +458,7 @@ def high_material(mat):
         px = np.empty(len(c.pixels), np.float32)
         c.pixels.foreach_get(px)
         bpy.data.images.remove(c)
+        s[0].buffers_free()
         a = px.reshape(-1, 4)[:, 3 if s[1] == 'Alpha' else 0] * ap_scale
         # Engine rule (PBR_shader_001): alpha = ColorRamp(AP) with AP >= 0.8 -> 1,
         # so a door whose AP texture sits at 0.94 is fully opaque.
@@ -649,6 +662,7 @@ def export_space(packed_file):
 
 packed_space = os.environ.get('WEB_PACKED_SPACE')
 scene_manifest = export_space(packed_space) if packed_space else None
+mem('space exported')
 
 
 meshes, exported = [], []
@@ -703,6 +717,11 @@ for obj_name, prefix in OBJECTS.items():
     me.polygons.foreach_set('material_index', np.array([key_index[k] for k in zip(mat_index.tolist(), face_tile.tolist())],
                                                        dtype=np.int32))
     me.update()
+    del uv, orig, loop_mat
+    for img in bpy.data.images:              # anything else decoded on the way (environment, alpha checks)
+        if img.has_data:
+            img.buffers_free()
+    mem(f'{prefix} uv + materials')
     if FAST_SPLIT:
         split = split_by_material(furn)
     else:
@@ -714,6 +733,11 @@ for obj_name, prefix in OBJECTS.items():
         bpy.ops.mesh.separate(type='MATERIAL')
         bpy.ops.object.mode_set(mode='OBJECT')
         split = list(bpy.context.selected_objects)
+    # the parts hold a full copy of the mesh: the merged source is not exported, free it before the glTF export
+    if split and furn not in split:
+        bpy.data.objects.remove(furn)
+        bpy.data.meshes.remove(me)
+    mem(f'{prefix} split')
     for o in split:
         key_name = o.data.materials[o.data.polygons[0].material_index].name
         mi, ti = map(int, key_name.split('_')[-2:])
@@ -742,10 +766,12 @@ bpy.ops.object.select_all(action='DESELECT')
 for o in exported:
     o.select_set(True)
 glb = web / ('furniture_high.glb' if HIGH else 'furniture.glb')
+mem('before export')
 bpy.ops.export_scene.gltf(filepath=str(glb), export_format='GLB', use_selection=True,
                           export_materials='PLACEHOLDER', export_texcoords=True, export_normals=True,
                           export_tangents=False, export_animations=False, export_cameras=False,
                           export_lights=False, export_apply=False)
+mem('furniture exported')
 
 
 # ---------------------------------------------------------------- wall-gap strips
