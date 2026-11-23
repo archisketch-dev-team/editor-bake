@@ -100,15 +100,21 @@ SRC_SCENE="${EB_SPACE_UNWRAP:-$EB_INPUT_BLEND}"
 # LOD0 (EB_LOD0_ERROR, e.g. 0.001 = 0.1 % of each mesh's size): fewer faces per mesh before anything else
 # (glb-lod-optimizer scripts/build_reduced_blend.py; meshes with shape keys / vertex groups, small meshes and
 # meshes whose bounds move stay as they are). The bake, the web GLB and LOD1 / LOD2 are all made from it.
+# On by default (0.001) since the scene face budget is off: shape-bounded per mesh, instances share it.
+# EB_LOD0_ERROR= (empty) keeps the original meshes.
+EB_LOD0_ERROR="${EB_LOD0_ERROR-0.001}"
+# Loose parts smaller than this (bolts, screws) are deleted first, so LOD0 / LOD1 / LOD2 never carry them.
+# Millimetres; the scene unit is 0.1 m. 0 keeps every part.
+DROP_PART=$(awk -v mm="${EB_DROP_PART_MM:-15}" 'BEGIN { printf "%g", mm / 100 }')
 LOD_TOOL="${EB_LOD_TOOL:-$HOME/.local/webopt/glb-lod-optimizer}"
-if [ -n "${EB_LOD0_ERROR:-}" ]; then
+if [ -n "$EB_LOD0_ERROR" ]; then
   L0="$R/lod0/scene.lod0.blend"
   K_L0=$(key "$SRC_SCENE" "$LOD_TOOL/scripts/build_reduced_blend.py" "$LOD_TOOL/scripts/geometry_glb.js" \
-    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}")
+    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}" "drop $DROP_PART")
   if want space_unwrap && fresh lod0 "$K_L0" "$L0"; then
     require_file "$SRC_SCENE" "scene for LOD0"
     mkdir -p "$R/lod0"; rm -f "$L0" "$L0.json"          # the script refuses to overwrite
-    step lod0 env KIROCREW_SCRATCH="$R/lod0" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
+    step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
       --python "$LOD_TOOL/scripts/build_reduced_blend.py" -- "$L0" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}"
     require_file "$L0" "LOD0 scene"
     done_stage lod0 "$K_L0"
@@ -117,8 +123,8 @@ if [ -n "${EB_LOD0_ERROR:-}" ]; then
 fi
 K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py)")
 FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4
-  # scene face budget (pipeline/furn_lm.py face_plan): part of the furn_unwrap cache key
-  LM_FACE_BUDGET="${EB_FACE_BUDGET:-3000000}" LM_MIN_REPEAT_RATIO="${EB_MIN_REPEAT_RATIO:-0.04}"
+  # scene face budget (pipeline/furn_lm.py face_plan), 0 = off (default): part of the furn_unwrap cache key
+  LM_FACE_BUDGET="${EB_FACE_BUDGET:-0}" LM_MIN_REPEAT_RATIO="${EB_MIN_REPEAT_RATIO:-0.04}"
   LM_MIN_SINGLE_RATIO="${EB_MIN_SINGLE_RATIO:-0.3}" LM_MIN_KEEP_FACES="${EB_MIN_KEEP_FACES:-1500}")
 # material texture limit for the bakes (combined_setup.py), e.g. 512; OFF = full size
 export LM_TEX_LIMIT="${EB_BAKE_TEX_LIMIT:-OFF}"

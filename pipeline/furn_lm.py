@@ -187,7 +187,10 @@ def block_pack(blocks, tile, density):
 # (1p-kTB62TB6DyX4-mV4jFA, 691 placements, 79k-face chairs) needed > 18 GB just to join the pieces and
 # would have shipped a ~800 MB GLB. Above the budget, products placed more than once are simplified
 # first (one ratio for all of them, every placement alike), single pieces only if that is not enough.
-FACE_BUDGET = int(os.environ.get('LM_FACE_BUDGET', 3_000_000))
+# OFF by default (0) since 2026-11-23: one ratio for a whole product broke every piece of the office
+# (chairs at 2 % lost their bases and floated, seats became shards up to 60 mm off). Faces are now cut
+# per mesh, shape-bounded, by the LOD0 step (run_pipeline.sh EB_LOD0_ERROR) before anything else.
+FACE_BUDGET = int(os.environ.get('LM_FACE_BUDGET', 0))
 MIN_REPEAT_RATIO = float(os.environ.get('LM_MIN_REPEAT_RATIO', 0.04))
 MIN_SINGLE_RATIO = float(os.environ.get('LM_MIN_SINGLE_RATIO', 0.3))
 MIN_KEEP_FACES = int(os.environ.get('LM_MIN_KEEP_FACES', 1500))   # a mesh never goes below this (small parts stay)
@@ -216,7 +219,7 @@ def face_plan(srcs):
     rep_f = sum(f for p in placements.values() if len(p) > 1 for f in p.values())
     single_f = total - rep_f
     r_rep = r_single = 1.0
-    if HIGH and total > FACE_BUDGET:
+    if HIGH and FACE_BUDGET > 0 and total > FACE_BUDGET:
         if rep_f:
             r_rep = min(1.0, max(MIN_REPEAT_RATIO, (FACE_BUDGET - single_f) / rep_f))
         if single_f + r_rep * rep_f > FACE_BUDGET and single_f:
