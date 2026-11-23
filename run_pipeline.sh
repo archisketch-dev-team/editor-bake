@@ -104,12 +104,13 @@ SRC_SCENE="${EB_SPACE_UNWRAP:-$EB_INPUT_BLEND}"
 # EB_LOD0_ERROR= (empty) keeps the original meshes.
 EB_LOD0_ERROR="${EB_LOD0_ERROR-0.001}"
 # Loose parts smaller than this (bolts, screws) are deleted first, so LOD0 / LOD1 / LOD2 never carry them.
+# Parts no ray can see from outside their mesh (inner rails, frames) go too (glb-lod-optimizer hidden_parts.py).
 # Millimetres; the scene unit is 0.1 m. 0 keeps every part.
 DROP_PART=$(awk -v mm="${EB_DROP_PART_MM:-15}" 'BEGIN { printf "%g", mm / 100 }')
 LOD_TOOL="${EB_LOD_TOOL:-$HOME/.local/webopt/glb-lod-optimizer}"
 if [ -n "$EB_LOD0_ERROR" ]; then
   L0="$R/lod0/scene.lod0.blend"
-  K_L0=$(key "$SRC_SCENE" "$LOD_TOOL/scripts/build_reduced_blend.py" "$LOD_TOOL/scripts/geometry_glb.js" \
+  K_L0=$(key "$SRC_SCENE" "$LOD_TOOL/scripts/build_reduced_blend.py" "$LOD_TOOL/scripts/hidden_parts.py" "$LOD_TOOL/scripts/geometry_glb.js" \
     "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}" "drop $DROP_PART")
   if want space_unwrap && fresh lod0 "$K_L0" "$L0"; then
     require_file "$SRC_SCENE" "scene for LOD0"

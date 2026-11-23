@@ -1311,6 +1311,51 @@ BURIED_REACH = float(os.environ.get('LM_BURIED_REACH', 3.0))   # 30 cm
 DUP_TOL = 0.005   # 0.5 mm in 10 cm scene units
 
 
+# Above this many faces the joined furniture is not loaded into bmesh: a 22 M-face office
+# (1p-kTB62TB6DyX4-mV4jFA without the face budget, 2026-11-23) was killed (out of memory) in
+# the scene clean-up, bmesh of the whole mesh. Faces are deleted with a geometry-nodes modifier
+# instead (keeps every attribute), and the cross-placement coplanar pass is skipped.
+BMESH_MAX_FACES = int(os.environ.get('LM_BMESH_MAX_FACES', 8_000_000))
+
+
+def delete_faces(obj, drop):
+    """Delete the faces with these indices (and the edges / vertices left unused)."""
+    me = obj.data
+    if len(me.polygons) <= BMESH_MAX_FACES:
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in drop], context='FACES')
+        bm.to_mesh(me)
+        bm.free()
+        return
+    name = '_eb_drop'
+    mask = np.zeros(len(me.polygons), bool)
+    mask[drop] = True
+    me.attributes.new(name, 'BOOLEAN', 'FACE').data.foreach_set('value', mask)
+    del mask
+    ng = bpy.data.node_groups.new('_eb_delete_faces', 'GeometryNodeTree')
+    ng.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    gi, go = ng.nodes.new('NodeGroupInput'), ng.nodes.new('NodeGroupOutput')
+    de = ng.nodes.new('GeometryNodeDeleteGeometry')
+    de.domain = 'FACE'
+    de.mode = 'ALL'
+    na = ng.nodes.new('GeometryNodeInputNamedAttribute')
+    na.data_type = 'BOOLEAN'
+    na.inputs['Name'].default_value = name
+    ng.links.new(gi.outputs[0], de.inputs['Geometry'])
+    ng.links.new(na.outputs['Attribute'], de.inputs['Selection'])
+    ng.links.new(de.outputs['Geometry'], go.inputs[0])
+    mod = obj.modifiers.new('eb_delete_faces', 'NODES')
+    mod.node_group = ng
+    with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+    if name in obj.data.attributes:
+        obj.data.attributes.remove(obj.data.attributes[name])
+    bpy.data.node_groups.remove(ng)
+
+
 def remove_duplicate_faces(obj, coplanar=True, cross_piece_only=False):
     """Delete faces that repeat another face exactly: same centre and area within
     DUP_TOL, same vertex count, normal in the same direction. Uploaded models carry
@@ -1339,12 +1384,7 @@ def remove_duplicate_faces(obj, coplanar=True, cross_piece_only=False):
         keep[first] = True
     drop = np.flatnonzero(~keep)
     if len(drop):
-        bm = bmesh.new()
-        bm.from_mesh(me)
-        bm.faces.ensure_lookup_table()
-        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in drop], context='FACES')
-        bm.to_mesh(me)
-        bm.free()
+        delete_faces(obj, drop)
     if cross_piece_only and 'lm_piece' in me.attributes and os.environ.get('LM_CROSS_COPLANAR', '1') == '1':
         return int(len(drop)) + cross_piece_coplanar(obj)
     return int(len(drop)) + (remove_coplanar_overlaps(obj) if coplanar else 0)
@@ -1493,6 +1533,10 @@ def cross_piece_coplanar(obj):
     that can touch another placement at all, so the same faces are tested as before."""
     me = obj.data
     n = len(me.polygons)
+    if n > BMESH_MAX_FACES:
+        print('FURN_LM cross-piece coplanar: skipped,', n, 'faces >', BMESH_MAX_FACES,
+              '(bmesh of the whole mesh does not fit in memory)', flush=True)
+        return 0
     t0 = time.perf_counter()
     pid = np.empty(n, np.int32); me.attributes['lm_piece'].data.foreach_get('value', pid)
     cen = np.empty(n * 3, np.float32); me.polygons.foreach_get('center', cen); cen = cen.reshape(-1, 3)
@@ -1748,10 +1792,14 @@ def mark_buried(obj):
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     me = obj.data
-    bm = bmesh.new()
-    bm.from_mesh(me)
-    tree = BVHTree.FromBMesh(bm)
-    bm.free()
+    if len(me.polygons) > BMESH_MAX_FACES:
+        # no bmesh copy of a huge mesh (see BMESH_MAX_FACES); only the hit normal is used here
+        tree = BVHTree.FromObject(obj, bpy.context.evaluated_depsgraph_get())
+    else:
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        tree = BVHTree.FromBMesh(bm)
+        bm.free()
     n = len(me.polygons)
     cen = np.empty(n * 3, np.float32); me.polygons.foreach_get('center', cen)
     nrm = np.empty(n * 3, np.float32); me.polygons.foreach_get('normal', nrm)
