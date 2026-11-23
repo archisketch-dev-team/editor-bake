@@ -267,10 +267,15 @@ bake_pages() {
   IFS=',' read -ra gpus <<< "${EB_GPU_IDS:-0}"
   local groups="$EB_PAGE_GROUPS"
   if [[ "$groups" == auto:* ]]; then   # auto:N = the atlas pages of this scene, N per worker (any floorplan)
-    groups=$(python3 - "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${groups#auto:}" <<'PY'
+    groups=$(python3 - "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${groups#auto:}" "${EB_PAGE_HEAVY_FACES:-3000000}" <<'PY'
 import json, re, sys
 line = next(l for l in open(sys.argv[1], errors='replace') if l.startswith('PHASE_END setup'))
-tiles, n = json.loads(re.search(r'\{.*\}', line).group())['tiles'], int(sys.argv[2])
+info = json.loads(re.search(r'\{.*\}', line).group())
+tiles, n = info['tiles'], int(sys.argv[2])
+# Heavy scene: one page per worker. Every worker holds the whole scene in Cycles plus its pages;
+# 2 pages of 4096 on a 5 M-face office passed 17 GB, 1 page peaked at 15.3 GB (2026-11-23).
+if info.get('faces', 0) > int(sys.argv[3]):
+    n = 1
 print(' '.join(','.join(map(str, tiles[i:i + n])) for i in range(0, len(tiles), n)))
 PY
 ) || return $?

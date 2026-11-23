@@ -14,14 +14,25 @@ import numpy as np
 T_START = time.perf_counter()
 
 
+def _rss_gb():
+    """Resident / peak memory of this Blender process (GB): where a heavy scene peaks."""
+    try:
+        st = dict(l.split(':', 1) for l in open('/proc/self/status') if l.startswith(('VmRSS', 'VmHWM')))
+        return {k: round(int(v.split()[0]) / 1048576, 2) for k, v in st.items()}
+    except OSError:
+        return {}
+
+
 def phase_begin(name):
     """Markers for qa/bake_timing.py: the Cycles log lines (--debug-cycles) and the GPU
     monitor samples between BEGIN and END belong to this phase."""
     print('PHASE_BEGIN', name, f'{time.time():.3f}', flush=True)
+    print('MEM', name, 'begin', json.dumps(_rss_gb()), flush=True)
     return time.perf_counter()
 
 
 def phase_end(name, t0, **info):
+    print('MEM', name, 'end', json.dumps(_rss_gb()), flush=True)
     print('PHASE_END', name, f'{time.perf_counter() - t0:.2f}', f'{time.time():.3f}', json.dumps(info), flush=True)
 
 
@@ -49,11 +60,32 @@ if os.environ.get('LM_NO_SOLVER') == '1':
                 n_off += 1
     print('SOLVER_OFF', n_off, flush=True)
 
-# UDIM tiles that the SimpleBake UV actually uses.
+# UDIM tiles that the SimpleBake UV actually uses: the page of every face centre, plus every page
+# a UV corner lies clearly inside. A corner a hair outside its page edge (v = -0.0001 next to a
+# bottom-row page, prod office 2026-11-23) named page 996, which is no UDIM page: Blender made no
+# tile for it and the bake stopped on the missing file.
 uv = np.empty(len(me.loops) * 2, dtype=np.float32)
 me.uv_layers[UV].data.foreach_get('uv', uv)
 uv = uv.reshape(-1, 2)
-tiles = sorted(set((1001 + np.floor(uv[:, 0]).astype(int) + 10 * np.floor(uv[:, 1]).astype(int)).tolist()))
+_EPS = 1e-3
+
+
+def _page(u, v):
+    fu, fv = np.floor(u), np.floor(v)
+    ok = (fu >= 0) & (fu < 10) & (fv >= 0)
+    return (1001 + fu + 10 * fv).astype(int), ok
+
+
+_ls = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_start', _ls)
+_lt = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', _lt)
+_ft, _fok = _page(np.add.reduceat(uv[:, 0], _ls) / _lt, np.add.reduceat(uv[:, 1], _ls) / _lt)
+_lp, _lok = _page(uv[:, 0], uv[:, 1])
+_fr = uv - np.floor(uv)
+_lok &= ((_fr > _EPS) & (_fr < 1 - _EPS)).all(1)
+tiles = sorted(set(_ft[_fok].tolist()) | set(_lp[_lok].tolist()))
+_out = int((~_fok).sum())
+if _out:
+    print('UV_OUTSIDE_ATLAS faces', _out, flush=True)
 # LM_TILES=1001,1004: bake only these atlas pages (one worker / GPU per page group). The whole
 # scene stays loaded, so every page still gets the shadows of all space and furniture; faces
 # whose UV lies on another page have no image tile here and are not baked by this worker.
@@ -67,18 +99,25 @@ img_name = f'{obj_name}_combined'
 old = bpy.data.images.get(img_name)
 if old:
     bpy.data.images.remove(old)
+# Page split setup run (LM_SKIP_COMBINED=1): it only orients, bakes the alpha sheet and saves the
+# setup blend; every page worker removes this image and makes its own pages at tile_px. Blank
+# full-size pages here cost 4.2 GB (21 x 4096 float) plus 5.9 GB more when packed (prod office,
+# 2026-11-23, 16 GB before the probe), and each later stage that opens the setup blend loads them
+# again. A small placeholder keeps the same image, tiles and nodes in the blend.
+img_px = 64 if os.environ.get('LM_SKIP_COMBINED') == '1' else tile_px
 # Coverage: the bake image has an alpha channel cleared to 0. Cycles writes alpha 1 on every
 # texel it bakes (margin included), so combined_post can tell an unwritten texel (alpha 0)
 # from a written black one (alpha 1, RGB 0: a real deep shadow). RGB > 0 used to be the test.
-img = bpy.data.images.new(img_name, tile_px, tile_px, alpha=True, float_buffer=True, tiled=True)
+img = bpy.data.images.new(img_name, img_px, img_px, alpha=True, float_buffer=True, tiled=True)
 img.tiles[0].number = tiles[0]
 for t in tiles[1:]:
     img.tiles.new(tile_number=t)
 for t in img.tiles:  # new UDIM tiles have no pixel buffer until filled
     img.tiles.active = t
     with bpy.context.temp_override(edit_image=img):
-        bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
+        bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=img_px, height=img_px, float=True, alpha=True)
 img.file_format = 'OPEN_EXR'
+print('MEM', 'combined_image', len(tiles), json.dumps(_rss_gb()), flush=True)
 # Pack the blank UDIMs only when a setup blend will be saved. Page workers
 # already have initialized buffers and write their baked EXRs directly.
 if os.environ.get('LM_NO_SAVE') != '1':
@@ -234,7 +273,7 @@ def bake_device_line(label):
         'denoise': scene.cycles.use_denoising}), flush=True)
 
 
-phase_end('setup', _t_setup, materials=len(mats), tiles=tiles)
+phase_end('setup', _t_setup, materials=len(mats), tiles=tiles, faces=len(me.polygons))
 if os.environ.get('LM_ORIENT') == '1':
     # root fix: reverse inside-out regions (cheap two-sided probe), then bake one side only
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
