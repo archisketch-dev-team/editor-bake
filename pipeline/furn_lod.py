@@ -15,7 +15,8 @@ as black shards on sofas, pillows and blankets when zoomed out and on phones (de
 pixels 17 vs 2 at the overview, LOD0 1), so LOD2 now only takes a larger error than LOD1.
 Run: python3 furn_lod.py <web_dir>
 Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.0005 m), EB_LOD2_ERROR (0.005 m), EB_LOD_ABSOLUTE (1), EB_LOD_CHUNK_M (2.5)
-Writes <web>/furniture_lod0.glb, furniture_lod1.glb, furniture_lod2.glb, furniture_lods.json.
+Writes <web>/furniture_lod0.glb, furniture_lod1.glb, furniture_lod2.glb, furniture_lods.json. A level that keeps over
+MIN_SHARE of LOD0's triangles is not written: its slot names LOD0 ('same_as').
 """
 import json
 import os
@@ -39,6 +40,8 @@ MODES = {'lod1': '--lightmap-lock', 'lod2': '--lightmap-lock'}
 # layer of thin cloth (1-9 mm below the outer one) came through as black patches on rugs / blankets.
 ABSOLUTE = os.environ.get('EB_LOD_ABSOLUTE', '1') == '1'
 CHUNK = float(os.environ.get('EB_LOD_CHUNK_M', '2.5'))          # = CHUNK in web/index.html
+# A level that keeps more than this share of LOD0's triangles is not delivered (its slot uses LOD0).
+MIN_SHARE = 0.9
 # Switch by the object's on-screen height (share of the viewport height); 10 % margin when coming closer.
 RULES = {'web': {'lod1_below': 0.30, 'lod2_below': 0.10},
          'mobile': {'lod1_below': 0.40, 'lod2_below': 0.15}, 'hysteresis': 0.10}
@@ -155,8 +158,8 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 4, 'errors': ERRORS, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
-            'source': [src.stat().st_size, src.stat().st_mtime_ns]}
+SETTINGS = {'version': 5, 'errors': ERRORS, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+            'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns]}
 if '--print-settings' in sys.argv:
     print(json.dumps(SETTINGS))
     raise SystemExit(0)
@@ -173,25 +176,40 @@ del j, bin_
 lod0 = WEB / 'furniture_lod0.glb'
 write_glb(lod0, cut, data)
 del cut, data
+base = summary(lod0)
+for lod in ERRORS:   # files of an earlier run must not stand in for a level this run skips
+    (WEB / f'furniture_{lod}.glb').unlink(missing_ok=True)
+    (WEB / f'furniture_{lod}.opt.glb').unlink(missing_ok=True)
 with tempfile.TemporaryDirectory(dir=WEB) as tmp:
     stem = Path(tmp) / 'lod'
     tool_err = {lod: round(e / unit, 6) for lod, e in ERRORS.items()}
-    for lod, err in tool_err.items():   # one run per level: the seam mode applies to the whole run
-        r = subprocess.run(['node', str(script), str(lod0), str(stem), str(err),
+    # Coarsest level first: when even LOD2 keeps over MIN_SHARE of the triangles (an office whose
+    # furniture the face budget already cut: LOD1 99.8 %, LOD2 98.8 %, 171 s and 2 x 122 MB for
+    # nothing, 2026-11-23), LOD1 would keep more still, so neither is built and both slots use LOD0.
+    for lod in sorted(tool_err, reverse=True):
+        r = subprocess.run(['node', str(script), str(lod0), str(stem), str(tool_err[lod]),
                             '--codec=none', MODES[lod], *(['--absolute-error'] if ABSOLUTE else [])],
                            capture_output=True, text=True, cwd=TOOL)
         if r.returncode:
             raise SystemExit(f'geometry_glb.js failed ({lod})\n' + r.stderr[-1500:])
-        os.replace(stem.with_name(f'lod.{round(err * 1e6)}ppm.glb'), WEB / f'furniture_{lod}.glb')
+        os.replace(stem.with_name(f'lod.{round(tool_err[lod] * 1e6)}ppm.glb'), WEB / f'furniture_{lod}.glb')
         stem.with_name('lod.json').unlink(missing_ok=True)   # the tool will not overwrite its report
+        if summary(WEB / f'furniture_{lod}.glb')['triangles'] > MIN_SHARE * base['triangles']:
+            break
 
-base = summary(lod0)
 if base['triangles'] != summary(src)['triangles']:
     raise SystemExit('lod0: the cell cut changed the triangle count')
 info = {'lod0': {'model': lod0.name, 'source': src.name, 'cells': n_cells, 'chunk_m': CHUNK,
                  **{k: base[k] for k in ('triangles', 'bytes')}}}
 for lod in ERRORS:
-    s = summary(WEB / f'furniture_{lod}.glb')
+    path = WEB / f'furniture_{lod}.glb'
+    s = summary(path) if path.exists() else None
+    if s is None or s['triangles'] > MIN_SHARE * base['triangles']:
+        # not worth a download: the slot points to LOD0 (web_opt.py / the viewer reuse that file)
+        path.unlink(missing_ok=True)
+        info[lod] = {'model': lod0.name, 'same_as': 'lod0', 'triangles': base['triangles'],
+                     'share': round(s['triangles'] / base['triangles'], 3) if s else None}
+        continue
     # same cells and UV channels as LOD0, otherwise the LOD0 lightmap cannot be reused
     if s['nodes'] != base['nodes'] or s['uv'] != base['uv']:
         raise SystemExit(f'{lod}: node names or UV channels differ from LOD0')

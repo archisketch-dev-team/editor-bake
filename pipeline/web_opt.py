@@ -95,6 +95,9 @@ if USE_LOD and LODS is None:
     lod_tool = Path(os.environ.get('EB_LOD_TOOL', str(Path.home() / '.local/webopt/glb-lod-optimizer')))
     check = {}
     for lod in ('lod1', 'lod2'):
+        if LODS[lod].get('same_as'):
+            check[lod] = {'valid': True, 'same_as': LODS[lod]['same_as']}   # LOD0's own file
+            continue
         v = subprocess.run(['node', str(lod_tool / 'scripts/verify_bake_uv.js'), str(WEB / LODS['lod0']['model']),
                             str(WEB / LODS[lod]['model'])], capture_output=True, text=True, cwd=lod_tool)
         try:
@@ -103,6 +106,8 @@ if USE_LOD and LODS is None:
             check[lod] = {'valid': False, 'error': (v.stderr or v.stdout)[-600:]}
     fallback = {}
     for lod in LOD_LEVELS:
+        if LODS[lod].get('same_as'):
+            continue
         raw = WEB / LODS[lod]['model']
         opt = raw.with_name(raw.stem + '.opt.glb')
         run(GP + ['-i', str(raw), '-o', str(opt)])
@@ -110,6 +115,9 @@ if USE_LOD and LODS is None:
         LODS[lod]['model'] = opt.name
         LODS[lod]['opt_bytes'] = opt.stat().st_size
         rep[opt.name] = round(opt.stat().st_size / 1e6, 1)
+    for lod in LOD_LEVELS:
+        if LODS[lod].get('same_as'):
+            LODS[lod].update(model=LODS['lod0']['model'], opt_bytes=LODS['lod0']['opt_bytes'])
     for lod, finer in (('lod1', 'lod0'), ('lod2', 'lod1')):
         if not check[lod].get('valid'):
             target = fallback.get(finer, finer)
