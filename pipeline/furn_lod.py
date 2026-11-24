@@ -13,8 +13,13 @@ vertices, so no face spans two islands. LOD2 used --permissive (island borders f
 2026-11-22: its faces crossed the gutter between islands and read black from LOD0's lightmap. That showed
 as black shards on sofas, pillows and blankets when zoomed out and on phones (dev bake 0a355151: dark
 pixels 17 vs 2 at the overview, LOD0 1), so LOD2 now only takes a larger error than LOD1.
+Each level aims at half the triangles of the level before it (EB_LOD_RATIO, 0.5): LOD1 = LOD0 / 2 built from
+LOD0, LOD2 = LOD1 / 2 built from LOD1. The error is only the upper limit of a level (EB_LOD1_ERROR 5 mm,
+EB_LOD2_ERROR 20 mm); a cell whose shape cannot lose half within it keeps more (2026-11-24: an error-only
+LOD1 at 0.5 mm kept 99.8 % of an office's LOD0, so it was never delivered).
 Run: python3 furn_lod.py <web_dir>
-Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.0005 m), EB_LOD2_ERROR (0.005 m), EB_LOD_ABSOLUTE (1), EB_LOD_CHUNK_M (2.5)
+Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.005 m), EB_LOD2_ERROR (0.02 m), EB_LOD_RATIO (0.5), EB_LOD_ABSOLUTE (1),
+     EB_LOD_CHUNK_M (2.5)
 Writes <web>/furniture_lod0.glb, furniture_lod1.glb, furniture_lod2.glb, furniture_lods.json. A level that keeps over
 MIN_SHARE of LOD0's triangles is not written: its slot names LOD0 ('same_as').
 """
@@ -31,8 +36,10 @@ import numpy as np
 
 WEB = Path(sys.argv[1]).resolve()                  # absolute: the LOD tool runs in its own folder
 TOOL = Path(os.environ.get('EB_LOD_TOOL', str(Path.home() / '.local/webopt/glb-lod-optimizer')))
-ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.0005')),
-          'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.005'))}
+ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.005')),
+          'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.02'))}
+RATIO = float(os.environ.get('EB_LOD_RATIO', '0.5'))          # triangles of a level / the level it is built from
+SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
 # Seam mode per level (see the docstring): both keep the lightmap-island borders.
 MODES = {'lod1': '--lightmap-lock', 'lod2': '--lightmap-lock'}
 # EB_LOD_ABSOLUTE=1 (default): the errors are metres in the scene. One primitive spans a whole flat
@@ -158,7 +165,7 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 5, 'errors': ERRORS, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+SETTINGS = {'version': 6, 'errors': ERRORS, 'ratio': RATIO, 'source_level': SOURCE, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
             'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns]}
 if '--print-settings' in sys.argv:
     print(json.dumps(SETTINGS))
@@ -183,19 +190,21 @@ for lod in ERRORS:   # files of an earlier run must not stand in for a level thi
 with tempfile.TemporaryDirectory(dir=WEB) as tmp:
     stem = Path(tmp) / 'lod'
     tool_err = {lod: round(e / unit, 6) for lod, e in ERRORS.items()}
-    # Coarsest level first: when even LOD2 keeps over MIN_SHARE of the triangles (an office whose
-    # furniture the face budget already cut: LOD1 99.8 %, LOD2 98.8 %, 171 s and 2 x 122 MB for
-    # nothing, 2026-11-23), LOD1 would keep more still, so neither is built and both slots use LOD0.
-    for lod in sorted(tool_err, reverse=True):
-        r = subprocess.run(['node', str(script), str(lod0), str(stem), str(tool_err[lod]),
-                            '--codec=none', MODES[lod], *(['--absolute-error'] if ABSOLUTE else [])],
+    built = {'lod0': lod0}
+    for lod in ('lod1', 'lod2'):
+        # from the level before it; when that one was not worth delivering, from LOD0 with the combined ratio
+        src_lod = SOURCE[lod] if SOURCE[lod] in built else 'lod0'
+        ratio = RATIO if src_lod == SOURCE[lod] else RATIO ** 2
+        r = subprocess.run(['node', str(script), str(built[src_lod]), str(stem), str(tool_err[lod]),
+                            '--codec=none', MODES[lod], f'--target-ratio={ratio}',
+                            *(['--absolute-error'] if ABSOLUTE else [])],
                            capture_output=True, text=True, cwd=TOOL)
         if r.returncode:
             raise SystemExit(f'geometry_glb.js failed ({lod})\n' + r.stderr[-1500:])
         os.replace(stem.with_name(f'lod.{round(tool_err[lod] * 1e6)}ppm.glb'), WEB / f'furniture_{lod}.glb')
         stem.with_name('lod.json').unlink(missing_ok=True)   # the tool will not overwrite its report
-        if summary(WEB / f'furniture_{lod}.glb')['triangles'] > MIN_SHARE * base['triangles']:
-            break
+        if summary(WEB / f'furniture_{lod}.glb')['triangles'] <= MIN_SHARE * base['triangles']:
+            built[lod] = WEB / f'furniture_{lod}.glb'
 
 if base['triangles'] != summary(src)['triangles']:
     raise SystemExit('lod0: the cell cut changed the triangle count')
@@ -216,6 +225,7 @@ for lod in ERRORS:
     if s['triangles'] > base['triangles']:
         raise SystemExit(f'{lod}: more triangles than LOD0')
     info[lod] = {'model': f'furniture_{lod}.glb', 'max_error_m' if ABSOLUTE else 'max_error': ERRORS[lod],
+                 'target_ratio': RATIO,
                  'mode': MODES[lod].lstrip('-'),
                  'triangles': s['triangles'], 'bytes': s['bytes'], 'share': round(s['triangles'] / base['triangles'], 3)}
 info.update(rules=RULES, lightmap='all LODs use the LOD0 lightmap on TEXCOORD_1', settings=SETTINGS)
