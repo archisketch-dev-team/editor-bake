@@ -507,7 +507,7 @@ xs, ys = [p[0] for p in allpts], [p[1] for p in allpts]
 x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
 W, H = x1 - x0, y1 - y0
 unit = max(W, H) / 100                 # text and line sizes follow the plan size (≈ 1 % of the long side)
-pad = unit * 9
+pad = unit * 9.5                       # room for three dimension strings on every side
 fs, sw = unit * 1.3, unit * 0.08
 # furniture list to the right of the plan: number, name, count, size
 lfs = fs * 0.62
@@ -515,7 +515,7 @@ row = lfs * 2.5
 per_col = max(1, int(H // row))
 cols_n = math.ceil(len(order) / per_col) if order else 0
 col_w = lfs * 21
-legend_w = (pad * 0.6 + cols_n * col_w) if cols_n else 0
+legend_w = (unit + cols_n * col_w) if cols_n else 0
 vb = (x0 - pad, y0 - pad, W + 2 * pad + legend_w, H + 2 * pad + unit * 4)
 
 
@@ -693,38 +693,116 @@ out.append('</g>')
 out += room_labels
 
 
-# overall dimensions: top (width) and left (depth), CAD style with ticks
-def dim(xa, ya, xb, yb, off, text):
-    horizontal = abs(yb - ya) < 1
+# Dimension strings on all four sides, CAD style (ticks, extension lines), from the wall out:
+#   1 openings: the door / window openings in the outer wall and the wall pieces between them
+#   2 rooms:    where the rooms meet that side (partition to partition)
+#   3 overall:  the whole length
+# A tier that adds nothing to the one outside it is left out. Segment text that does not fit is left out (the
+# segment is still drawn); 1 unit = 1 mm.
+SIDE_TOL = 400            # mm: how far past a room / opening edge to test for 'outside the building'
+
+
+def chain(side, cuts, off):
+    """One dimension string along a side ('top', 'bottom', 'left', 'right') through the cut coordinates."""
+    cuts = sorted(cuts)
+    horizontal = side in ('top', 'bottom')
+    sgn = -1 if side in ('top', 'left') else 1
+    base = (y0 if side == 'top' else y1) if horizontal else (x0 if side == 'left' else x1)
+    line = base + sgn * off
+    tsize = fs * .7
     o = []
-    if horizontal:
-        y = ya - off
-        o.append(f'<path d="M{xa:.0f},{ya - unit:.0f} V{y - unit:.0f} M{xb:.0f},{yb - unit:.0f} V{y - unit:.0f} M{xa:.0f},{y:.0f} H{xb:.0f}"/>')
-        o += [f'<path d="M{x - unit * .6:.0f},{y + unit * .6:.0f} L{x + unit * .6:.0f},{y - unit * .6:.0f}"/>' for x in (xa, xb)]
-        o.append(f'<text x="{(xa + xb) / 2:.0f}" y="{y - unit * .8:.0f}" stroke="none" text-anchor="middle">{text}</text>')
-    else:
-        x = xa - off
-        o.append(f'<path d="M{xa - unit:.0f},{ya:.0f} H{x - unit:.0f} M{xb - unit:.0f},{yb:.0f} H{x - unit:.0f} M{x:.0f},{ya:.0f} V{yb:.0f}"/>')
-        o += [f'<path d="M{x - unit * .6:.0f},{y + unit * .6:.0f} L{x + unit * .6:.0f},{y - unit * .6:.0f}"/>' for y in (ya, yb)]
-        cy = (ya + yb) / 2
-        o.append(f'<text x="{x - unit * .8:.0f}" y="{cy:.0f}" stroke="none" text-anchor="middle" '
-                 f'transform="rotate(-90 {x - unit * .8:.0f} {cy:.0f})">{text}</text>')
+    for c in cuts:                                   # extension line from near the plan to just past the line
+        if horizontal:
+            o.append(f'<path d="M{c:.0f},{base + sgn * unit:.0f} V{line + sgn * unit * .6:.0f}"/>')
+        else:
+            o.append(f'<path d="M{base + sgn * unit:.0f},{c:.0f} H{line + sgn * unit * .6:.0f}"/>')
+        t = unit * .5                                 # 45 degree tick
+        o.append(f'<path d="M{(c - t) if horizontal else (line - t):.0f},{(line + t) if horizontal else (c + t):.0f} '
+                 f'L{(c + t) if horizontal else (line + t):.0f},{(line - t) if horizontal else (c - t):.0f}"/>')
+    a, b = cuts[0], cuts[-1]
+    o.append(f'<path d="M{a:.0f},{line:.0f} H{b:.0f}"/>' if horizontal else f'<path d="M{line:.0f},{a:.0f} V{b:.0f}"/>')
+    for p, q in zip(cuts, cuts[1:]):
+        text = fmt(q - p)
+        if q - p < text_w(text, tsize) * 1.15:
+            continue                                  # too short for its number
+        m = (p + q) / 2
+        ty = line - unit * .6 if horizontal else m
+        tx = m if horizontal else line - unit * .6
+        rot = '' if horizontal else f' transform="rotate(-90 {tx:.0f} {ty:.0f})"'
+        o.append(f'<text x="{tx:.0f}" y="{ty:.0f}" stroke="none" text-anchor="middle" font-size="{tsize:.0f}"{rot}>{text}</text>')
     return o
 
 
+def merged(cuts, gap=40):
+    out_ = []
+    for c in sorted(cuts):
+        if not out_ or c - out_[-1] > gap:
+            out_.append(c)
+    return out_
+
+
+def side_cuts(side):
+    horizontal = side in ('top', 'bottom')
+    lo, hi = (x0, x1) if horizontal else (y0, y1)
+
+    room_polys = [r['poly'] for r in rooms]
+
+    def outside(px, py):
+        return not any(inside(q, np.array([px]), np.array([py]))[0] for q in room_polys)
+
+    def near(xs, ys):
+        """On the outer wall of this side: a step past it, toward the side, is outside every room (an inner
+        room or a window in a wall set back from the plan edge counts too, not only those at the edge)."""
+        cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+        step = SIDE_TOL
+        if side == 'top':
+            return outside(cx, min(ys) - step)
+        if side == 'bottom':
+            return outside(cx, max(ys) + step)
+        if side == 'left':
+            return outside(min(xs) - step, cy)
+        return outside(max(xs) + step, cy)
+
+    def span(poly):
+        xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+        return (xs, ys), ((min(xs), max(xs)) if horizontal else (min(ys), max(ys)))
+
+    room_c, open_c = [lo, hi], [lo, hi]
+    for r in rooms:
+        (xs, ys), (a, b) = span(r['poly'])
+        if near(xs, ys):
+            room_c += [a, b]
+    for sh in shapes:
+        if sh['kind'] != 'opening':
+            continue
+        (xs, ys), (a, b) = span(sh['poly'])
+        if near(xs, ys) and b - a > 300:              # doors / windows, not frames seen end-on
+            open_c += [a, b]
+    clip = lambda cs: merged([min(max(c, lo), hi) for c in cs])
+    return clip(open_c), clip(room_c)
+
+
 out.append(f'<g id="dimensions" stroke="#6b7079" stroke-width="{sw:.1f}" fill="#6b7079" font-size="{fs * .8:.0f}">')
-out += dim(x0, y0, x1, y0, unit * 4, fmt(W))
-out += dim(x0, y0, x0, y1, unit * 4, fmt(H))
+n_dims = 0
+for side in ('top', 'bottom', 'left', 'right'):
+    opens, rcuts = side_cuts(side)
+    tiers = [c for c in (opens, rcuts) if len(c) > 2]
+    if len(tiers) == 2 and tiers[0] == tiers[1]:
+        tiers = tiers[:1]
+    for k, cuts in enumerate(tiers):
+        out += chain(side, cuts, unit * (2.2 + 2.2 * k))
+        n_dims += len(cuts) - 1
+    out += chain(side, [x0, x1] if side in ('top', 'bottom') else [y0, y1], unit * (2.2 + 2.2 * len(tiers)))
 out.append('</g>')
 # scale bar (1 m) and title
-sb_y = y1 + pad * .55
+sb_y = y1 + pad + unit
 out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<rect x="{x0:.0f}" y="{sb_y:.0f}" width="1000" height="{unit * .5:.0f}"/>'
            f'<text x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
            f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">{html.escape(TITLE)} · 단위 mm · 1:100 · 벽 단면 {CUT_M:g} m</text></g>')
 # furniture list (legend): number, name, count, size of the product
 if order:
-    lx0 = x1 + pad * 0.6
+    lx0 = x1 + pad + unit
     out.append(f'<g id="furniture-list" font-size="{lfs:.0f}" fill="#1b1d22">'
                f'<text x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록</text>')
     for i, n in enumerate(order):
@@ -743,5 +821,5 @@ out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
 (WEB / 'plan.svg').write_text('\n'.join(out), encoding='utf-8')
 print('SCENE_PLAN', f'rooms {len(rooms)} walls {len(walls)} of {len(caps)}, columns {len(loops)}, '
-      f'furniture {len(furn)} ({len(kinds)} kinds, {len(used)} blocks) openings {len(shapes) - len(furn)}, '
+      f'dimension segments {n_dims}, furniture {len(furn)} ({len(kinds)} kinds, {len(used)} blocks) openings {len(shapes) - len(furn)}, '
       f'{W / 1000:.1f} x {H / 1000:.1f} m')
