@@ -25,7 +25,7 @@ EPS = 0.002
 def _components(n, e1, e2):
     """Union-find over n items, edges (e1, e2): hook the larger root onto the smaller,
     then pointer jumping until flat. O(log n) rounds instead of label propagation."""
-    lab = np.arange(n)
+    lab = np.arange(n, dtype=np.int32 if n < 2 ** 31 else np.int64)
     for _ in range(64):
         while True:                                   # flatten
             nl = lab[lab]
@@ -55,18 +55,43 @@ def parts(me, consistent=False):
     lv = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', lv)
     lv = vid[lv]
     if consistent:
+        # Memory: one int64 key and one sort order per corner (60 M corners on a 20 M-face office are 480 MB
+        # each); the rest is int32 and freed as soon as it is used. The old version held about ten such arrays
+        # at once and passed the 18 GB memory limit after the orient probe. Same edges, same labels.
+        del co, q
         nl = len(lv)
-        lf = np.repeat(np.arange(nf), lt)
-        li = np.arange(nl); nxt = li + 1
-        end = np.repeat(ls + lt, lt); nxt[nxt == end] = np.repeat(ls, lt)[nxt == end]
-        a, b = lv, lv[nxt]
-        key = np.minimum(a, b).astype(np.int64) * (vid.max() + 1) + np.maximum(a, b)
+        lv = vid[lv].astype(np.int32)
+        nvid = int(vid.max()) + 1
+        del vid
+        nxt = np.arange(1, nl + 1, dtype=np.int32)
+        end = np.repeat(ls + lt, lt)
+        wrap = nxt == end
+        nxt[wrap] = np.repeat(ls, lt)[wrap]
+        del end, wrap
+        b = lv[nxt]
+        del nxt
+        fwd = lv < b                                   # corner direction along its edge
+        key = np.minimum(lv, b).astype(np.int64) * nvid + np.maximum(lv, b)
+        del lv, b
         o = np.argsort(key, kind='stable')
-        ks, fs, ds = key[o], lf[o], (a < b)[o]
-        _, start, cnt = np.unique(ks, return_index=True, return_counts=True)
-        two = start[cnt == 2]                          # manifold edges only
+        key = key[o]
+        same = key[1:] == key[:-1]
+        del key
+        # manifold edges: a run of exactly two corners (start s with s + 1 the same edge, s + 2 not)
+        first = np.r_[True, ~same]
+        two = np.flatnonzero(first[:-1] & same & np.r_[~same[1:], True])
+        del same, first
+        ds = fwd[o]
+        del fwd
         ok = ds[two] != ds[two + 1]                    # wound in opposite directions = consistent
-        lab = _components(nf, fs[two[ok]], fs[two[ok] + 1])
+        del ds
+        c1, c2 = o[two[ok]], o[two[ok] + 1]
+        del o, two, ok
+        # face of a corner: the last face starting at or before it
+        e1 = (np.searchsorted(ls, c1, side='right') - 1).astype(np.int32)
+        e2 = (np.searchsorted(ls, c2, side='right') - 1).astype(np.int32)
+        del c1, c2
+        lab = _components(nf, e1, e2)
         _, face_part = np.unique(lab, return_inverse=True)
         return face_part.ravel()
     lab = _components(vid.max() + 1, np.repeat(lv[ls], lt), lv)    # every loop vertex to its face's first
@@ -169,8 +194,8 @@ def reverse_faces(me, faces):
     nf, nl = len(me.polygons), len(me.loops)
     ls = np.empty(nf, np.int32); me.polygons.foreach_get('loop_start', ls)
     lt = np.empty(nf, np.int32); me.polygons.foreach_get('loop_total', lt)
-    perm = np.arange(nl, dtype=np.int64)
-    eperm = np.arange(nl, dtype=np.int64)
+    perm = np.arange(nl, dtype=np.int32)
+    eperm = np.arange(nl, dtype=np.int32)
     cnt = lt[faces].astype(np.int64); s = ls[faces].astype(np.int64)
     k = np.arange(cnt.sum()) - np.repeat(np.r_[0, np.cumsum(cnt)[:-1]], cnt)
     base, n_ = np.repeat(s, cnt), np.repeat(cnt, cnt)
