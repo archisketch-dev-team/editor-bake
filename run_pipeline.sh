@@ -115,7 +115,10 @@ if [ -n "$EB_LOD0_ERROR" ]; then
   if want space_unwrap && fresh lod0 "$K_L0" "$L0"; then
     require_file "$SRC_SCENE" "scene for LOD0"
     mkdir -p "$R/lod0"; rm -f "$L0" "$L0.json"          # the script refuses to overwrite
-    step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
+    # Each product mesh's LOD0 is taken from the cache first (EB_LOD0_CACHE, default <model cache>/lod0);
+    # a mesh not there yet is reduced and stored, so the next scene with that product skips it.
+    step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" \
+      REDUCE_CACHE="${EB_LOD0_CACHE-${EB_MODEL_CACHE:+$EB_MODEL_CACHE/lod0}}" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
       --python "$LOD_TOOL/scripts/build_reduced_blend.py" -- "$L0" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}"
     require_file "$L0" "LOD0 scene"
     done_stage lod0 "$K_L0"
