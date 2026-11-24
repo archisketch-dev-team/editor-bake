@@ -1727,6 +1727,10 @@ await (async function presentation() {
   .pv-layer { display:none; }
   .pv-roombar { display:none; }
   .pv-cad { position:absolute; inset:0; z-index:4; background:#fff; overflow:hidden; touch-action:none; cursor:grab; opacity:0; pointer-events:none; transition:opacity .35s; }
+  .pv-empty { position:absolute; left:50%; top:50%; transform:translate(-50%, -50%); width:min(360px, calc(100% - 48px)); padding:24px;
+    border:1px solid var(--line); border-radius:16px; background:#fafafc; text-align:center; cursor:default; }
+  .pv-empty b { display:block; font-size:16px; line-height:24px; color:var(--ink); margin-bottom:6px; }
+  .pv-empty span { display:block; font-size:14px; line-height:21px; color:var(--sub); }
   .pv-cad.show { opacity:1; pointer-events:auto; }
   .pv-cad:active { cursor:grabbing; }
   .pv-cad img { position:absolute; left:0; top:0; transform-origin:0 0; user-select:none; -webkit-user-drag:none; max-width:none; }
@@ -2379,15 +2383,21 @@ await (async function presentation() {
     }
     if (!toCad) setPlan(view === 'plan');
   }
+  // The CAD button is always there (design). A bake made before plan.svg existed shows how to get one instead.
+  const noPlan = () => {
+    cadImg.remove(); el('pvCadDl').style.display = 'none';
+    const box = h('div', 'pv-empty');
+    box.append(txt('b', '', 'CAD 평면도가 아직 없어요'), txt('span', '', '이 결과는 CAD 평면도 기능 전에 만들어졌어요. 에디터에서 고품질 3D 변환을 다시 하면 함께 만들어져요.'));
+    cadBox.append(box);
+  };
   fetch('plan.svg').then(r => (r.ok ? r.text() : null)).then(text => {
     const m = text && text.match(/viewBox="([-\d. ]+)"/);
-    if (!m) return;
+    if (!m) return noPlan();
     cad.vb = m[1].trim().split(/\s+/).map(Number);
     cadImg.onload = () => { if (cad.on) cad.fit(active); };
     cadImg.src = 'plan.svg';
     el('pvCadDl').href = 'plan.svg';
-    chip(['CAD 평면도 보기', 'CAD'], () => setView('cad'), { view: 'cad' }, I.cadI);
-  }).catch(() => {});
+  }).catch(noPlan).finally(() => chip(['CAD 평면도 보기', 'CAD'], () => setView('cad'), { view: 'cad' }, I.cadI));
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
   let pinch = null;
@@ -2631,7 +2641,15 @@ await (async function presentation() {
     for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
     return u.href;
   };
-  if (!EMBED && !quotePath) el('pvQuote').style.display = 'none';
+  // Opened on its own (a shared link without ?quote=): the newest estimate the editor saved for this project,
+  // through estimates/<projectId>/latest.json ({"path": "<id>/estimate.pdf"}). No estimate yet: the button still
+  // shows (design) and says where to make one.
+  const findQuote = async () => {
+    const r = await fetch(QUOTE_DIR + 'latest.json', { cache: 'no-store' });
+    const p = r.ok ? (await r.json()).path : null;
+    if (!okQuote(p)) throw new Error('아직 만든 견적서가 없어요. 에디터에서 고품질 3D 보기를 열고 견적을 누르면 만들어져요.');
+    return p;
+  };
   const qBody = el('pvQuoteBody');
   const qMsg = (text, spin) => {
     const box = Object.assign(document.createElement('div'), { className: 'pv-qmsg' });
@@ -2686,7 +2704,7 @@ await (async function presentation() {
     qReady(false);
     if (!quotePath) {
       qMsg('견적서를 만들고 있어요', true);
-      try { quotePath = await askEditor(); } catch (e) { qMsg(e.message); return; }
+      try { quotePath = await (EMBED ? askEditor() : findQuote()); } catch (e) { qMsg(e.message || '견적서를 찾지 못했어요.'); return; }
       el('pvUrl').value = viewerLink();
     }
     el('pvQuoteDl').href = quoteUrl();
