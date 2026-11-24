@@ -1654,6 +1654,10 @@ await (async function presentation() {
   .pv-btn:hover { background:#f6f5f8; } .pv-btn:active { transform:scale(.97); }
   .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(46,46,232,.3); }
   .pv-btn.primary:hover { background:#2525d4; }
+  .pv-btn.soft { background:var(--weak); border-color:var(--weak); color:var(--brand); }
+  .pv-btn.soft:hover { background:#e4e4ff; }
+  .pv-shnote { margin:12px 0 0; font-size:12px; line-height:18px; color:var(--sub); }
+  .pv-shnote:empty { display:none; }
   .pv-btn.on { background:var(--weak); border-color:#dadaff; color:var(--brand); }
   .pv-btn svg { width:18px; height:18px; flex:none; }
   .pv-btn[aria-disabled=true] { opacity:.45; pointer-events:none; }
@@ -1793,6 +1797,11 @@ await (async function presentation() {
     .pv-qfoot .pv-btn { flex:1; }
   }
   @media (max-width:420px) { .pv.embed .pv-brand b { display:none; } }
+  /* inside the editor a phone also needs the close button: 공간 / 저장 turn into icons (44 px) so the bar fits */
+  @media (max-width:430px) {
+    .pv.embed .pv-actions .pv-btn:not(.primary) .lb { display:none; }
+    .pv.embed .pv-actions .pv-btn:not(.primary) { width:44px; padding:0; justify-content:center; }
+  }
 
   /* ---- redesign (design mockups ds1): brand blue, docked space panel with icons, pill labels, stage caption, view bar, sheets */
   .pv-top { box-shadow:none; }
@@ -1894,7 +1903,7 @@ await (async function presentation() {
     .pv-x { width:44px; }
     .pv-url .pv-btn { padding:0 12px; }
     .pv-url input { height:44px; }
-    .pv-shact { grid-template-columns:1fr; }
+    .pv-shact { grid-template-columns:1fr 1fr; }
     .pv-quote { border-radius:0; }
   }
   @media (max-width:380px) {
@@ -1944,7 +1953,7 @@ await (async function presentation() {
         <button class="pv-btn pv-mob" id="pvSpaces" aria-label="공간 선택 열기">${I.layers}<span class="lb">공간</span></button>
         <button class="pv-btn pv-desk js-tour" id="pvTour">${I.play}<span class="lb">둘러보기</span></button>
         <button class="pv-btn pv-shotbtn" id="pvShotTop" aria-label="이미지 저장">${I.down}<span class="lb"><span class="lg">이미지 저장</span><span class="sh">저장</span></span></button>
-        <button class="pv-btn pv-desk js-share" id="pvShare">${I.share}<span class="lb">공유</span></button>
+        <button class="pv-btn soft pv-desk js-share" id="pvShare">${I.share}<span class="lb">공유</span></button>
         <button class="pv-btn primary" id="pvQuote" aria-label="전체 견적">${I.quote}<span class="lb"><span class="lg">전체 견적</span><span class="sh">견적</span></span></button>
         ${EMBED ? `<button class="pv-btn icon" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
       </div>
@@ -1997,8 +2006,8 @@ await (async function presentation() {
       <div class="pv-url"><input id="pvUrl" readonly aria-label="공유할 URL"><button class="pv-btn primary" id="pvCopy">${I.copy}URL 복사</button></div>
       <div class="pv-shact">
         ${navigator.share ? `<button class="pv-btn primary" id="pvNative">${I.share}다른 앱으로 공유</button>` : ''}
-        <button class="pv-btn" id="pvShot">${I.down}이미지 저장</button>
-        ${EMBED ? `<a class="pv-btn" id="pvOpenNew" href="${shareUrl}" target="_blank" rel="noopener">${I.ext}새 창에서 열기</a>` : ''}</div>
+        <a class="pv-btn" id="pvOpenNew" href="${shareUrl}" target="_blank" rel="noopener">${I.ext}새 창에서 열기</a></div>
+      <p class="pv-shnote" id="pvShareNote"></p>
     </div></div>`;
   document.body.appendChild(root);
   const el = id => root.querySelector('#' + id);
@@ -2016,8 +2025,12 @@ await (async function presentation() {
     const s = new THREE.Box3().setFromObject(sp?.root || scene).getBoundingSphere(new THREE.Sphere());
     const halfW = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.aspect);
     const off = camera.position.clone().sub(controls.target);
-    const need = s.radius / Math.sin(halfW) * 0.9;
-    if (Number.isFinite(need) && off.length() < need) { camera.position.copy(controls.target).add(off.setLength(need)); controls.update(); }
+    const need = s.radius / Math.sin(halfW) * 1.05;
+    // and centre the flat: the saved target is the render shot's look point, so a tall screen showed the model
+    // pushed to one side with room labels cut at the edge (prod office 1p-kTB62TB6DyX4-mV4jFA, 390 px)
+    controls.target.set(s.center.x, controls.target.y, s.center.z);
+    if (Number.isFinite(need)) camera.position.copy(controls.target).add(off.setLength(Math.max(need, off.length())));
+    controls.update();
   }
   const home = { pos: camera.position.clone(), target: controls.target.clone() };
   // Tour: the rooms by type (living room first), then the whole flat, round and round. Each stop is a
@@ -2299,10 +2312,23 @@ await (async function presentation() {
     el('pvLabels').classList.toggle('show', vis);
     if (!vis || !labels.length) return;
     camera.updateMatrixWorld();
+    const placed = [];
     for (const l of labels) {
       l.s.classList.toggle('on', active === l.r);
       _p.copy(l.p).project(camera);
-      l.s.style.transform = `translate(${(_p.x + 1) / 2 * innerWidth}px, ${(1 - _p.y) / 2 * innerHeight}px) translate(-50%, -50%)`;
+      // keep the whole pill on screen: a room at the edge of a tall phone screen cut its name off
+      const half = (l.w ||= l.s.offsetWidth) / 2 + 8;
+      const x = Math.min(Math.max((_p.x + 1) / 2 * innerWidth, half), innerWidth - half);
+      // small rooms side by side: a pill that would sit on an earlier one moves just below it
+      let y = (1 - _p.y) / 2 * innerHeight;
+      const hh = (l.h ||= l.s.offsetHeight) + 4;
+      for (let k = 0; k < 4; k++) {
+        const hit = placed.find(q => Math.abs(q.x - x) < q.half + half - 16 && Math.abs(q.y - y) < hh);
+        if (!hit) break;
+        y = hit.y + hh;
+      }
+      placed.push({ x, y, half: half - 8 });
+      l.s.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
     }
   }
   addEventListener('resize', placeLabels);
@@ -2425,6 +2451,8 @@ await (async function presentation() {
     if (/업무|사무|오피스|office|workstation/.test(t)) return 'office';
     return 'room';
   }
+  const ROOM_KIND = { meeting: '회의 테이블', office: '데스크·작업 구역', bedroom: '휴식 공간', living: '거실 공간',
+                      study: '서재 공간', room: '일반 공간' };
   function rowBtn(r, text, count, on, fn, meta) {
     const b = h('button', 'pv-row' + (on ? ' on' : ''), `<span class="pv-ico"><svg aria-hidden="true"><use href="#room-icon-${roomIcon(r)}"/></svg></span>`);
     const cp = h('span', 'pv-copy'); cp.append(txt('span', 'pv-rn', text)); if (meta) cp.append(txt('span', 'pv-rm', meta));
@@ -2437,7 +2465,7 @@ await (async function presentation() {
     list.append(rowBtn(null, '전체 공간', '전체', !active && !selected, () => { show(null); closeDrawer(); }, '전체 모델 보기'));
     for (const r of rooms) {
       const on = active === r, ps = pieces.filter(s => s.room === r);
-      list.append(rowBtn(r, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); if (!ps.length) closeDrawer(); }, r.main?.name || ''));
+      list.append(rowBtn(r, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); if (!ps.length) closeDrawer(); }, ROOM_KIND[roomIcon(r)]));
       if (on && ps.length) {
         const sub = h('div', 'pv-sub'); sub.append(txt('h4', '', `집기 보기 · ${ps.length}개`));
         for (const s of ps) {
@@ -2675,10 +2703,13 @@ await (async function presentation() {
 
   // ---- share: QR + link (the 3D view, or the estimate with the 3D view)
   let shareLink = shareUrl;
-  async function openShare(url = viewerLink(), title = '공유하기', sub = '휴대폰 카메라로 QR을 찍으면 바로 열립니다.') {
+  async function openShare(url = viewerLink(), title = '공유하기', sub = 'QR 스캔 또는 링크 복사로 공유하세요.') {
     shareLink = url;
     el('pvShareTitle').textContent = title; el('pvShareSub').textContent = sub; el('pvUrl').value = url;
     if (el('pvOpenNew')) el('pvOpenNew').href = url;
+    // a link that only works on this PC (127.0.0.1 / a file) cannot be opened from a phone
+    const local = /^(file:|https?:\/\/(127\.|localhost|\[::1\]))/.test(url);
+    el('pvShareNote').textContent = local ? '이 주소는 이 PC에서만 열립니다. 휴대폰으로 보려면 서비스 주소로 공유하세요.' : '';
     el('pvScrim').classList.add('show');
     try {
       const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
@@ -2707,7 +2738,7 @@ await (async function presentation() {
     if (LOW && navigator.canShare?.({ files: [file] })) { navigator.share({ files: [file], title: name }).catch(() => {}); return; }
     Object.assign(document.createElement('a'), { href: url, download: name }).click();
   };
-  el('pvShot').onclick = saveImage; el('pvShotTop').onclick = saveImage;
+  el('pvShotTop').onclick = saveImage;
   if (el('pvNative')) el('pvNative').onclick = () => navigator.share({ title: document.title, url: shareLink }).catch(() => {});
   el('pvCopy').onclick = async () => {
     try { await navigator.clipboard.writeText(shareLink); } catch { el('pvUrl').select(); document.execCommand('copy'); }
