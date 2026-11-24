@@ -367,15 +367,26 @@ def add_back_faces(obj):
     # its UV moved B_ROWS UDIM rows up (furn_lm.add_flipped_copy). The post step keeps
     # the lit side per texel. Only for the bake; the saved blend above stays one-sided.
     # 'sheet': only the open-sheet regions orient_probe marked (curtains, shades).
+    # The copy holds only those faces (was me.copy() of the whole mesh plus a bmesh delete, then a join: 3 x a
+    # 20 M-face office mesh), and it bakes as a second selected object, as the orient probe does.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import orient_probe
     FLIP_GAP = 0.002
-    dme = me.copy()
+    nf = len(me.polygons)
     if os.environ.get('LM_TWO_SIDED') == 'sheet':
-        import bmesh
-        sh = np.zeros(len(dme.polygons), bool)
-        dme.attributes['lm_sheet'].data.foreach_get('value', sh)
-        bm = bmesh.new(); bm.from_mesh(dme); bm.faces.ensure_lookup_table()
-        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.flatnonzero(~sh)], context='FACES')
-        bm.to_mesh(dme); bm.free()
+        sh = np.zeros(nf, bool)
+        me.attributes['lm_sheet'].data.foreach_get('value', sh)
+        sel = np.flatnonzero(sh)
+    else:
+        sel = np.arange(nf)
+    print('BACK_FACES', int(len(sel)), 'of', nf, flush=True)
+    for o in scene.objects:
+        o.select_set(False)
+    obj.select_set(True)
+    vl.objects.active = obj
+    if not len(sel):
+        return
+    dme = orient_probe._copy(me, sel, UV, obj.name + '_B', back=False, attrs=True)
     dme.flip_normals()
     dme.update()
     co = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('co', co)
@@ -385,17 +396,12 @@ def add_back_faces(obj):
     duv[1::2] += B_ROWS
     dme.uv_layers[UV].data.foreach_set('uv', duv)
     dme.update()
+    dme.uv_layers.active = dme.uv_layers[UV]
     dup = bpy.data.objects.new(obj.name + '_B', dme)
     dup.matrix_world = obj.matrix_world
     for col in obj.users_collection:
         col.objects.link(dup)
-    for o in scene.objects:
-        o.select_set(False)
     dup.select_set(True)
-    obj.select_set(True)
-    vl.objects.active = obj
-    bpy.ops.object.join()
-    me = obj.data
     me.uv_layers.active = me.uv_layers[UV]
 
 

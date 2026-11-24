@@ -28,6 +28,26 @@ def _mem(tag):
         pass
 
 
+def _trim():
+    """Give freed heap back to the system between group bakes (glibc keeps it otherwise)."""
+    try:
+        import ctypes
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _release(me):
+    """Reading a big layer through RNA (foreach_get on UVs, corner normals) un-shares it from the evaluated
+    copy: Blender then holds it twice until the object is evaluated again. 1 M faces copied out of a 20 M-face
+    office mesh left +2.4 GB that way; a re-evaluation gives it back (measured, 2026-11-24)."""
+    for o in bpy.data.objects:
+        if o.data is me:
+            o.update_tag()
+    bpy.context.view_layer.update()
+    _trim()
+
+
 def _face_uv(me, uvname):
     nf = len(me.polygons)
     uv = np.empty(len(me.loops) * 2, np.float32); me.uv_layers[uvname].data.foreach_get('uv', uv); uv = uv.reshape(-1, 2)
@@ -36,71 +56,125 @@ def _face_uv(me, uvname):
     return np.add.reduceat(uv[:, 0], ls) / lt, np.add.reduceat(uv[:, 1], ls) / lt
 
 
-def _back_copy(me, mask, uvname, name):
-    """Flipped copy of the faces in mask, FLIP_GAP behind the surface, its bake UV B_ROWS UDIM
-    rows up. Built with foreach_get/set on the selected faces only: a full me.copy() of a
-    5 M-face office mesh plus a bmesh delete costs several GB."""
+def _copy(me, sel, uvname, name, back, attrs=False):
+    """Copy of the faces sel (indices). back=True: flipped, FLIP_GAP behind the surface, its bake UV B_ROWS UDIM
+    rows up (the back side of those faces). back=False: the faces as they are (front side, or a shadow caster).
+    attrs=True also carries the other point / face / corner attributes (colour attributes a material reads).
+    Built with foreach_get/set on the selected faces only: a full me.copy() of a 5 M-face office mesh plus a
+    bmesh delete costs several GB."""
     nf = len(me.polygons)
     ls = np.empty(nf, np.int32); me.polygons.foreach_get('loop_start', ls)
     lt = np.empty(nf, np.int32); me.polygons.foreach_get('loop_total', lt)
-    sel = np.flatnonzero(mask)
     tots = lt[sel]
     offs = np.cumsum(tots) - tots
     lidx = np.arange(int(tots.sum())) - np.repeat(offs, tots) + np.repeat(ls[sel], tots)
+    del ls, lt
     lv = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', lv)
     uverts, inv = np.unique(lv[lidx], return_inverse=True)
+    del lv
     co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
-    vn = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('normal', vn)
-    co, vn = co.reshape(-1, 3)[uverts], vn.reshape(-1, 3)[uverts]
+    co = co.reshape(-1, 3)[uverts]
+    if back:
+        vn = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('normal', vn)
+        co = co - vn.reshape(-1, 3)[uverts] * FLIP_GAP
+        del vn
     dme = bpy.data.meshes.new(name)
-    dme.vertices.add(len(uverts)); dme.vertices.foreach_set('co', (co - vn * FLIP_GAP).ravel())
-    dme.loops.add(len(lidx)); dme.loops.foreach_set('vertex_index', inv.astype(np.int32))
+    dme.vertices.add(len(uverts)); dme.vertices.foreach_set('co', co.ravel())
+    dme.loops.add(len(lidx)); dme.loops.foreach_set('vertex_index', inv.astype(np.int32).ravel())
     dme.polygons.add(len(sel)); dme.polygons.foreach_set('loop_start', offs.astype(np.int32))
     mi = np.empty(nf, np.int32); me.polygons.foreach_get('material_index', mi)
     dme.polygons.foreach_set('material_index', mi[sel])
     sm = np.empty(nf, bool); me.polygons.foreach_get('use_smooth', sm)
     dme.polygons.foreach_set('use_smooth', sm[sel])
+    del mi, sm
     for m in me.materials:
         dme.materials.append(m)
     for layer in me.uv_layers:
         uv = np.empty(len(me.loops) * 2, np.float32); layer.data.foreach_get('uv', uv)
         uv = uv.reshape(-1, 2)[lidx]
-        if layer.name == uvname:
+        if back and layer.name == uvname:
             uv[:, 1] += B_ROWS
         dme.uv_layers.new(name=layer.name).data.foreach_set('uv', uv.ravel())
+    del uv
+    if attrs:
+        import orient_parts
+        index = {'POINT': uverts, 'FACE': sel, 'CORNER': lidx}
+        for a in list(me.attributes):
+            if (a.name.startswith('.') or a.domain not in index or a.name in dme.attributes
+                    or a.name in ('position', 'custom_normal') or a.data_type not in orient_parts.CORNER_FIELD):
+                continue
+            field, width, dt = orient_parts.CORNER_FIELD[a.data_type]
+            n = len(me.vertices) if a.domain == 'POINT' else nf if a.domain == 'FACE' else len(me.loops)
+            buf = np.empty(n * width, dt); a.data.foreach_get(field, buf)
+            dme.attributes.new(a.name, a.data_type, a.domain).data.foreach_set(
+                field, buf.reshape(n, width)[index[a.domain]].ravel())
+            del buf
     dme.update(calc_edges=True)
     # the mesh's own corner normals (custom normals), as the old full me.copy() carried them:
     # without them the copy shades with plain vertex normals and the back side reads other light
     cn = np.empty(len(me.loops) * 3, np.float32); me.corner_normals.foreach_get('vector', cn)
     dme.normals_split_custom_set(cn.reshape(-1, 3)[lidx])
-    dme.flip_normals()                     # winding reversed: the copy faces the other way
+    del cn
+    if back:
+        dme.flip_normals()                 # winding reversed: the copy faces the other way
     dme.update()
+    _release(me)
     return dme
 
 
-def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
-    import orient_parts, os
-    t0 = time.perf_counter()
-    me = obj.data
+def _back_copy(me, mask, uvname, name):
+    return _copy(me, np.flatnonzero(mask), uvname, name, back=True)
+
+
+def _spatial_groups(me, obj, cap, reach, occ_cap):
+    """Heavy scenes: whole furniture pieces in groups of at most cap faces, split by position (k-d halves along
+    the longer side), each with the nearby pieces (boxes within reach) as shadow casters, nearest first, at most
+    occ_cap faces. A probe bake then holds one group, its back copy and its neighbours instead of the whole
+    furniture mesh: 20 M faces in Cycles passed the 18 GB memory limit (1p-kTB62TB6DyX4-mV4jFA)."""
     nf = len(me.polygons)
-    cu, cv = _face_uv(me, uvname)
-    tile = 1001 + np.floor(cu).astype(int) + 10 * np.floor(cv).astype(int)
-    # Front side = the bake mesh itself; back side = a flipped copy (UV moved B_ROWS rows up),
-    # both baked in one call (several selected objects, each into its own UV tiles). The back
-    # copy is made for one group of atlas pages at a time, at most LM_PROBE_BACK_FACES faces
-    # (default 2 M): a 691-placement office (5 M faces) held the mesh three times (mesh, front
-    # copy, back copy) and passed the 18 GB memory limit. A scene under the limit bakes in one
-    # call, with the same geometry as before (front + back of every face).
-    cap = int(os.environ.get('LM_PROBE_BACK_FACES', 2_000_000))
-    cnt = {t: int((tile == t).sum()) for t in tiles}
-    groups, cur, n = [], [], 0
-    for t in tiles:
-        if cur and n + cnt[t] > cap:
-            groups.append(cur); cur, n = [], 0
-        cur.append(t); n += cnt[t]
-    groups.append(cur)
+    if 'lm_piece' in me.attributes:
+        piece = np.empty(nf, np.int32); me.attributes['lm_piece'].data.foreach_get('value', piece)
+    else:
+        import orient_parts
+        piece = orient_parts.parts(me, False).astype(np.int32)
+    _, piece = np.unique(piece, return_inverse=True); piece = piece.ravel()
+    npc = int(piece.max()) + 1
+    cen = np.empty(nf * 3, np.float32); me.polygons.foreach_get('center', cen); cen = cen.reshape(-1, 3)
+    m = np.array(obj.matrix_world, np.float64)
+    cen = cen @ m[:3, :3].T.astype(np.float32) + m[:3, 3].astype(np.float32)
+    lo = np.full((npc, 3), np.inf, np.float32); hi = np.full((npc, 3), -np.inf, np.float32)
+    np.minimum.at(lo, piece, cen); np.maximum.at(hi, piece, cen)
+    del cen
+    faces_of = np.bincount(piece, minlength=npc)
+    mid = (lo + hi) / 2
+
+    def split(ids):
+        if faces_of[ids].sum() <= cap or len(ids) == 1:
+            return [ids]
+        ext = hi[ids].max(0) - lo[ids].min(0)
+        ax = int(np.argmax(ext[:2]))                   # floor plan axes only
+        o = ids[np.argsort(mid[ids, ax], kind='stable')]
+        c = np.cumsum(faces_of[o])
+        k = int(np.clip(np.searchsorted(c, c[-1] / 2), 1, len(o) - 1))
+        return split(o[:k]) + split(o[k:])
+
+    order = np.argsort(piece, kind='stable')
+    bounds = np.r_[0, np.cumsum(faces_of)]
+    faces_by = lambda ids: np.sort(np.concatenate([order[bounds[i]:bounds[i + 1]] for i in ids]))
+    groups = []
+    for ids in split(np.arange(npc)):
+        glo, ghi = lo[ids].min(0) - reach, hi[ids].max(0) + reach
+        near = np.flatnonzero((lo <= ghi).all(1) & (hi >= glo).all(1))
+        near = near[~np.isin(near, ids)]
+        gap = np.maximum(np.maximum(lo[near] - hi[ids].max(0), lo[ids].min(0) - hi[near]), 0)
+        near = near[np.argsort(np.linalg.norm(gap, axis=1), kind='stable')]
+        near = near[np.cumsum(faces_of[near]) <= occ_cap]
+        groups.append((faces_by(ids), faces_by(near) if len(near) else np.zeros(0, np.int64)))
+    return groups
+
+
+def _probe_image(allt):
     img = bpy.data.images.new('ORIENT_PROBE', PROBE_PX, PROBE_PX, alpha=False, float_buffer=True, tiled=True)
-    allt = list(tiles) + [t + 10 * B_ROWS for t in tiles]
     img.tiles[0].number = allt[0]
     for t in allt[1:]:
         img.tiles.new(tile_number=t)
@@ -108,40 +182,11 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
         img.tiles.active = t
         with bpy.context.temp_override(edit_image=img):
             bpy.ops.image.tile_fill(color=(0, 0, 0, 1), width=PROBE_PX, height=PROBE_PX, float=True, alpha=False)
-    keep = {}
-    for m in mats:
-        nd = m.node_tree.nodes['BAKE_TARGET']; keep[m.name] = nd.image; nd.image = img
-    me.uv_layers.active = me.uv_layers[uvname]
-    spp = scene.cycles.samples
-    scene.cycles.samples = PROBE_SPP
-    vl = bpy.context.view_layer
-    t_bake = 0.0
-    clear_keep = scene.render.bake.use_clear
-    scene.render.bake.use_clear = False    # each group bake keeps the back pages of the groups before it
-    for gi, grp in enumerate(groups):
-        dme = _back_copy(me, np.isin(tile, grp), uvname, 'ORIENT_PROBE_B')
-        do = bpy.data.objects.new('ORIENT_PROBE_B', dme)
-        do.matrix_world = obj.matrix_world
-        scene.collection.objects.link(do)
-        dme.uv_layers.active = dme.uv_layers[uvname]
-        for o in scene.objects:
-            o.select_set(False)
-        obj.select_set(True); do.select_set(True)
-        vl.objects.active = obj
-        _mem(f'group{gi}_before_bake')
-        tb = time.perf_counter()
-        bpy.ops.object.bake(type='COMBINED')
-        t_bake += time.perf_counter() - tb
-        _mem(f'group{gi}_after_bake')
-        bpy.data.objects.remove(do)
-        bpy.data.meshes.remove(dme)
-    print('ORIENT_PROBE_GROUPS', [len(g) for g in groups], [sum(cnt[t] for t in g) for g in groups], flush=True)
-    scene.cycles.samples = spp
-    scene.render.bake.use_clear = clear_keep
-    for m in mats:
-        m.node_tree.nodes['BAKE_TARGET'].image = keep[m.name]
-    # per face: front (tile t) / back (tile t + 30) at the UV centroid
-    # read tiles through a saved copy (pixels of non-first UDIM tiles are not exposed)
+    return img
+
+
+def _read_tiles(img, allt):
+    """Tile pixels through a saved copy (pixels of non-first UDIM tiles are not exposed)."""
     import os, tempfile
     px = {}
     d = tempfile.mkdtemp()
@@ -152,16 +197,98 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
         px[t] = a.reshape(PROBE_PX, PROBE_PX, 4)[..., :3].mean(2)
         bpy.data.images.remove(im); os.remove(os.path.join(d, f'probe.{t}.exr'))
     os.rmdir(d)
+    return px
+
+
+def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
+    import orient_parts, os
+    t0 = time.perf_counter()
+    me = obj.data
+    nf = len(me.polygons)
+    cu, cv = _face_uv(me, uvname)
+    tile = 1001 + np.floor(cu).astype(int) + 10 * np.floor(cv).astype(int)
     x = np.clip(((cu % 1) * PROBE_PX).astype(int), 0, PROBE_PX - 1)
     y = np.clip(((cv % 1) * PROBE_PX).astype(int), 0, PROBE_PX - 1)
+    del cu, cv
+    _release(me)
+    # Front side = the bake mesh; back side = a flipped copy (UV moved B_ROWS rows up), both baked in one call
+    # (several selected objects, each into its own UV tiles). A scene up to LM_PROBE_BACK_FACES faces (default 2 M)
+    # bakes once, as before: the bake mesh itself plus the back copy of every face. A heavier scene bakes in
+    # spatial groups (_spatial_groups): a front and a back copy of the group, the pieces within
+    # LM_PROBE_REACH_M (1.5 m) as shadow casters, the furniture mesh itself hidden. Each group bakes into a fresh
+    # image and is read before the next, so a bake margin never paints over another group's pixels.
+    # Group sizes: 2 M + 4 M neighbours held 16.4 GB in one bake and freed only part of it (office, 2026-11-24).
+    cap = int(os.environ.get('LM_PROBE_BACK_FACES', 2_000_000))
+    group_faces = int(os.environ.get('LM_PROBE_GROUP_FACES', 1_000_000))
+    reach = float(os.environ.get('LM_PROBE_REACH_M', 1.5)) * 10          # scene units are 10 cm
+    occ_cap = int(os.environ.get('LM_PROBE_OCCLUDER_FACES', 1_500_000))
+    groups = [(None, None)] if nf <= cap else _spatial_groups(me, obj, group_faces, reach, occ_cap)
+    _release(me)
+    allt = list(tiles) + [t + 10 * B_ROWS for t in tiles]
+    keep = {}
+    for m in mats:
+        keep[m.name] = m.node_tree.nodes['BAKE_TARGET'].image
+    me.uv_layers.active = me.uv_layers[uvname]
+    spp = scene.cycles.samples
+    scene.cycles.samples = PROBE_SPP
+    vl = bpy.context.view_layer
+    t_bake = 0.0
+    clear_keep = scene.render.bake.use_clear
+    scene.render.bake.use_clear = False
+    hide_keep = obj.hide_render
     fa = np.zeros(nf, np.float32); fb = np.zeros(nf, np.float32)
-    for t in tiles:
-        s = tile == t
-        fa[s] = px[t][y[s], x[s]]; fb[s] = px[t + 10 * B_ROWS][y[s], x[s]]
-    bpy.data.images.remove(img)
+    sizes = []
+    for gi, (gfaces, occ) in enumerate(groups):
+        img = _probe_image(allt)
+        for m in mats:
+            m.node_tree.nodes['BAKE_TARGET'].image = img
+        temp = []
+        if gfaces is None:                         # light scene: the bake mesh itself is the front side
+            gfaces = np.arange(nf)
+            front = obj
+        else:
+            obj.hide_render = True
+            front = bpy.data.objects.new('ORIENT_PROBE_F', _copy(me, gfaces, uvname, 'ORIENT_PROBE_F', back=False, attrs=True))
+            temp.append(front)
+            if len(occ):
+                temp.append(bpy.data.objects.new('ORIENT_PROBE_O', _copy(me, occ, uvname, 'ORIENT_PROBE_O', back=False, attrs=True)))
+        do = bpy.data.objects.new('ORIENT_PROBE_B', _copy(me, gfaces, uvname, 'ORIENT_PROBE_B', back=True))
+        temp.append(do)
+        for o in temp:
+            o.matrix_world = obj.matrix_world
+            scene.collection.objects.link(o)
+            o.data.uv_layers.active = o.data.uv_layers[uvname]
+        for o in scene.objects:
+            o.select_set(False)
+        front.select_set(True); do.select_set(True)
+        vl.objects.active = front
+        sizes.append((len(gfaces), int(len(occ)) if occ is not None else 0))
+        _mem(f'group{gi}_before_bake')
+        tb = time.perf_counter()
+        bpy.ops.object.bake(type='COMBINED')
+        t_bake += time.perf_counter() - tb
+        _mem(f'group{gi}_after_bake')
+        px = _read_tiles(img, allt)
+        gt = tile[gfaces]
+        for t in np.unique(gt):
+            s = gfaces[gt == t]
+            fa[s] = px[t][y[s], x[s]]; fb[s] = px[t + 10 * B_ROWS][y[s], x[s]]
+        for o in temp:
+            d = o.data
+            bpy.data.objects.remove(o)
+            bpy.data.meshes.remove(d)
+        bpy.data.images.remove(img)
+        obj.hide_render = hide_keep
+        _trim()
+    print('ORIENT_PROBE_GROUPS', len(groups), 'faces / shadow casters', sizes, flush=True)
+    scene.cycles.samples = spp
+    scene.render.bake.use_clear = clear_keep
+    for m in mats:
+        m.node_tree.nodes['BAKE_TARGET'].image = keep[m.name]
     # region vote (area weighted)
     tr = time.perf_counter()
     reg = orient_parts.parts(me, consistent=True)
+    _release(me)
     area = np.empty(nf, np.float32); me.polygons.foreach_get('area', area)
     nr = reg.max() + 1
     F = np.bincount(reg, area * fa, nr); Bk = np.bincount(reg, area * fb, nr)
@@ -178,6 +305,7 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     sheet = sheet_reg[reg]
     t_reg = time.perf_counter() - tr
     orient_parts.apply(obj, flip)
+    _release(me)
     info = {'probe_bake_s': round(t_bake, 1), 'regions': int(nr), 'regions_flipped': int(flip_reg.sum()),
             'faces_flipped': int(flip.sum()), 'flipped_area_share': round(float(area[flip].sum() / area.sum()), 4),
             'regions_s': round(t_reg, 1), 'total_s': round(time.perf_counter() - t0, 1),

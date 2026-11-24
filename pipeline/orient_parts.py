@@ -151,9 +151,48 @@ def decide(obj, scene, seed=0, consistent=True):
     return flip_part[fp], info, front[fp], back[fp]
 
 
+CORNER_FIELD = {'FLOAT': ('value', 1, np.float32), 'INT': ('value', 1, np.int32), 'INT8': ('value', 1, np.int8),
+                'BOOLEAN': ('value', 1, bool), 'FLOAT2': ('vector', 2, np.float32), 'INT16_2D': ('value', 2, np.int16),
+                'INT32_2D': ('value', 2, np.int32), 'FLOAT_VECTOR': ('vector', 3, np.float32),
+                'FLOAT_COLOR': ('color', 4, np.float32), 'BYTE_COLOR': ('color', 4, np.float32),
+                'QUATERNION': ('value', 4, np.float32)}
+
+
+def reverse_faces(me, faces):
+    """Reverse the winding of faces in place, as bmesh.ops.reverse_faces does, without a bmesh of the whole mesh
+    (a 20 M-face office passed the 18 GB memory limit in bmesh). Corner k of a turned face takes old corner
+    (n - k) % n (the first vertex stays first), its edge is the old edge of corner n - 1 - k, and every corner
+    attribute (UV maps, custom normals, colours) moves with its corner."""
+    faces = np.asarray(faces, np.int64)
+    if not len(faces):
+        return
+    nf, nl = len(me.polygons), len(me.loops)
+    ls = np.empty(nf, np.int32); me.polygons.foreach_get('loop_start', ls)
+    lt = np.empty(nf, np.int32); me.polygons.foreach_get('loop_total', lt)
+    perm = np.arange(nl, dtype=np.int64)
+    eperm = np.arange(nl, dtype=np.int64)
+    cnt = lt[faces].astype(np.int64); s = ls[faces].astype(np.int64)
+    k = np.arange(cnt.sum()) - np.repeat(np.r_[0, np.cumsum(cnt)[:-1]], cnt)
+    base, n_ = np.repeat(s, cnt), np.repeat(cnt, cnt)
+    perm[base + k] = base + (n_ - k) % n_
+    eperm[base + k] = base + n_ - 1 - k
+    del k, base, n_
+    cv = np.empty(nl, np.int32); me.loops.foreach_get('vertex_index', cv)
+    me.loops.foreach_set('vertex_index', cv[perm]); del cv
+    ce = np.empty(nl, np.int32); me.loops.foreach_get('edge_index', ce)
+    me.loops.foreach_set('edge_index', ce[eperm]); del ce, eperm
+    for attr in list(me.attributes):
+        if attr.domain != 'CORNER' or attr.name in ('.corner_vert', '.corner_edge'):
+            continue
+        if attr.data_type not in CORNER_FIELD:
+            raise SystemExit(f'reverse_faces: corner attribute {attr.name} of type {attr.data_type}')
+        field, width, dt = CORNER_FIELD[attr.data_type]
+        buf = np.empty(nl * width, dt); attr.data.foreach_get(field, buf)
+        attr.data.foreach_set(field, buf.reshape(nl, width)[perm].ravel())
+        del buf
+    me.update()
+
+
 def apply(obj, flip):
     """Reverse the winding of the flagged faces (UVs follow their loops)."""
-    import bmesh
-    bm = bmesh.new(); bm.from_mesh(obj.data); bm.faces.ensure_lookup_table()
-    bmesh.ops.reverse_faces(bm, faces=[bm.faces[i] for i in np.flatnonzero(flip)], flip_multires=False)
-    bm.to_mesh(obj.data); bm.free(); obj.data.update()
+    reverse_faces(obj.data, np.flatnonzero(flip))
