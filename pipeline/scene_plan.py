@@ -778,7 +778,8 @@ def side_cuts(side):
         (xs, ys), (a, b) = span(sh['poly'])
         if near(xs, ys) and b - a > 300:              # doors / windows, not frames seen end-on
             open_c += [a, b]
-    clip = lambda cs: merged([min(max(c, lo), hi) for c in cs])
+    # cuts closer than about half a text size merge: a big plan's ticks would otherwise pile up into a smudge
+    clip = lambda cs: merged([min(max(c, lo), hi) for c in cs], gap=max(40, unit * 0.6))
     return clip(open_c), clip(room_c)
 
 
