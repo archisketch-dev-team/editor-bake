@@ -1630,19 +1630,19 @@ await (async function presentation() {
 
   const css = document.createElement('style');
   css.textContent = `
-  .pv { --ink:#26252b; --sub:#82808a; --line:#e9e7ec; --brand:#6046ef; --weak:#f0edff; --sh:0 8px 28px rgba(28,25,37,.12);
-        --top:64px; --sheet:0px;
+  .pv { --ink:#28272d; --sub:#898790; --line:#e9e7eb; --brand:#2e2ee8; --weak:#f1f1ff; --sh:0 8px 28px rgba(28,25,37,.12);
+        --top:68px; --sheet:0px;
         font-family:Pretendard,'Apple SD Gothic Neo','Noto Sans KR',system-ui,sans-serif; color:var(--ink); font-size:14px; line-height:20px; }
   .pv *, .pv *::before, .pv *::after { box-sizing:border-box; }
   .pv button { font-family:inherit; }
   .pv-card { background:#fff; border:1px solid var(--line); box-shadow:var(--sh); border-radius:16px; }
   /* header */
-  .pv-top { position:absolute; left:0; right:0; top:0; height:var(--top); padding:0 16px; display:flex; align-items:center; gap:16px;
+  .pv-top { position:absolute; left:0; right:0; top:0; height:var(--top); padding:0 24px; display:flex; align-items:center; gap:16px;
             background:#fff; border-bottom:1px solid var(--line); z-index:6; }
   .pv-brand { display:flex; align-items:center; gap:8px; flex:none; }
-  .pv-brand b { font-size:20px; line-height:28px; font-weight:700; letter-spacing:-.2px; white-space:nowrap; }
-  .pv-logo { width:24px; height:24px; color:var(--brand); flex:none; }
-  .pv-crumb { display:flex; align-items:center; gap:2px; min-width:0; flex:1; overflow:hidden; color:var(--sub); }
+  .pv-brand b { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
+  .pv-logo { display:block; width:148px; height:auto; flex:none; }
+  .pv-crumb { display:none !important; flex:1; align-items:center; gap:2px; min-width:0; flex:1; overflow:hidden; color:var(--sub); }
   .pv-crumb button { border:0; background:none; font-size:14px; color:inherit; padding:0 6px; height:28px; border-radius:6px; cursor:pointer; white-space:nowrap; }
   .pv-crumb button:hover { background:#f4f3f6; }
   .pv-crumb button:last-child { color:var(--ink); font-weight:600; }
@@ -1652,9 +1652,9 @@ await (async function presentation() {
             font-weight:600; font-size:14px; line-height:1; display:inline-flex; align-items:center; justify-content:center; gap:6px; cursor:pointer;
             transition:background .2s, transform .15s; white-space:nowrap; text-decoration:none; }
   .pv-btn:hover { background:#f6f5f8; } .pv-btn:active { transform:scale(.97); }
-  .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(96,70,239,.3); }
-  .pv-btn.primary:hover { background:#4f37dc; }
-  .pv-btn.on { background:var(--weak); border-color:#d9d2ff; color:var(--brand); }
+  .pv-btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 4px 14px rgba(46,46,232,.3); }
+  .pv-btn.primary:hover { background:#2525d4; }
+  .pv-btn.on { background:var(--weak); border-color:#dadaff; color:var(--brand); }
   .pv-btn svg { width:18px; height:18px; flex:none; }
   .pv-btn[aria-disabled=true] { opacity:.45; pointer-events:none; }
   .pv-mob { display:none; }
@@ -1704,7 +1704,7 @@ await (async function presentation() {
   /* selection outline + room labels (drawn over the picture, so the colour grading does not tint them) */
   .pv-sel { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:4; opacity:0; transition:opacity .25s; overflow:visible; }
   .pv-sel.show { opacity:1; }
-  .pv-sel path { fill:rgba(96,70,239,.1); stroke:var(--brand); stroke-width:2.5; stroke-linejoin:round; }
+  .pv-sel path { fill:rgba(46,46,232,.1); stroke:var(--brand); stroke-width:2.5; stroke-linejoin:round; }
   .pv-tag { position:absolute; left:0; top:0; z-index:4; padding:5px 10px; border-radius:8px; background:#fff; box-shadow:0 2px 10px rgba(28,25,37,.16);
             font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; pointer-events:none; opacity:0; transition:opacity .25s; }
   .pv-tag.show { opacity:1; }
@@ -1749,7 +1749,7 @@ await (async function presentation() {
   .pv-qbody { flex:1; overflow:auto; background:#eef0f3; padding:16px; display:flex; flex-direction:column; align-items:center; gap:12px; -webkit-overflow-scrolling:touch; }
   .pv-qbody canvas { width:100%; max-width:800px; height:auto; background:#fff; border-radius:6px; box-shadow:0 2px 10px rgba(0,0,0,.08); }
   .pv-qmsg { margin:auto; text-align:center; color:var(--sub); font-size:14px; line-height:20px; }
-  .pv-spin { width:28px; height:28px; margin:0 auto 12px; border:3px solid rgba(96,70,239,.2); border-top-color:var(--brand); border-radius:50%; animation:pvspin .8s linear infinite; }
+  .pv-spin { width:28px; height:28px; margin:0 auto 12px; border:3px solid rgba(46,46,232,.2); border-top-color:var(--brand); border-radius:50%; animation:pvspin .8s linear infinite; }
   @keyframes pvspin { to { transform:rotate(360deg); } }
   .pv-qfoot { display:flex; gap:8px; justify-content:flex-end; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
   /* touch screens: 44 px targets */
@@ -1793,7 +1793,120 @@ await (async function presentation() {
     .pv-qfoot .pv-btn { flex:1; }
   }
   @media (max-width:420px) { .pv.embed .pv-brand b { display:none; } }
-  @media (max-width:380px) { .pv-logo { display:none; } .pv-btn { padding:0 10px; } }
+
+  /* ---- redesign (design mockups ds1): brand blue, docked space panel with icons, pill labels, stage caption, view bar, sheets */
+  .pv-top { box-shadow:none; }
+  .pv-actions .lb .sh { display:none; }
+  .pv-btn svg { stroke-width:1.8; }
+  .pv-side { left:0; top:var(--top); bottom:0; width:268px; max-height:none; border-radius:0; border-width:0 1px 0 0; box-shadow:none; }
+  .pv-sh { padding:16px 14px 10px 20px; font-size:14px; line-height:20px; }
+  .pv-shr { display:flex; align-items:center; gap:4px; }
+  .pv-sh small { margin:0; font-size:12px; font-weight:500; }
+  .pv-list { padding:0 12px 8px; gap:4px; }
+  .pv-row { min-height:56px; padding:8px 10px; border:1px solid transparent; border-radius:12px; gap:10px; font-weight:700; transition:background .16s,border-color .16s,color .16s; }
+  .pv-row.on { background:var(--weak); border-color:#dadaff; color:var(--brand); }
+  .pv-row .pv-ico { flex:none; }
+  .pv-ico { width:38px; height:38px; flex:none; border-radius:10px; border:1px solid #e9e7e3; background:#f5f4f1; color:#706d75; display:grid; place-items:center; transition:color .16s,background .16s; }
+  .pv-row.on .pv-ico { color:var(--brand); background:#fff; border-color:#dadaff; }
+  .pv-ico svg { width:27px; height:27px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; }
+  .pv-copy { flex:1; min-width:0; display:grid; gap:1px; }
+  .pv-rn { font-size:14px; line-height:20px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pv-rm { font-size:12px; line-height:16px; font-weight:500; color:var(--sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pv-row.on .pv-rm { color:#7c7cd8; }
+  .pv-row em { font-size:12px; }
+  .pv-sub { margin:0 0 4px 30px; }
+  .pv-opts { margin:4px 12px 0; padding:12px 8px; }
+  .pv-opt { min-height:36px; color:#5b5861; }
+  /* stage caption + labels */
+  .pv-stagehead { position:absolute; z-index:5; left:284px; right:16px; top:calc(var(--top) + 16px); display:flex; align-items:flex-start; justify-content:space-between; gap:8px; pointer-events:none; }
+  .pv-stagehead > * { pointer-events:auto; }
+  .pv-cap { display:grid; gap:2px; min-width:0; padding:8px 14px; border-radius:12px; background:rgba(255,255,255,.85); border:1px solid rgba(255,255,255,.7); backdrop-filter:blur(8px); box-shadow:0 2px 10px rgba(28,25,37,.06); }
+  .pv-cap strong { font-size:14px; line-height:20px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pv-cap span { font-size:12px; line-height:16px; color:var(--sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pv-stools { display:flex; gap:8px; flex:none; }
+  .pv-stools .pv-btn { background:rgba(255,255,255,.88); backdrop-filter:blur(8px); }
+  .pv-info { top:calc(var(--top) + 76px); max-height:calc(100% - var(--top) - 160px); }
+  .pv-hint { top:auto; bottom:84px; }
+  .pv-label { pointer-events:auto; cursor:pointer; border:1px solid rgba(92,94,98,.16); background:rgba(244,245,246,.94); color:#55575c; padding:6px 12px; font-family:inherit;
+              box-shadow:0 3px 10px rgba(35,36,40,.11); backdrop-filter:blur(5px); transition:background .16s,border-color .16s,color .16s,box-shadow .16s; }
+  .pv-label::before { content:""; display:inline-block; width:5px; height:5px; margin:0 6px 2px 0; border-radius:50%; background:#8d9095; vertical-align:middle; }
+  .pv-label::after { content:""; position:absolute; inset:-8px -4px; }
+  .pv-label:hover, .pv-label.on { background:rgba(255,255,255,.97); border-color:#8a8c92; color:#393b40; box-shadow:0 4px 14px rgba(35,36,40,.17); }
+  .pv-label.on::before { background:var(--brand); }
+  /* bottom view switch */
+  .pv-dock { bottom:20px; padding:5px; gap:4px; border-radius:14px; border-color:#e8e6e4; background:rgba(255,255,255,.93); backdrop-filter:blur(10px); }
+  .pv-chip { padding:0 14px; }
+  .pv-chip .sh { display:none; }
+  .pv-chip.on { background:var(--weak); color:var(--brand); }
+  .pv-chip:focus-visible, .pv-btn:focus-visible, .pv-row:focus-visible, .pv-label:focus-visible, .pv-sw:focus-visible { outline:3px solid rgba(46,46,232,.32); outline-offset:2px; }
+  /* share dialog */
+  .pv-scrim { background:rgba(25,25,31,.44); backdrop-filter:blur(4px); }
+  .pv-modal { border-radius:22px; }
+  .pv-share { width:min(420px, calc(100vw - 32px)); padding:24px; max-height:92dvh; overflow:auto; }
+  .pv-shhead { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:16px; }
+  .pv-shhead h3 { font-size:20px; line-height:28px; letter-spacing:-.02em; }
+  .pv-shhead .sub { margin:0; font-size:12px; line-height:18px; }
+  .pv-x { width:36px; padding:0; flex:none; }
+  .pv-qr { padding:16px; border:1px solid #f0eff2; border-radius:16px; background:#f8f9fb; }
+  .pv-qr canvas { display:block; background:#fff; padding:6px; width:188px !important; height:188px !important; }
+  .pv-url input { height:36px; font-size:12px; background:#fff; }
+  .pv-url .pv-btn { flex:none; }
+  .pv-shact { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+  .pv-shact .pv-btn { min-width:0; padding:0 8px; }
+  .pv-shact .pv-btn:last-child:nth-child(odd) { grid-column:1 / -1; }
+  .pv-modal h3 { font-size:20px; }
+  /* phones */
+  @media (max-width:760px) {
+    .pv-top { padding:env(safe-area-inset-top) 12px 0; }
+    .pv-logo { width:128px; max-width:calc(100vw - 230px); }
+    .pv-actions { gap:6px; }
+    .pv-actions .lb .lg { display:none; } .pv-actions .lb .sh { display:inline; }
+    .pv-actions .pv-btn { padding:0 10px; gap:5px; font-size:13px; }
+    .pv-actions .pv-btn svg { width:18px; height:18px; }
+    .pv-btn.icon .lb { display:inline; }
+    #pvClose .lb { display:none; }
+    .pv-stagehead { left:12px; right:12px; top:calc(var(--top) + 10px); }
+    .pv-cap { max-width:calc(100% - 150px); padding:8px 12px; }
+    .pv-stools .pv-btn { padding:0 10px; font-size:13px; }
+    .pv-info { top:auto; max-height:46%; }
+    .pv-hint { top:calc(var(--top) + 76px); bottom:auto; }
+    .pv-tourbar { top:calc(var(--top) + 76px); }
+    .pv-side { position:fixed; left:0; right:0; top:auto; bottom:0; width:100%; max-height:min(78dvh,640px); border-radius:20px 20px 0 0; border-width:0;
+               box-shadow:0 -14px 40px rgba(27,25,32,.2); padding-top:14px; transform:translateY(105%); visibility:hidden; transition:transform .26s cubic-bezier(.2,.7,.2,1), visibility .26s; }
+    .pv-side.open { transform:none; visibility:visible; }
+    .pv-side::before { content:""; position:absolute; top:7px; left:50%; width:36px; height:4px; border-radius:99px; background:#d9d7dc; transform:translateX(-50%); }
+    .pv-sh { padding:12px 12px 10px 16px; font-size:16px; line-height:24px; }
+    .pv-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; padding:0 12px 8px; }
+    .pv-list .pv-sub { grid-column:1 / -1; margin-left:8px; }
+    .pv-row { min-height:58px; padding:6px 8px; gap:8px; }
+    .pv-ico { width:36px; height:36px; } .pv-ico svg { width:25px; height:25px; }
+    .pv-rn { font-size:14px; } .pv-rm { font-size:11px; }
+    .pv-opts { margin:0 12px; }
+    .pv-opt { min-height:44px; } .pv-sw::after { content:""; position:absolute; inset:-10px -6px; }
+    .pv-dock { left:50%; bottom:calc(10px + var(--sheet) + env(safe-area-inset-bottom)); width:min(calc(100vw - 20px), 380px); display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:3px; padding:5px; border-radius:14px; }
+    .pv-chip { height:52px; padding:4px 2px; flex-direction:column; gap:3px; font-size:12px; justify-content:center; min-width:0; }
+    .pv-chip svg { display:block; width:18px; height:18px; }
+    .pv-chip .lg { display:none; } .pv-chip .sh { display:inline; }
+    .pv-layer { display:none; }   /* the 공간 라벨 표시 switch lives in the space sheet */
+    .pv-cadbar { bottom:calc(10px + 62px + 8px + env(safe-area-inset-bottom)); }
+    .pv-share { position:fixed; left:0; right:0; bottom:0; width:100%; padding:20px 16px calc(16px + env(safe-area-inset-bottom)); border-radius:22px 22px 0 0; }
+    .pv-scrim:has(.pv-share) { align-items:flex-end; }
+    .pv-x { width:44px; }
+    .pv-url .pv-btn { padding:0 12px; }
+    .pv-url input { height:44px; }
+    .pv-shact { grid-template-columns:1fr; }
+    .pv-quote { border-radius:0; }
+  }
+  @media (max-width:380px) {
+    .pv-logo { width:108px; max-width:calc(100vw - 218px); display:block; }
+    .pv-top { padding-left:8px; padding-right:8px; gap:4px; }
+    .pv-actions { gap:4px; }
+    .pv-actions .pv-btn { padding:0 7px; gap:3px; font-size:12px; }
+    .pv-actions .pv-btn svg { width:16px; height:16px; }
+    .pv-cap { max-width:calc(100% - 130px); }
+    .pv-stools .pv-btn { padding:0 8px; font-size:12px; }
+    .pv-chip { font-size:11px; }
+  }
 `;
   document.head.appendChild(css);
   const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
@@ -1803,7 +1916,7 @@ await (async function presentation() {
     quote: icon('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>'),
     close: icon('<path d="M18 6L6 18M6 6l12 12"/>'), copy: icon('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
     down: icon('<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>'),
-    fit: icon('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
+    fit: icon('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'), ext: icon('<path d="M14 4h6v6M20 4 11 13"/><path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>'),
   };
   Object.assign(I, {
     home: icon('<path d="M3 11l9-8 9 8M5 9.5V21h14V9.5M10 21v-6h4v6"/>'), chev: icon('<path d="M6 9l6 6 6-6"/>'),
@@ -1812,38 +1925,46 @@ await (async function presentation() {
     room: icon('<path d="M4 20V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v15M3 20h18M9 20v-6h6v6"/>'),
     cube: icon('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>'),
     grid: icon('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/>'),
-    cadI: icon('<rect x="4" y="4" width="16" height="16" rx="1"/><path d="M4 10h7v10M11 14h9"/>'),
+    cadI: icon('<path d="M4 4h16v16H4zM8 4v16m8-16v16M4 9h16m-16 6h16"/><path d="M2 2h2m16 0h2M2 22h2m16 0h2"/>'),
   });
-  const LOGO = `<svg class="pv-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20L10 5l5 10"/><path d="M13 20l8-12"/></svg>`;
+  const LOGO = `<svg class="pv-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 632 96" role="img" aria-label="Archisketch" preserveAspectRatio="xMinYMid meet">  <g transform="translate(0 96) scale(0.1 -0.1)" stroke="none"> <g fill="#2E2EE8"> <path d="M505 948 c-11 -6 -31 -20 -44 -32 -24 -22 -399 -568 -439 -640 -49 -89 -18 -207 68 -255 55 -31 149 -27 198 8 18 13 103 128 199 269 258 383 262 386 329 384 22 -1 37 4 40 13 9 24 -131 219 -175 243 -43 24 -141 30 -176 10z"/> <path d="M3470 800 c-41 -41 -10 -110 50 -110 37 0 70 31 70 65 0 34 -33 65 -70 65 -17 0 -39 -9 -50 -20z"/> <path d="M984 453 c-14 -47 -34 -70 -82 -96 -174 -94 -119 -357 75 -357 64 0 108 17 145 56 36 38 48 74 48 139 0 56 -8 72 -120 228 -35 49 -57 59 -66 30z"/> </g> <g fill="#000000"> <path d="M2947 814 c-4 -4 -7 -151 -7 -326 l0 -318 59 0 60 0 3 145 c3 139 4 146 28 170 38 38 81 42 116 12 l29 -25 3 -151 4 -151 60 0 60 0 -4 179 c-3 196 -6 206 -72 255 -39 30 -137 29 -188 -1 l-37 -22 -3 117 -3 117 -50 3 c-28 2 -54 0 -58 -4z"/> <path d="M4107 814 c-4 -4 -7 -151 -7 -326 l0 -318 60 0 60 0 0 68 c0 63 2 71 30 97 26 25 33 27 41 15 5 -8 32 -52 60 -97 l50 -83 65 0 c45 0 64 4 64 13 -1 6 -36 70 -80 142 l-79 130 75 75 c41 42 74 79 74 83 0 4 -31 7 -69 7 l-69 0 -78 -81 -79 -80 -5 178 -5 178 -50 3 c-28 2 -54 0 -58 -4z"/> <path d="M5910 495 l0 -326 58 3 57 3 5 142 c5 139 6 143 32 170 20 19 38 27 63 27 63 0 69 -15 75 -187 l5 -152 58 -3 57 -3 0 178 c0 200 -7 225 -72 260 -48 25 -134 23 -180 -4 l-37 -22 -3 117 -3 117 -57 3 -58 3 0 -326z"/> <path d="M1553 503 c-68 -164 -125 -306 -129 -315 -5 -16 1 -18 64 -18 l69 0 22 60 22 60 128 0 127 0 21 -58 20 -57 73 -3 c45 -2 71 1 68 7 -1 6 -59 148 -128 316 l-125 305 -55 0 -55 0 -122 -297z m218 9 l36 -97 -75 -3 c-41 -2 -76 -1 -78 1 -2 2 13 49 34 105 20 55 39 98 42 96 2 -3 21 -49 41 -102z"/> <path d="M5087 743 c-4 -3 -7 -33 -7 -65 l0 -58 -35 0 -35 0 0 -55 0 -55 34 0 34 0 4 -117 c7 -167 32 -215 121 -230 55 -9 103 5 137 38 42 42 39 63 -11 83 -39 16 -43 16 -60 0 -44 -40 -69 9 -69 137 l0 89 60 0 60 0 0 55 0 55 -60 0 -60 0 0 65 0 65 -53 0 c-30 0 -57 -3 -60 -7z"/> <path d="M2585 619 c-83 -20 -136 -77 -157 -167 -14 -64 -1 -143 32 -198 46 -73 169 -111 270 -84 53 14 130 87 130 123 0 20 -8 25 -47 35 -46 10 -49 9 -74 -18 -48 -52 -119 -52 -163 1 -21 24 -26 41 -26 83 0 63 23 99 74 116 44 14 79 5 114 -31 27 -27 29 -28 72 -15 24 7 45 17 47 22 6 21 -45 90 -83 111 -47 26 -132 36 -189 22z"/> <path d="M3785 621 c-94 -24 -136 -101 -101 -185 18 -43 59 -72 143 -100 52 -18 68 -27 68 -42 0 -15 -8 -20 -41 -22 -33 -2 -48 2 -74 24 -31 26 -34 27 -78 15 -26 -7 -49 -14 -51 -17 -11 -11 36 -78 71 -101 67 -45 200 -41 261 8 37 29 53 88 38 138 -15 53 -56 84 -141 110 -70 22 -96 45 -69 62 25 16 59 9 85 -16 28 -29 33 -29 85 -13 22 6 39 17 39 26 0 28 -40 80 -75 96 -42 20 -118 28 -160 17z"/> <path d="M4713 621 c-51 -13 -96 -44 -127 -88 -38 -54 -48 -168 -22 -237 54 -141 254 -183 366 -77 54 51 53 75 -5 91 -42 12 -46 11 -75 -14 -45 -37 -102 -36 -141 3 -16 16 -29 34 -29 40 0 7 50 11 150 11 174 0 170 -3 152 94 -14 72 -52 132 -102 157 -42 21 -123 31 -167 20z m111 -122 c48 -38 35 -49 -59 -49 -82 0 -85 1 -75 19 27 51 89 65 134 30z"/> <path d="M5556 619 c-100 -24 -156 -96 -164 -208 -4 -55 0 -77 17 -116 29 -65 46 -83 106 -111 109 -52 253 -14 301 77 21 42 13 56 -38 67 -40 8 -45 6 -81 -25 -64 -57 -142 -39 -173 42 -33 87 16 168 101 168 37 0 52 -5 78 -30 30 -29 34 -30 72 -19 28 8 41 18 43 33 4 25 -47 87 -89 108 -36 19 -124 26 -173 14z"/> <path d="M2107 613 c-4 -3 -7 -105 -7 -225 l0 -218 60 0 60 0 0 121 c0 89 4 130 16 154 20 43 73 69 120 60 l34 -6 0 62 0 61 -60 -4 c-44 -3 -66 -10 -84 -27 l-24 -22 -6 25 c-6 23 -11 26 -55 26 -26 0 -51 -3 -54 -7z"/> <path d="M3460 395 l0 -225 60 0 60 0 0 225 0 225 -60 0 -60 0 0 -225z"/> </g> </g> </svg> `;
   const root = document.createElement('div'); root.className = EMBED ? 'pv embed' : 'pv';
   root.innerHTML = `
+    <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden"><symbol id="room-icon-all" viewBox="0 0 48 48"><path d="m6 14 18-9 18 9v20l-18 9L6 34z"/><path d="m6 14 18 9 18-9M24 23v20M15 19v12l9 4m8-12v8h9"/><path d="M19 25v7m10-5v7"/></symbol>
+  <symbol id="room-icon-office" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><path d="M13 16h21v10H13zM13 26v6m21-6v6M23.5 27v7m-4 0h8"/><path d="M10 35h28"/></symbol>
+  <symbol id="room-icon-room" viewBox="0 0 48 48"><path d="M8 8h32v32H8z"/><path d="M8 27h19v13M27 27V8M32 40V27h8"/><path d="M32 28a7 7 0 0 1 7 7"/></symbol>
+  <symbol id="room-icon-meeting" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><rect x="15" y="17" width="18" height="13" rx="3"/><path d="M11 17h3m-3 7h3m20-7h3m-3 7h3m-20 9v3m10-3v3"/><circle cx="20" cy="23" r="1"/><circle cx="28" cy="23" r="1"/></symbol>
+  <symbol id="room-icon-bedroom" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><path d="M12 18h24v15H12zM12 24h24M12 33v3m24-3v3"/><path d="M14 20h7v4h-7zM22 20h12v4H22z"/></symbol>
+  <symbol id="room-icon-living" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><path d="M12 18h24v10a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4zM12 23h-2v7a3 3 0 0 0 3 3m23-10h2v7a3 3 0 0 1-3 3m-18-1v4m18-4v4"/><ellipse cx="24" cy="14" rx="5" ry="2.5"/></symbol>
+  <symbol id="room-icon-study" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><path d="M12 29h24v3H12zM15 32v5m18-5v5m-9-9V18m0 0 7-4m-7 4 7 2v5"/><path d="M14 15h7v7h-7z"/></symbol></svg>
     <header class="pv-top">
       <div class="pv-brand">${LOGO}<b>고품질 3D</b></div>
       <nav class="pv-crumb" id="pvCrumb" aria-label="위치"></nav>
       <div class="pv-actions">
-        <button class="pv-btn pv-mob" id="pvSpaces">${I.room}<span class="lb">공간</span></button>
+        <button class="pv-btn pv-mob" id="pvSpaces" aria-label="공간 선택 열기">${I.layers}<span class="lb">공간</span></button>
         <button class="pv-btn pv-desk js-tour" id="pvTour">${I.play}<span class="lb">둘러보기</span></button>
-        <button class="pv-btn icon pv-shotbtn" id="pvShotTop" aria-label="이미지 저장">${I.image}<span class="lb">이미지 저장</span></button>
+        <button class="pv-btn pv-shotbtn" id="pvShotTop" aria-label="이미지 저장">${I.down}<span class="lb"><span class="lg">이미지 저장</span><span class="sh">저장</span></span></button>
         <button class="pv-btn pv-desk js-share" id="pvShare">${I.share}<span class="lb">공유</span></button>
-        <button class="pv-btn primary" id="pvQuote">${I.quote}<span class="lb">전체 견적</span></button>
+        <button class="pv-btn primary" id="pvQuote" aria-label="전체 견적">${I.quote}<span class="lb"><span class="lg">전체 견적</span><span class="sh">견적</span></span></button>
         ${EMBED ? `<button class="pv-btn icon" id="pvClose" aria-label="닫기">${I.close}</button>` : ''}
       </div>
     </header>
     <div class="pv-dscrim" id="pvDScrim"></div>
     <aside class="pv-card pv-side" id="pvSide" aria-label="공간 목록">
-      <div class="pv-sh"><span>공간<small id="pvSideCount"></small></span><button class="pv-btn pv-mob" id="pvSideX" aria-label="닫기">${I.close}</button></div>
+      <div class="pv-sh"><span>공간 선택</span><span class="pv-shr"><small id="pvSideCount"></small><button class="pv-btn pv-mob icon" id="pvSideX" aria-label="공간 선택 닫기">${I.close}</button></span></div>
       <div class="pv-list" id="pvList"></div>
       <div class="pv-opts" id="pvOpts">
-        <div class="pv-opt" id="pvOptLayer"><span>공간 레이어</span><button class="pv-sw" id="pvSwLayer" role="switch" aria-checked="true" aria-label="공간 레이어"><i></i></button></div>
+        <div class="pv-opt" id="pvOptLayer"><span>공간 라벨 표시</span><button class="pv-sw" id="pvSwLayer" role="switch" aria-checked="true" aria-label="공간 라벨 표시"><i></i></button></div>
         <div class="pv-opt" id="pvOptPick"><span>가구 선택</span><button class="pv-sw" id="pvSwPick" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div>
       </div>
       <div class="pv-sfoot"><button class="pv-btn js-tour" id="pvTour2">${I.play}<span class="lb">둘러보기</span></button>
         <button class="pv-btn js-share" id="pvShare2">${I.share}<span class="lb">공유</span></button></div>
     </aside>
-    <div class="pv-roombar" id="pvRoomBar">
-      <div style="position:relative"><button class="pv-btn" id="pvRoomChip"><span id="pvRoomChipT">전체 공간</span>${I.chev}</button>
-        <div class="pv-card pv-menu" id="pvMenu"></div></div>
-      <button class="pv-btn" id="pvAllBtn" style="display:none">전체 공간</button>
+    <div class="pv-stagehead" id="pvStageHead">
+      <div class="pv-cap" id="pvCap"><strong id="pvCapT">전체 공간</strong><span id="pvCapS"></span></div>
+      <div class="pv-stools">
+        <button class="pv-btn" id="pvAllBtn">전체 공간 보기</button>
+      </div>
     </div>
     <div class="pv-labels" id="pvLabels"></div>
     <svg class="pv-sel" id="pvSel"><path d=""/></svg><div class="pv-tag" id="pvTag"></div>
@@ -1869,15 +1990,15 @@ await (async function presentation() {
         <a class="pv-btn" id="pvQuoteDl" download="견적서.pdf" aria-disabled="true">${I.down}다운로드</a>
         <button class="pv-btn primary" id="pvQuoteShare" aria-disabled="true">${I.share}공유</button></div>
     </div></div>
-    <div class="pv-scrim" id="pvScrim"><div class="pv-modal">
-      <h3 id="pvShareTitle">공유하기</h3><p class="sub" id="pvShareSub"></p>
+    <div class="pv-scrim" id="pvScrim"><div class="pv-modal pv-share" role="dialog" aria-modal="true" aria-labelledby="pvShareTitle">
+      <div class="pv-shhead"><div><h3 id="pvShareTitle">공유하기</h3><p class="sub" id="pvShareSub"></p></div>
+        <button class="pv-btn icon pv-x" id="pvShareClose" aria-label="공유 창 닫기">${I.close}</button></div>
       <div class="pv-qr"><canvas id="pvQr" width="192" height="192"></canvas></div>
-      <div class="pv-url"><input id="pvUrl" readonly><button class="pv-btn" id="pvCopy">${I.copy}복사</button></div>
-      <div style="display:flex;justify-content:flex-end;margin-top:16px;gap:8px;flex-wrap:wrap">
+      <div class="pv-url"><input id="pvUrl" readonly aria-label="공유할 URL"><button class="pv-btn primary" id="pvCopy">${I.copy}URL 복사</button></div>
+      <div class="pv-shact">
+        ${navigator.share ? `<button class="pv-btn primary" id="pvNative">${I.share}다른 앱으로 공유</button>` : ''}
         <button class="pv-btn" id="pvShot">${I.down}이미지 저장</button>
-        ${navigator.share ? `<button class="pv-btn" id="pvNative">${I.share}다른 앱으로 보내기</button>` : ''}
-        ${EMBED ? `<a class="pv-btn" id="pvOpenNew" href="${shareUrl}" target="_blank" rel="noopener">새 창으로 열기</a>` : ''}
-        <button class="pv-btn" id="pvShareClose">닫기</button></div>
+        ${EMBED ? `<a class="pv-btn" id="pvOpenNew" href="${shareUrl}" target="_blank" rel="noopener">${I.ext}새 창에서 열기</a>` : ''}</div>
     </div></div>`;
   document.body.appendChild(root);
   const el = id => root.querySelector('#' + id);
@@ -2165,9 +2286,10 @@ await (async function presentation() {
     }
   }
   const labels = rooms.map(r => {
-    const s = document.createElement('span'); s.className = 'pv-label'; s.textContent = r.name;
+    const s = document.createElement('button'); s.className = 'pv-label'; s.textContent = r.name; s.setAttribute('aria-label', `${r.name} 선택`);
+    s.onclick = () => { if (touring) setTour(false); show(r); };
     el('pvLabels').appendChild(s);
-    return { s, p: new THREE.Vector3((r.min[0] + r.max[0]) / 2, flat.min.y, (r.min[2] + r.max[2]) / 2) };
+    return { s, r, p: new THREE.Vector3((r.min[0] + r.max[0]) / 2, flat.min.y, (r.min[2] + r.max[2]) / 2) };
   });
   const _p = new THREE.Vector3();
   // room labels: the 공간 레이어, shown from above (overview, plan), not from inside a room
@@ -2178,6 +2300,7 @@ await (async function presentation() {
     if (!vis || !labels.length) return;
     camera.updateMatrixWorld();
     for (const l of labels) {
+      l.s.classList.toggle('on', active === l.r);
       _p.copy(l.p).project(camera);
       l.s.style.transform = `translate(${(_p.x + 1) / 2 * innerWidth}px, ${(1 - _p.y) / 2 * innerHeight}px) translate(-50%, -50%)`;
     }
@@ -2186,7 +2309,7 @@ await (async function presentation() {
 
   const dock = el('pvDock');
   const chip = (label, onclick, data, ico) => {
-    const b = document.createElement('button'); b.className = 'pv-chip'; b.innerHTML = `${ico || ''}<span>${label}</span>`; b.onclick = onclick;
+    const b = document.createElement('button'); b.className = 'pv-chip'; const [lg, sh] = [].concat(label); b.innerHTML = `${ico || ''}<span class="lg">${lg}</span><span class="sh">${sh || lg}</span>`; b.setAttribute('aria-label', lg); b.onclick = onclick;
     Object.assign(b.dataset, data); dock.appendChild(b); return b;
   };
   // ---- 도면 (CAD): web/plan.svg from pipeline/scene_plan.py (walls cut at 1 m, doors, furniture, area, size,
@@ -2199,8 +2322,8 @@ await (async function presentation() {
     if (!cad.vb) return;
     const [vx, vy, vw, vh] = cad.vb;
     const box = r ? [r.min[0] * 1000, r.min[2] * 1000, (r.max[0] - r.min[0]) * 1000, (r.max[2] - r.min[2]) * 1000] : [vx, vy, vw, vh];
-    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = 84, bottom = W0 < 760 ? 170 : 88;   // clear of the bars
-    const L = W0 >= 760 && rooms.length ? 304 : 0, W = W0 - L;                                          // and of the left panel
+    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132, bottom = W0 < 760 ? 170 : 96;   // clear of the bars
+    const L = W0 >= 760 && rooms.length ? 284 : 0, W = W0 - L;                                          // and of the left panel
     const Hv = H - top - bottom;
     cad.rot = (W < Hv) !== (vw < vh) ? 90 : 0;
     const [bw, bh] = cad.rot ? [box[3], box[2]] : [box[2], box[3]];                    // on screen
@@ -2237,7 +2360,7 @@ await (async function presentation() {
     cadImg.onload = () => { if (cad.on) cad.fit(active); };
     cadImg.src = 'plan.svg';
     el('pvCadDl').href = 'plan.svg';
-    chip('CAD 평면도 보기', () => setView('cad'), { view: 'cad' }, I.cadI);
+    chip(['CAD 평면도 보기', 'CAD'], () => setView('cad'), { view: 'cad' }, I.cadI);
   }).catch(() => {});
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
@@ -2264,7 +2387,7 @@ await (async function presentation() {
   el('pvCadFit').onclick = () => cad.fit(null);
 
   chip('3D 보기', () => setView('3d'), { view: '3d' }, I.cube).classList.add('on');
-  chip('평면도 보기', () => setView('plan'), { view: 'plan' }, I.grid);
+  chip(['평면도 보기', '평면도'], () => setView('plan'), { view: 'plan' }, I.grid);
 
   // ---- 공간 목록 · 집기 목록 · 선택한 가구 (pieces come from scene_info.json; older bakes have rooms only)
   // Furniture is merged into the baked cells, so a piece is picked by its box, not by its mesh. Selecting only zooms
@@ -2287,22 +2410,34 @@ await (async function presentation() {
   function openDrawer() { side.classList.add('open'); el('pvDScrim').classList.add('show'); }
   function closeDrawer() { side.classList.remove('open'); el('pvDScrim').classList.remove('show'); }
   el('pvSpaces').onclick = openDrawer; el('pvSideX').onclick = closeDrawer; el('pvDScrim').onclick = closeDrawer;
-  if (!rooms.length) { side.style.display = 'none'; el('pvSpaces').style.display = 'none'; el('pvRoomBar').style.display = 'none'; el('pvLayerBtn').style.display = 'none'; }
+  if (!rooms.length) { side.style.display = 'none'; el('pvSpaces').style.display = 'none'; el('pvLayerBtn').style.display = 'none'; }
   el('pvOptPick').style.display = pieces.length ? '' : 'none';
-  el('pvSideCount').textContent = rooms.length ? ` ${rooms.length}곳` : '';
+  el('pvSideCount').textContent = rooms.length ? `${rooms.length}개 공간` : '';
 
-  function rowBtn(ico, text, count, on, fn) {
-    const b = h('button', 'pv-row' + (on ? ' on' : ''), ico);
-    b.append(txt('span', '', text));
+  // room type -> icon: scene_info.json has no room type, so it comes from the room name and its main piece's class
+  function roomIcon(r) {
+    if (!r) return 'all';
+    const t = `${r.name} ${r.main?.class || ''}`.toLowerCase();
+    if (/회의|meeting|conference/.test(t)) return 'meeting';
+    if (/침실|bed/.test(t)) return 'bedroom';
+    if (/거실|living|sofa/.test(t)) return 'living';
+    if (/서재|study|공부/.test(t)) return 'study';
+    if (/업무|사무|오피스|office|workstation/.test(t)) return 'office';
+    return 'room';
+  }
+  function rowBtn(r, text, count, on, fn, meta) {
+    const b = h('button', 'pv-row' + (on ? ' on' : ''), `<span class="pv-ico"><svg aria-hidden="true"><use href="#room-icon-${roomIcon(r)}"/></svg></span>`);
+    const cp = h('span', 'pv-copy'); cp.append(txt('span', 'pv-rn', text)); if (meta) cp.append(txt('span', 'pv-rm', meta));
+    b.append(cp);
     if (count) b.append(txt('em', '', count));
     b.onclick = fn; return b;
   }
   function renderSide() {
     const list = el('pvList'); list.replaceChildren();
-    list.append(rowBtn(I.home, '전체 공간', '', !active && !selected, () => { show(null); closeDrawer(); }));
+    list.append(rowBtn(null, '전체 공간', '전체', !active && !selected, () => { show(null); closeDrawer(); }, '전체 모델 보기'));
     for (const r of rooms) {
       const on = active === r, ps = pieces.filter(s => s.room === r);
-      list.append(rowBtn(I.room, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); if (!ps.length) closeDrawer(); }));
+      list.append(rowBtn(r, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); if (!ps.length) closeDrawer(); }, r.main?.name || ''));
       if (on && ps.length) {
         const sub = h('div', 'pv-sub'); sub.append(txt('h4', '', `집기 보기 · ${ps.length}개`));
         for (const s of ps) {
@@ -2341,15 +2476,13 @@ await (async function presentation() {
     part('전체 공간', () => show(null));
     if (active) { sep(); part(active.name, () => show(active)); }
     if (selected) { sep(); part(selected.label, () => {}); }
-    el('pvRoomChipT').textContent = active ? active.name : '전체 공간';
-    el('pvAllBtn').style.display = active ? '' : 'none';
-    const menu = el('pvMenu'); menu.replaceChildren();
-    menu.append(rowBtn(I.home, '전체 공간', '', !active, () => { menu.classList.remove('show'); show(null); }));
-    rooms.forEach(r => menu.append(rowBtn(I.room, r.name, '', active === r, () => { menu.classList.remove('show'); show(r); })));
+    // stage caption (top left): what is shown now
+    el('pvCapT').textContent = selected ? selected.label : active ? active.name : '전체 공간';
+    el('pvCapS').textContent = selected ? [selected.room.name, selected.p.category].filter(Boolean).join(' · ')
+      : active ? `집기 ${pieces.filter(q => q.room === active).length}개` : `${rooms.length}개 공간 · 집기 ${pieces.length}개`;
+    el('pvAllBtn').style.display = rooms.length ? '' : 'none';
   }
-  el('pvRoomChip').onclick = e => { e.stopPropagation(); el('pvMenu').classList.toggle('show'); };
-  addEventListener('click', () => el('pvMenu').classList.remove('show'));
-  el('pvAllBtn').onclick = () => show(null);
+  el('pvAllBtn').onclick = () => { if (touring) setTour(false); show(null); };
   function refreshUi() { renderSide(); renderInfo(); renderCrumb(); placeLabels(); }
   // switches: 공간 레이어 (room names on the picture), 가구 선택 (click a piece to select)
   const setSw = (id, on) => el(id).setAttribute('aria-checked', on ? 'true' : 'false');
@@ -2549,7 +2682,7 @@ await (async function presentation() {
     el('pvScrim').classList.add('show');
     try {
       const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
-      await QR.toCanvas(el('pvQr'), url, { width: 192, margin: 1, color: { dark: '#1b1d22', light: '#f6f7f9' } });
+      await QR.toCanvas(el('pvQr'), url, { width: 176, margin: 1, color: { dark: '#1b1d22', light: '#ffffff' } });
     } catch (e) { el('pvQr')?.replaceWith(Object.assign(document.createElement('div'), { textContent: 'QR을 만들지 못했습니다. 주소를 복사해 주세요.' })); }
   }
   const closeShare = () => el('pvScrim').classList.remove('show');
