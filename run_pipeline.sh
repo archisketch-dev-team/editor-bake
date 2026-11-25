@@ -111,13 +111,15 @@ LOD_TOOL="${EB_LOD_TOOL:-$HOME/.local/webopt/glb-lod-optimizer}"
 if [ -n "$EB_LOD0_ERROR" ]; then
   L0="$R/lod0/scene.lod0.blend"
   K_L0=$(key "$SRC_SCENE" "$LOD_TOOL/scripts/build_reduced_blend.py" "$LOD_TOOL/scripts/hidden_parts.py" "$LOD_TOOL/scripts/geometry_glb.js" \
-    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}" "drop $DROP_PART")
+    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}" "drop $DROP_PART" "scene ${EB_LOD0_SCENE_MIN_TRIS:-5000000}")
   if want space_unwrap && fresh lod0 "$K_L0" "$L0"; then
     require_file "$SRC_SCENE" "scene for LOD0"
     mkdir -p "$R/lod0"; rm -f "$L0" "$L0.json"          # the script refuses to overwrite
     # Each product mesh's LOD0 is taken from the cache first (EB_LOD0_CACHE, default <model cache>/lod0);
     # a mesh not there yet is reduced and stored, so the next scene with that product skips it.
-    step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" \
+    # EB_LOD0_SCENE_MIN_TRIS (5 M): a scene with fewer placed triangles keeps its meshes (bolts / hidden parts still go).
+    # The reduction took a 415 k-triangle flat to 94 k (130 k-face sofa -> 10 %, faceted cushions, 2026-11-25).
+    step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" REDUCE_SCENE_MIN_TRIS="${EB_LOD0_SCENE_MIN_TRIS:-5000000}" \
       REDUCE_CACHE="${EB_LOD0_CACHE-${EB_MODEL_CACHE:+$EB_MODEL_CACHE/lod0}}" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
       --python "$LOD_TOOL/scripts/build_reduced_blend.py" -- "$L0" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}"
     require_file "$L0" "LOD0 scene"
@@ -404,19 +406,19 @@ par() {  # run the given commands (one per argument, bash -c strings) side by si
   for c in "${pids[@]}"; do wait "$c" 2>/dev/null || { s=$?; [ $s -ne 127 ] && rc=$s; }; done
   return $rc
 }
-# EB_FURN_LM_ZERO: LM_ZERO of the furniture sheets only (space keeps EB_LM_ZERO). classify (default) fills the
-# solid zero areas of buried faces from their neighbours. Kept at 0 they sit beside lit islands and the mip
-# levels average them in: 2026-11-25 office 1p-kTB62TB6DyX4, sheet 1001 had 51 % of its written texels at 0
-# (96 % of them buried) and 28 % of the lit 16x16 blocks fell below half brightness at mip 4, so beds and
-# blankets turned black when zoomed out.
-K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_FURN_LM_ZERO:-classify}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
+# EB_FURN_LM_ZERO: LM_ZERO of the furniture sheets only (default: EB_LM_ZERO, i.e. keep). classify fills the solid
+# zero areas from their neighbours: it helped beds / blankets that turned black when zoomed out (office sheet 1001:
+# 51 % of the written texels at 0, mip 4 darkened), but with 1-bounce light (lp1) the real dark areas under tables
+# are solid zeros too, and filling them from far texels left coloured streaks and blotches (user review 2026-11-25,
+# office meeting room 2). Off by default; the earlier bake look is the reference.
+K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
 if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; then
   rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
   # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_FURN_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
   export LM_ZERO="${EB_LM_ZERO:-fill}" LM_FILL_SRC="${EB_LM_FILL_SRC:-raw}" LM_EDGE_LEAK="${EB_LM_EDGE_LEAK:-0}"
   CMDS=()
   for t in $(ls "$RAW" | sed -nE 's/^Furniture_High_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
-    CMDS+=("LM_ZERO='${EB_FURN_LM_ZERO:-classify}' LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
+    CMDS+=("LM_ZERO='${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}' LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
   done
   CMDS+=("'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Space_Lightmap_combined 3")
   step post par "${CMDS[@]}"
