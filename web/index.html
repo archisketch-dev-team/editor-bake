@@ -247,16 +247,30 @@ function tex(path, srgb, repeat, channel = 0) {
     const small = kt === 'combined' ? (LOW || LM2K) : (LOW && kt !== 'lightmap');
     if (kt) t.userData.ktx = path.replace(/\.[^./]+$/, small ? '_m.ktx2' : '.ktx2') + '?v=' + (DELIV.version || 0);
     cache.set(key, t);
+    if (kt && upgradeStarted) scheduleUpgrade();   // made after the first upgrade (cells / instances loaded on demand)
   }
   return cache.get(key);
 }
 // Swap every preview for its KTX2 in all material uniforms, a few at a time.
+// Every material made by lowMaterial / highMaterial, in the scene or not yet: LOD0 / LOD1 cells and instanced
+// products are created on demand, so a scene walk alone missed them and they kept the 64 px previews
+// (house scene 2026-11-26: the rug and other textures looked flat once LOD2 came as merged far meshes).
+const allMats = new Set();
+let upgradeStarted = false, upgradeTimer = 0, upgradeRunning = null;
+function scheduleUpgrade() {
+  clearTimeout(upgradeTimer);
+  upgradeTimer = setTimeout(async () => {
+    if (upgradeRunning) await upgradeRunning.catch(() => {});
+    upgradeRunning = upgradeTextures();
+  }, 300);
+}
 async function upgradeTextures(onProgress) {
+  upgradeStarted = true;
   const users = new Map();
-  scene.traverse(o => {
-    const u = o.material && o.material.uniforms; if (!u) return;
-    for (const k in u) { const v = u[k].value; if (v && v.isTexture && v.userData.ktx) { if (!users.has(v)) users.set(v, new Set()); users.get(v).add(u[k]); } }
-  });
+  const add = u => { for (const k in u) { const v = u[k].value; if (v && v.isTexture && v.userData.ktx) { if (!users.has(v)) users.set(v, new Set()); users.get(v).add(u[k]); } } };
+  scene.traverse(o => { if (o.material && o.material.uniforms) add(o.material.uniforms); });
+  for (const m of allMats) add(m.uniforms);
+  for (const t of cache.values()) if (t.isTexture && t.userData.ktx && !t.userData.ktxRel && !users.has(t)) users.set(t, new Set());
   const lightmap = tex => Number(tex.userData.path.startsWith('lmc/'));
   const list = [...users.keys()].sort((a, b) => lightmap(b) - lightmap(a));
   let done = 0;
@@ -275,6 +289,12 @@ async function upgradeTextures(onProgress) {
   const queue = list.slice(); const workers = [];
   for (let i = 0; i < (LOW ? 4 : 8); i++) workers.push((async () => { while (queue.length) await one(queue.shift()).catch(e => console.warn('ktx2', e)); })());
   await Promise.all(workers);
+  // materials made while the upgrade ran still hold previews: point them at the cached KTX2
+  for (const m of allMats) for (const k in m.uniforms) {
+    const v = m.uniforms[k].value, full = v && v.isTexture && v.userData.cacheKey && cache.get(v.userData.cacheKey);
+    if (full && full !== v && full.userData.ktxRel) m.uniforms[k].value = full;
+  }
+  requestRender();
 }
 const px = (r, g, b, a = 255) => { const t = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1); t.needsUpdate = true; return t; };
 const white = px(255, 255, 255), flatN = px(128, 128, 255), black = px(0, 0, 0);
@@ -648,11 +668,12 @@ function texNoFlip(path, srgb) {
   return cache.get(key);
 }
 
+const track = m => { allMats.add(m); return m; };
 function lowMaterial(info) {
   if (info.special) {
     // low: alpha + reflective surfaces share one 512 material (RGBA albedo, roughness/metal
     // sheet). The high shader also applies baked light and shadow.
-    return new THREE.ShaderMaterial({
+    return track(new THREE.ShaderMaterial({
       vertexShader: vertex, fragmentShader: fragmentHigh, side: THREE.DoubleSide,
       transparent: true, alphaTest: 0.01,
       uniforms: {
@@ -669,9 +690,9 @@ function lowMaterial(info) {
         uLamp: { value: info.lamp ? tex(info.lamp, true, false) : black }, uEdge: { value: black },
         uShade: { value: white }, uUseShade: { value: 0 }, uShadeEdge: { value: 0 },
       },
-    });
+    }));
   }
-  return new THREE.ShaderMaterial({
+  return track(new THREE.ShaderMaterial({
     // Simple roofs face down. Edited ceilings also have sides and trim visible from inside.
     vertexShader: vertex, fragmentShader: fragment,
     side: info.ceiling && !info.ceiling_double_sided ? THREE.FrontSide : THREE.DoubleSide,
@@ -693,7 +714,7 @@ function lowMaterial(info) {
       // sheet on UV2. (Keying this on info.high broke once low entries lost 'high'.)
       uColorOnUv1: { value: info.color_repeat === false ? 1 : 0 },
     },
-  });
+  }));
 }
 
 function highMaterial(info) {
@@ -746,7 +767,7 @@ function highMaterial(info) {
     img.onerror = () => res();
     img.src = (KTX && DELIV.kinds[h.rome]) ? h.rome.replace(/\.[^./]+$/, '_p.png') : h.rome;   // average only: the preview is enough
   }));
-  return m;
+  return track(m);
 }
 const romeChecks = [];
 
