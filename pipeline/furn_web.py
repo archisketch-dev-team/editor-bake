@@ -523,8 +523,8 @@ def split_by_material(src):
     out = []
     for m in range(len(me.materials)):
         faces = order[bounds[m]:bounds[m + 1]]
-        if not len(faces):
-            continue
+        if not len(faces) or me.materials[m].name.split('_')[-2] == '-1':
+            continue                 # empty, or instanced placements (furniture_inst.glb): never copied
         # drop faces that use one vertex twice (a decimated piece can leave a few): validate() would remove
         # them after the loops are laid out and the custom normals would no longer line up (1p-kTB62TB6DyX4-mV4jFA)
         cnt = lt[faces]
@@ -666,6 +666,7 @@ mem('space exported')
 
 
 meshes, exported = [], []
+inst_manifest = None
 for obj_name, prefix in OBJECTS.items():
     furn = bpy.data.objects.get(obj_name)
     if furn is None:
@@ -705,6 +706,17 @@ for obj_name, prefix in OBJECTS.items():
             me.uv_layers[name].data.foreach_get('uv', other)
             sel = loop_mat == i
             orig[sel] = other.reshape(-1, 2)[sel]
+    # repeated products -> furniture_inst.glb (furn_inst.py); their faces leave the joined mesh below
+    inst_drop, inst_manifest = (None, None)
+    if HIGH:
+        import furn_inst
+        inst_drop, inst_manifest = furn_inst.extract(
+            me, uv, face_tile, mat_index, orig, high, UNIT, web, prefix,
+            float(os.environ.get('EB_TILE_PX', '4096')), float(os.environ.get('EB_LM_UV_INSET_PX', '0') or 0))
+        if inst_manifest:
+            mat_index = np.where(inst_drop, -1, mat_index).astype(np.int32)
+            print('FURN_INST', json.dumps(inst_manifest['stats']), flush=True)
+        mem(f'{prefix} instances')
     for l in list(me.uv_layers):
         me.uv_layers.remove(l)
     me.uv_layers.new(name='UVMap').data.foreach_set('uv', orig.ravel())
@@ -738,9 +750,15 @@ for obj_name, prefix in OBJECTS.items():
         bpy.data.objects.remove(furn)
         bpy.data.meshes.remove(me)
     mem(f'{prefix} split')
-    for o in split:
+    for o in list(split):
         key_name = o.data.materials[o.data.polygons[0].material_index].name
         mi, ti = map(int, key_name.split('_')[-2:])
+        if mi < 0:                                   # instanced placements: exported in furniture_inst.glb
+            split.remove(o)
+            m = o.data
+            bpy.data.objects.remove(o)
+            bpy.data.meshes.remove(m)
+            continue
         tile = 1001 + ti
         o.name = o.data.name = f'{prefix}_m{mi}_t{tile}'
         o.data.materials.clear()
@@ -801,6 +819,11 @@ if HIGH:
     # low (one baked sheet) is dropped: high is the furniture model.
     manifest.pop('furniture', None)
     manifest['furniture_high'] = {'model': glb.name, 'meshes': sorted(meshes, key=lambda m: m['name'])}
+    if inst_manifest:
+        manifest['furniture_inst'] = inst_manifest
+    else:
+        manifest.pop('furniture_inst', None)
+        (web / 'furniture_inst.glb').unlink(missing_ok=True)
 else:
     manifest['furniture'] = {'model': 'furniture.glb', 'meshes': sorted(meshes, key=lambda m: m['name'])}
 if not packed_space:

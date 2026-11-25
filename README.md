@@ -96,6 +96,16 @@ cp config/example.env config/local.env     # 경로를 이 PC / 서버에 맞게
 - `baking` → (`EB_PREVIEW_WEB`의 `atlas_hash`가 같으면) `preview_ready` → `baked_ready`(GLB + PNG, Atlas 검사 통과) → `optimized_ready`(meshopt GLB, KTX2). 실패하면 실패한 단계 이름과 함께 `failed`.
 - `EB_WEB_ASYNC=1`이면 `web_opt`를 뒤에서 돌리고 QA를 먼저 진행한다.
 
+### 반복 가구 인스턴싱 (`furn_inst.py`, `EB_FURN_INSTANCE=1`)
+
+- bake는 그대로 한 메시로 굽는다. 웹 출력에서만 같은 제품 배치를 묶는다.
+- 묶는 조건: 면·재질·UV·`UV2_Model` 순서가 첫 배치와 같고, 위치가 첫 배치의 affine 복사(0.2mm 이내)이고, Atlas UV가 `UV2_Model × (su, sv) + (ou, ov)`(0.08px 이내)인 배치. 거울 재질 제품은 묶지 않는다.
+- 결과: `furniture_inst.glb`(제품별 형상 1벌, `TEXCOORD_1` = `UV2_Model`)와 manifest `furniture_inst.groups[].instances[]`(행렬, `lm`, 타일). 뷰어는 `atlas = UV2 × lm.xy + lm.zw`로 읽는다.
+- LOD: LOD1은 라이트맵 섬 경계 고정 5mm, LOD2는 섬 경계를 풀고 `EB_INST_LOD2_ERROR`(1cm), 5cm 미만 조각 제외, 불투명 재질은 정점 색으로 한 메시에 합친다.
+- 뷰어는 (제품, LOD, 라이트맵 타일, 방 프로브)마다 InstancedMesh 하나로 그리고, 배치마다 시야 밖은 빼고 LOD를 따로 고른다.
+- 사무실 1p-kTB62TB6DyX4(2026-11-25): 31개 제품 636곳, 가구 1,933만 면 중 1,738만 면이 형상 61만 면으로 줄었다. LOD0 다운로드 291MB → 39MB(28.7 + 10.7).
+- Blender로 의자 LOD를 비교한 결과: LOD1(5mm)은 LOD0과 같았고, LOD2를 5cm로 줄이면 등받이가 휘었다(실루엣 85%). 1cm는 99%. Blender Decimate는 같은 면 수에서 실루엣 62%.
+
 ### texel 유효성
 
 - bake 이미지에 alpha를 두고 0으로 지운다. Cycles가 쓴 texel은 alpha 1이 된다 (`combined_setup.py`).

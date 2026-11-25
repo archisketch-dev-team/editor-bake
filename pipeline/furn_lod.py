@@ -13,8 +13,10 @@ vertices, so no face spans two islands. LOD2 used --permissive (island borders f
 2026-11-22: its faces crossed the gutter between islands and read black from LOD0's lightmap. That showed
 as black shards on sofas, pillows and blankets when zoomed out and on phones (dev bake 0a355151: dark
 pixels 17 vs 2 at the overview, LOD0 1), so LOD2 now only takes a larger error than LOD1.
-Each level aims at half the triangles of the level before it (EB_LOD_RATIO, 0.5): LOD1 = LOD0 / 2 built from
-LOD0, LOD2 = LOD1 / 2 built from LOD1. The error is only the upper limit of a level (EB_LOD1_ERROR 5 mm,
+Each level targets a fixed share of LOD0: LOD1 = LOD0 x EB_LOD_RATIO (0.5), LOD2 = LOD0 x EB_LOD2_RATIO (0.125).
+LOD2 is then merged for far views (furn_far.py, EB_LOD2_MERGE=1): one mesh per lightmap tile and super cell.
+LOD2 starts from the LOD1 candidate even when that candidate is too large to deliver to the viewer.
+The error is the upper limit of a level (EB_LOD1_ERROR 5 mm,
 EB_LOD2_ERROR 20 mm); a cell whose shape cannot lose half within it keeps more (2026-11-24: an error-only
 LOD1 at 0.5 mm kept 99.8 % of an office's LOD0, so it was never delivered).
 Run: python3 furn_lod.py <web_dir>
@@ -40,8 +42,21 @@ ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.005')),
           'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.02'))}
 RATIO = float(os.environ.get('EB_LOD_RATIO', '0.5'))          # triangles of a level / the level it is built from
 SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
-# Seam mode per level (see the docstring): both keep the lightmap-island borders.
-MODES = {'lod1': '--lightmap-lock', 'lod2': '--lightmap-lock'}
+# Seam mode per level (see the docstring). LOD1 keeps the lightmap-island borders (seen fairly close, must not
+# read black). LOD2 frees them (EB_LOD2_MODE, default --permissive): with lightmap-lock the 19 M-face office kept
+# 88 % of LOD0 at LOD2 (2026-11-24, 27 M locked vertices), so far views were as heavy as close ones. Its faces may
+# now cross an island gap, which reads the filled gap (combined_post.py fill, EB_FURN_LM_ZERO=classify) instead of
+# the black buried texels of 2026-11-22; a little darkening is accepted at this distance.
+MODES = {'lod1': '--lightmap-lock', 'lod2': os.environ.get('EB_LOD2_MODE', '--permissive')}
+# LOD2 triangle target as a share of LOD0 (EB_LOD2_RATIO), LOD1 stays LOD0 x EB_LOD_RATIO.
+LOD2_RATIO = float(os.environ.get('EB_LOD2_RATIO', '0.125'))
+# EB_LOD2_MERGE=1 (default): LOD2 is merged into few draw calls (furn_far.py); super cell = EB_LOD2_SUPER_CELLS^3 cells.
+MERGE = os.environ.get('EB_LOD2_MERGE', '1') == '1'
+SUPER = int(os.environ.get('EB_LOD2_SUPER_CELLS', '2'))
+DROP_PART_M = float(os.environ.get('EB_LOD2_DROP_PART_M', '0.05'))   # furn_far.py: loose parts left out of LOD2
+# Instanced products' LOD2 error (furn_inst.py). Blender MCP check on a dining chair (2026-11-25): 5 cm kept 269 of 2,178
+# triangles but bent the backrest (85 % of the LOD0 silhouette); 1 cm keeps 422 with 99 % of it, no black texels in either.
+INST_LOD2_ERROR = float(os.environ.get('EB_INST_LOD2_ERROR', '0.01'))
 # EB_LOD_ABSOLUTE=1 (default): the errors are metres in the scene. One primitive spans a whole flat
 # (material x lightmap tile), so a share of its extent (=0) allowed ~10 cm at 0.01 and the inner
 # layer of thin cloth (1-9 mm below the outer one) came through as black patches on rugs / blankets.
@@ -165,8 +180,12 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 6, 'errors': ERRORS, 'ratio': RATIO, 'source_level': SOURCE, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
-            'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns]}
+SETTINGS = {'version': 9, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'source_level': SOURCE, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+            'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns],
+            # web_opt.py reuses the LODs while these settings match: a furn_far.py change must rebuild LOD2
+            'far_code': __import__('hashlib').sha1(Path(__file__).with_name('furn_far.py').read_bytes()).hexdigest()[:12],
+            'inst_source': [(WEB / 'furniture_inst.glb').stat().st_size, (WEB / 'furniture_inst.glb').stat().st_mtime_ns]
+            if (WEB / 'furniture_inst.glb').exists() else None}
 if '--print-settings' in sys.argv:
     print(json.dumps(SETTINGS))
     raise SystemExit(0)
@@ -191,33 +210,70 @@ with tempfile.TemporaryDirectory(dir=WEB) as tmp:
     stem = Path(tmp) / 'lod'
     tool_err = {lod: round(e / unit, 6) for lod, e in ERRORS.items()}
     built = {'lod0': lod0}
-    for lod in ('lod1', 'lod2'):
-        # from the level before it; when that one was not worth delivering, from LOD0 with the combined ratio
-        src_lod = SOURCE[lod] if SOURCE[lod] in built else 'lod0'
-        ratio = RATIO if src_lod == SOURCE[lod] else RATIO ** 2
+    targets = {}
+    constraints = {}
+    for level, lod in enumerate(('lod1', 'lod2'), start=1):
+        src_lod = SOURCE[lod]
+        input_triangles = base['triangles'] if level == 1 else summary(built[src_lod])['triangles']
+        target = max(1, int(base['triangles'] * (RATIO if level == 1 else LOD2_RATIO)))
+        ratio = min(1.0, target / input_triangles)
         r = subprocess.run(['node', str(script), str(built[src_lod]), str(stem), str(tool_err[lod]),
                             '--codec=none', MODES[lod], f'--target-ratio={ratio}',
                             *(['--absolute-error'] if ABSOLUTE else [])],
                            capture_output=True, text=True, cwd=TOOL)
         if r.returncode:
             raise SystemExit(f'geometry_glb.js failed ({lod})\n' + r.stderr[-1500:])
-        os.replace(stem.with_name(f'lod.{round(tool_err[lod] * 1e6)}ppm.glb'), WEB / f'furniture_{lod}.glb')
-        stem.with_name('lod.json').unlink(missing_ok=True)   # the tool will not overwrite its report
-        if summary(WEB / f'furniture_{lod}.glb')['triangles'] <= MIN_SHARE * base['triangles']:
-            built[lod] = WEB / f'furniture_{lod}.glb'
+        output = WEB / f'furniture_{lod}.glb'
+        os.replace(stem.with_name(f'lod.{round(tool_err[lod] * 1e6)}ppm.glb'), output)
+        report = stem.with_name('lod.json')
+        rows = json.loads(report.read_text())['variants'][0]['primitives']
+        targets[lod] = target
+        constraints[lod] = {
+            'locked_vertices': sum(row['lockedVertices'] for row in rows),
+            'primitives': len(rows),
+            'retained_primitives': sum(row['triangles'] == row['original']['triangles'] for row in rows),
+            'actual_triangles': sum(row['triangles'] for row in rows),
+        }
+        report.unlink()
+        built[lod] = output
 
 if base['triangles'] != summary(src)['triangles']:
     raise SystemExit('lod0: the cell cut changed the triangle count')
 info = {'lod0': {'model': lod0.name, 'source': src.name, 'cells': n_cells, 'chunk_m': CHUNK,
                  **{k: base[k] for k in ('triangles', 'bytes')}}}
+far = None
+if MERGE and (WEB / 'furniture_lod2.glb').exists():
+    sys.path.insert(0, str(Path(__file__).parent))
+    import furn_far
+    lj, lb = read_glb(WEB / 'furniture_lod2.glb')
+    meshes = json.loads((WEB / 'manifest.json').read_text())['furniture_high']['meshes']
+    fj, fdata, far = furn_far.merge(lj, lb, accessor, meshes, WEB, CHUNK, SUPER, DROP_PART_M)
+    del lj, lb
+    members = {n for ns in far['groups'].values() for n in ns}
+    missing = sorted(set(base['nodes']) - members)
+    if missing:   # a LOD0 cell no far mesh stands for would never be drawn (the viewer drops unknown cells)
+        raise SystemExit(f'lod2 merge: {len(missing)} LOD0 cells missing, e.g. {missing[:3]}')
+    write_glb(WEB / 'furniture_lod2.glb', fj, fdata)
+    del fj, fdata
 for lod in ERRORS:
     path = WEB / f'furniture_{lod}.glb'
     s = summary(path) if path.exists() else None
+    if lod == 'lod2' and far is not None:
+        # always delivered: its gain is the draw calls (one mesh per tile and super cell), not only triangles
+        info[lod] = {'model': path.name, 'merged': True, 'max_error_m' if ABSOLUTE else 'max_error': ERRORS[lod],
+                     'mode': MODES[lod].lstrip('-'), 'target_triangles': targets[lod], **constraints[lod],
+                     'triangles': far['triangles'], 'bytes': s['bytes'], 'share': round(far['triangles'] / base['triangles'], 3),
+                     'meshes': len(far['groups']), 'merged_tile_meshes': far['merged_tile_meshes'],
+                     'own_material_meshes': far['own_material_meshes'], 'super_cells': SUPER,
+                     'dropped_small_part_triangles': far['dropped_small_part_triangles'], 'drop_part_m': DROP_PART_M,
+                     'groups': far['groups']}
+        continue
     if s is None or s['triangles'] > MIN_SHARE * base['triangles']:
         # not worth a download: the slot points to LOD0 (web_opt.py / the viewer reuse that file)
         path.unlink(missing_ok=True)
         info[lod] = {'model': lod0.name, 'same_as': 'lod0', 'triangles': base['triangles'],
-                     'share': round(s['triangles'] / base['triangles'], 3) if s else None}
+                     'share': round(s['triangles'] / base['triangles'], 3) if s else None,
+                     'target_triangles': targets[lod], **constraints[lod]}
         continue
     # same cells and UV channels as LOD0, otherwise the LOD0 lightmap cannot be reused
     if s['nodes'] != base['nodes'] or s['uv'] != base['uv']:
@@ -226,9 +282,83 @@ for lod in ERRORS:
         raise SystemExit(f'{lod}: more triangles than LOD0')
     info[lod] = {'model': f'furniture_{lod}.glb', 'max_error_m' if ABSOLUTE else 'max_error': ERRORS[lod],
                  'target_ratio': RATIO,
+                 'target_triangles': targets[lod], **constraints[lod],
                  'mode': MODES[lod].lstrip('-'),
                  'triangles': s['triangles'], 'bytes': s['bytes'], 'share': round(s['triangles'] / base['triangles'], 3)}
+# ---- instanced products (furn_inst.py): one shared geometry per product, LOD1 / LOD2 of it the same way.
+# Positions are metres already (no node scale), so the errors go to the tool as they are.
+inst_src = WEB / 'furniture_inst.glb'
+if inst_src.exists():
+    sys.path.insert(0, str(Path(__file__).parent))
+    import furn_far
+    import furn_inst
+    ib = summary(inst_src)['triangles']
+    inst = {'lod0': {'model': inst_src.name, 'triangles': ib}}
+    with tempfile.TemporaryDirectory(dir=WEB) as tmp:
+        stem = Path(tmp) / 'inst'
+        prev = inst_src
+        for level, lod in enumerate(('lod1', 'lod2'), start=1):
+            target = max(1, int(ib * (RATIO if level == 1 else LOD2_RATIO)))
+            ratio = min(1.0, target / max(summary(prev)['triangles'], 1))
+            err = ERRORS[lod] if lod == 'lod1' else min(ERRORS[lod], INST_LOD2_ERROR)
+            r = subprocess.run(['node', str(script), str(prev), str(stem), str(err), '--codec=none', MODES[lod],
+                                f'--target-ratio={ratio}', '--absolute-error'], capture_output=True, text=True, cwd=TOOL)
+            if r.returncode:
+                raise SystemExit(f'geometry_glb.js failed (inst {lod})\n' + r.stderr[-1500:])
+            out = WEB / f'furniture_inst_{lod}.glb'
+            os.replace(stem.with_name(f'inst.{round(err * 1e6)}ppm.glb'), out)
+            stem.with_name('inst.json').unlink(missing_ok=True)
+            dropped, far_meshes = 0, {}
+            if lod == 'lod2' and DROP_PART_M > 0:
+                ij, ib_ = read_glb(out)
+                nodes = []
+                for node in ij['nodes']:
+                    p = ij['meshes'][node['mesh']]['primitives'][0]
+                    attrs = {k: accessor(ij, ib_, v)[0].astype(np.float32) for k, v in p['attributes'].items()}
+                    idx = accessor(ij, ib_, p['indices'])[0].reshape(-1).astype(np.uint32)
+                    small = furn_far.small_part_triangles(attrs['POSITION'].astype(np.float64), idx, DROP_PART_M)
+                    dropped += int(small.sum())
+                    keep = idx.reshape(-1, 3)[~small]
+                    if len(keep):
+                        nodes.append((node['name'], attrs, keep.ravel()))
+                del ij, ib_
+                if MERGE:
+                    # one draw call per product, tile and room at LOD2: its opaque materials merged, the base colour
+                    # per vertex (COLOR_0, texture mean as in furn_far.py); blend / alpha / mirror / emission keep their own
+                    groups_m = {m['name']: (g['name'], m.get('high') or {})
+                                for g in json.loads((WEB / 'manifest.json').read_text())['furniture_inst']['groups'] for m in g['meshes']}
+                    merged, keep_nodes = {}, []
+                    for name, attrs, idx in nodes:
+                        gname, h = groups_m.get(name, (None, {}))
+                        if gname is None or furn_far.own_material(h):
+                            keep_nodes.append((name, attrs, idx))
+                            continue
+                        col = furn_far.mean_color(WEB, h['color']) if h.get('color') else np.ones(3)
+                        col = np.clip(col * np.asarray(h.get('color_factor') or (1, 1, 1), np.float64), 0, 1)
+                        merged.setdefault(gname, []).append((name, attrs, idx, col))
+                    for gname, parts in merged.items():
+                        off, P, N, U1, C, I = 0, [], [], [], [], []
+                        for name, attrs, idx, col in parts:
+                            n_ = len(attrs['POSITION'])
+                            P.append(attrs['POSITION']); N.append(attrs['NORMAL']); U1.append(attrs['TEXCOORD_1'])
+                            C.append(np.repeat(col[None].astype(np.float32), n_, 0)); I.append(idx + off); off += n_
+                        fname = f'{gname}_far'
+                        keep_nodes.append((fname, {'POSITION': np.concatenate(P), 'NORMAL': np.concatenate(N),
+                                                   'TEXCOORD_1': np.concatenate(U1), 'COLOR_0': np.concatenate(C)},
+                                           np.concatenate(I)))
+                        far_meshes[gname] = {'mesh': fname, 'members': [p[0] for p in parts]}
+                    nodes = keep_nodes
+                furn_inst.write_glb(out, nodes)
+            s_ = summary(out)
+            inst[lod] = {'model': out.name, 'max_error_m': err, 'triangles': s_['triangles'], 'share': round(s_['triangles'] / max(ib, 1), 3),
+                         'mode': MODES[lod].lstrip('-'), 'target_triangles': target, 'dropped_small_part_triangles': dropped,
+                         'far': far_meshes}
+            prev = out
+    info['inst'] = inst
+else:
+    for n in ('furniture_inst_lod1.glb', 'furniture_inst_lod2.glb'):
+        (WEB / n).unlink(missing_ok=True)
 info.update(rules=RULES, lightmap='all LODs use the LOD0 lightmap on TEXCOORD_1', settings=SETTINGS)
 (WEB / 'furniture_lods.json').write_text(json.dumps(info, indent=1))
-print('FURN_LOD', json.dumps({k: {kk: v.get(kk) for kk in ('triangles', 'share', 'cells')} for k, v in info.items() if k.startswith('lod')}),
+print('FURN_LOD', json.dumps({k: {kk: v.get(kk) for kk in ('triangles', 'share', 'cells', 'meshes')} for k, v in info.items() if k.startswith('lod')}),
       round(time.perf_counter() - t0, 1), 's', flush=True)

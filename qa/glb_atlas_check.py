@@ -30,9 +30,10 @@ def quat_mat(q):
 
 
 def glb_tris(p):
-    b = open(p, 'rb').read()
-    jl = struct.unpack_from('<I', b, 12)[0]
-    g = json.loads(b[20:20 + jl])
+    # file-backed (the page cache can drop it) instead of a 1.4 GB private copy of the GLB
+    b = np.memmap(p, np.uint8, 'r')
+    jl = int(b[12:16].view('<u4')[0])
+    g = json.loads(bytes(b[20:20 + jl]))
     if 'EXT_meshopt_compression' in g.get('extensionsUsed', []):
         raise SystemExit('use the uncompressed GLB (meshopt buffers are not decoded here)')
     bin0 = 20 + jl + 8
@@ -41,11 +42,18 @@ def glb_tris(p):
         a = g['accessors'][i]; bv = g['bufferViews'][a['bufferView']]
         off = bin0 + bv.get('byteOffset', 0) + a.get('byteOffset', 0)
         n = NC[a['type']]; dt = CT[a['componentType']]
-        stride = bv.get('byteStride') or n * np.dtype(dt).itemsize
-        raw = np.frombuffer(b, np.uint8, (a['count'] - 1) * stride + n * np.dtype(dt).itemsize, off)
-        idx = (np.arange(a['count'])[:, None] * stride + np.arange(n * np.dtype(dt).itemsize)[None]).ravel()
-        return raw[idx].view(dt).reshape(-1, n).astype(np.float64)
-    P, U, names = [], [], []
+        size = n * np.dtype(dt).itemsize
+        stride = bv.get('byteStride') or size
+        # a strided view instead of a byte-index array (that array was 8 bytes per GLB byte: several GB
+        # on the 19 M-triangle office, 2026-11-25)
+        raw = b[off:off + (a['count'] - 1) * stride + size]
+        view = np.lib.stride_tricks.as_strided(raw, (a['count'], size), (stride, 1))
+        return np.ascontiguousarray(view).view(dt).reshape(-1, n)
+    # preallocated: a list of parts plus np.concatenate held both copies at once
+    total = sum(g['accessors'][pr['indices']]['count'] // 3 for node in g['nodes'] if 'mesh' in node
+                for pr in g['meshes'][node['mesh']]['primitives'] if 'TEXCOORD_1' in pr['attributes'])
+    P = np.empty((total, 3, 3), np.float64); U = np.empty((total, 3, 2), np.float32)
+    at, names = 0, []
     for node in g['nodes']:
         if 'mesh' not in node:
             continue
@@ -64,41 +72,101 @@ def glb_tris(p):
                 names.append(node['name'])
                 continue
             idx = acc(pr['indices']).ravel().astype(np.int64)
-            pos = acc(A['POSITION']) @ M[:3, :3].T + M[:3, 3]
-            u1 = acc(A['TEXCOORD_1']) + [t % 10, -(t // 10)]      # back to atlas coordinates (glTF v down)
-            P.append(pos[idx].reshape(-1, 3, 3)); U.append(u1[idx].reshape(-1, 3, 2))
-    return np.concatenate(P), np.concatenate(U), names
+            pos = acc(A['POSITION']).astype(np.float64) @ M[:3, :3].T + M[:3, 3]
+            u1 = acc(A['TEXCOORD_1']).astype(np.float64) + [t % 10, -(t // 10)]      # back to atlas coordinates (glTF v down)
+            k = len(idx) // 3
+            P[at:at + k] = pos[idx].reshape(-1, 3, 3); U[at:at + k] = u1[idx].reshape(-1, 3, 2)
+            at += k
+    return P, U, names
+
+
+CANON_CHUNK = 1 << 20
 
 
 def canon(P, U, shift=0.0):
     """Corners sorted by position inside each triangle; 64-bit key per triangle.
-    shift: grid offset in cells (0.5 = the second grid, for corners that sit on a rounding boundary)."""
-    qi = np.round(P * Q + shift).astype(np.int64)
-    o = np.lexsort((qi[..., 2], qi[..., 1], qi[..., 0]), axis=1)
-    r = np.arange(len(qi))[:, None]
-    qi, U = qi[r, o], U[r, o]
-    k = np.zeros(len(qi), np.uint64)
-    for c in qi.reshape(len(qi), 9).T:
-        k = (k * np.uint64(1000003)) ^ c.astype(np.uint64)
-    return k, U
+    shift: grid offset in cells (0.5 = the second grid, for corners that sit on a rounding boundary).
+    In chunks of CANON_CHUNK triangles: the whole-array temporaries (int64 grid, its sorted copy, the
+    sort order) of a 19 M-triangle office held over 5 GB on top of the open scene (2026-11-25)."""
+    k = np.zeros(len(P), np.uint64)
+    US = np.empty(U.shape, np.float32)
+    for s in range(0, len(P), CANON_CHUNK):
+        qi = np.round(P[s:s + CANON_CHUNK] * Q + shift).astype(np.int64)
+        o = np.lexsort((qi[..., 2], qi[..., 1], qi[..., 0]), axis=1)
+        r = np.arange(len(qi))[:, None]
+        qi = qi[r, o]
+        US[s:s + len(qi)] = U[s:s + CANON_CHUNK][r, o]
+        kc = np.zeros(len(qi), np.uint64)
+        for c in qi.reshape(len(qi), 9).T:
+            kc = (kc * np.uint64(1000003)) ^ c.astype(np.uint64)
+        k[s:s + len(qi)] = kc
+    return k, US
 
 
 bpy.ops.wm.open_mainfile(filepath=blend)
 obj = bpy.data.objects['Furniture_High']; me = obj.data
 me.calc_loop_triangles()
 nt = len(me.loop_triangles)
-tl = np.empty(nt * 3, np.int64); me.loop_triangles.foreach_get('loops', tl)
-lv = np.empty(len(me.loops), np.int64); me.loops.foreach_get('vertex_index', lv)
+tl = np.empty(nt * 3, np.int32); me.loop_triangles.foreach_get('loops', tl)
+lv = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', lv)
 co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3).astype(np.float64)
 mw = np.array(obj.matrix_world)
 co = co @ mw[:3, :3].T + mw[:3, 3]
 co = np.stack([co[:, 0], co[:, 2], -co[:, 1]], 1) * UNIT          # Blender Z-up -> glTF Y-up, metres
 uv = np.empty(len(me.loops) * 2, np.float32); me.uv_layers['SimpleBake'].data.foreach_get('uv', uv); uv = uv.reshape(-1, 2)
 BP = co[lv[tl]].reshape(-1, 3, 3)
-BU = uv[tl].reshape(-1, 3, 2).astype(np.float64)
+BU = uv[tl].reshape(-1, 3, 2)
 BU[..., 1] = 1.0 - BU[..., 1]
+del tl, lv, co, uv, me, obj
+# only the arrays above are needed from here: empty the scene (the 19 M-triangle office held 6.4 GB in it)
+bpy.ops.wm.read_factory_settings(use_empty=True)
 
 GP, GU, no_uv1 = glb_tris(glb)
+
+
+def inst_tris(man_path, glb_path):
+    """Triangles of the instanced products (pipeline/furn_inst.py) placed like the viewer does:
+    world = M x local, atlas UV = UV2 x lm.xy + lm.zw (Blender v), tile offset as in glb_tris."""
+    inst = json.load(open(man_path)).get('furniture_inst')
+    p = os.path.join(os.path.dirname(os.path.abspath(glb_path)), inst['model']) if inst else None
+    if not inst or not os.path.exists(p):
+        return None
+    b = np.memmap(p, np.uint8, 'r')
+    jl = int(b[12:16].view('<u4')[0]); g = json.loads(bytes(b[20:20 + jl])); b0 = 20 + jl + 8
+
+    def acc(i):
+        a = g['accessors'][i]; bv = g['bufferViews'][a['bufferView']]
+        n = NC[a['type']]; dt = CT[a['componentType']]
+        off = b0 + bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+        return np.frombuffer(b, dt, a['count'] * n, off).reshape(-1, n)
+    node = {nd['name']: g['meshes'][nd['mesh']]['primitives'][0] for nd in g['nodes']}
+    total = sum(g['accessors'][node[m['name']]['indices']]['count'] // 3 * len(gr['instances'])
+                for gr in inst['groups'] for m in gr['meshes'])
+    P = np.empty((total, 3, 3), np.float64); U = np.empty((total, 3, 2), np.float32)
+    at = 0
+    for gr in inst['groups']:
+        for m in gr['meshes']:
+            pr = node[m['name']]
+            idx = acc(pr['indices']).ravel().astype(np.int64)
+            pos = acc(pr['attributes']['POSITION']).astype(np.float64)[idx]
+            uv = acc(pr['attributes']['TEXCOORD_1']).astype(np.float64)[idx]
+            k = len(idx) // 3
+            for ins in gr['instances']:
+                M = np.array(ins['m']).reshape(4, 4).T
+                su, sv, ou, ov = ins['lm']
+                t = ins['tile'] - 1001
+                P[at:at + k] = (pos @ M[:3, :3].T + M[:3, 3]).reshape(-1, 3, 3)
+                u = uv[:, 0] * su + ou + t % 10
+                v = 1.0 - ((1.0 - uv[:, 1]) * sv + ov) - t // 10
+                U[at:at + k] = np.stack([u, v], 1).reshape(-1, 3, 2)
+                at += k
+    return P, U
+
+
+_inst = inst_tris(manifest, glb)
+if _inst is not None:
+    GP = np.concatenate([GP, _inst[0]]); GU = np.concatenate([GU, _inst[1]])
+    del _inst
 
 
 def match(shift):

@@ -98,6 +98,11 @@ if USE_LOD and LODS is None:
         if LODS[lod].get('same_as'):
             check[lod] = {'valid': True, 'same_as': LODS[lod]['same_as']}   # LOD0's own file
             continue
+        if LODS[lod].get('merged'):
+            # furn_far.py: merged far meshes have other nodes and no TEXCOORD_0 by design; furn_lod.py checked
+            # that every LOD0 cell belongs to one of them. TEXCOORD_1 is copied from the simplified LOD2 as is.
+            check[lod] = {'valid': True, 'merged': True}
+            continue
         v = subprocess.run(['node', str(lod_tool / 'scripts/verify_bake_uv.js'), str(WEB / LODS['lod0']['model']),
                             str(WEB / LODS[lod]['model'])], capture_output=True, text=True, cwd=lod_tool)
         try:
@@ -123,6 +128,20 @@ if USE_LOD and LODS is None:
             target = fallback.get(finer, finer)
             fallback[lod] = target
             LODS[lod].update(model=LODS[target]['model'], fallback_to=target)
+    if LODS.get('inst'):
+        # instanced products (furn_inst.py / furn_lod.py): the same compression per level
+        for lod in LOD_LEVELS:
+            e = LODS['inst'].get(lod)
+            if not e or e['model'].endswith('.opt.glb'):
+                continue
+            raw = WEB / e['model']
+            opt = raw.with_name(raw.stem + '.opt.glb')
+            run(GP + ['-i', str(raw), '-o', str(opt)])
+            if lod != 'lod0':
+                raw.unlink()           # furniture_inst.glb stays: furn_lod.py rebuilds the levels from it
+            e['model'] = opt.name
+            e['opt_bytes'] = opt.stat().st_size
+            rep[opt.name] = round(opt.stat().st_size / 1e6, 1)
     (WEB / 'lod_validation.json').write_text(json.dumps({'checks': check, 'fallback': fallback}, indent=1))
     print('WEB_OPT lod_validation', json.dumps({k: v.get('valid') for k, v in check.items()}), fallback, flush=True)
     (WEB / 'furniture_lods.json').write_text(json.dumps(LODS, indent=1))
@@ -132,7 +151,8 @@ print('WEB_OPT geometry', rep, round(time.perf_counter() - t0, 1), 's', flush=Tr
 # ---- textures: which are colour (sRGB, ETC1S) and which are data (linear, UASTC) ----
 kind = {}
 alpha_a = set()       # textures whose A channel is the material alpha: must keep RGBA (was dropped to RGB -> glass opaque)
-for e in man['furniture_high']['meshes']:
+inst_meshes = [m for g in (man.get('furniture_inst') or {}).get('groups', []) for m in g['meshes']]
+for e in man['furniture_high']['meshes'] + inst_meshes:
     h = e.get('high') or {}
     for k in ('color', 'emit'):
         if h.get(k):

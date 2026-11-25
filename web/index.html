@@ -127,6 +127,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // Performance mode: phones / tablets (or ?low=1). Lower pixel ratio, no MSAA / bloom,
 // smaller reflection captures, shorter draw distance for small pieces.
@@ -310,15 +311,30 @@ const shared = {
 // Socket 2 bake on the unwrapped UV (TEXCOORD_1), split into light (add) and shadow (multiply).
 const vertex = /* glsl */`
   attribute vec2 uv1;
+#ifdef USE_INSTANCING
+  attribute vec4 lmso;      // instanced product (furn_inst.py): lightmap block of this placement, atlas = UV2 * xy + zw
+#endif
   varying vec2 vUv0; varying vec2 vUv1; varying vec3 vPosW; varying vec3 vNrmW;
+#ifdef FAR_VC
+  varying vec3 vFarColor;   // LOD2 merged far mesh: base colour per vertex (furn_far.py)
+#endif
   #include <common>
   #include <logdepthbuf_pars_vertex>
   void main() {
+#ifdef FAR_VC
+    vFarColor = color.rgb;   // vec3, or vec4 when gltfpack stores COLOR_0 with alpha
+#endif
     vUv0 = vec2(uv.x, 1.0 - uv.y);     // glTF -> Blender UV
     vUv1 = vec2(uv1.x, 1.0 - uv1.y);
-    vec4 w = modelMatrix * vec4(position, 1.0);
+#ifdef USE_INSTANCING
+    vUv1 = vUv1 * lmso.xy + lmso.zw;
+    mat4 mw = modelMatrix * instanceMatrix;
+#else
+    mat4 mw = modelMatrix;
+#endif
+    vec4 w = mw * vec4(position, 1.0);
     vPosW = w.xyz;
-    vNrmW = normalize(mat3(modelMatrix) * normal);
+    vNrmW = normalize(mat3(mw) * normal);
     gl_Position = projectionMatrix * viewMatrix * w;
     #include <logdepthbuf_vertex>
   }`;
@@ -538,6 +554,9 @@ const fragmentHigh = mergeCore + /* glsl */`
   uniform sampler2D uAlphaTex; uniform float uAlpha; uniform float uAlphaR; uniform float uHasAlphaTex;
   uniform sampler2D uEmitTex; uniform vec3 uEmitColor; uniform float uEmitStrength;
   uniform sampler2D uOpacity; uniform float uHasOpacity; uniform float uBlend; uniform float uSheet;
+#ifdef FAR_VC
+  varying vec3 vFarColor;
+#endif
   void main() {
     #include <logdepthbuf_fragment>
 #ifdef LOD_CUT
@@ -548,6 +567,9 @@ const fragmentHigh = mergeCore + /* glsl */`
     // uSheet = 1: low alpha/reflective sheets on UV2 (colour, A = opacity, roughness/metal)
     vec2 t = uSheet > 0.5 ? vUv1 : (uMap * vec3(vUv0, 1.0)).xy;
     vec4 bc = texture2D(uColor, t);
+#ifdef FAR_VC
+    bc = vec4(vFarColor, 1.0);
+#endif
     vec4 at = texture2D(uAlphaTex, t);
     float alpha = uHasAlphaTex > 0.5 ? mix(at.a, at.r, uAlphaR) * uAlpha : uAlpha;   // uAlpha: AP = texture x constant
     // Engine opacity baked on UV2 (ColorRamp(AP) + transmission, holes cut) is used
@@ -731,19 +753,41 @@ const romeChecks = [];
 const $ = id => document.getElementById(id);
 // named: the model is already cut into cells by pipeline/furn_lod.py (node <mesh>__c<x>_<y>_<z>); each node is
 // one cell under its own name and the mesh's material is looked up by the part before '__c'.
+// One material per source mesh (manifest entry), shared by its cells and by every LOD level that loads them.
+const furnMats = new Map();
+const furnMaterial = info => {
+  if (!furnMats.has(info)) furnMats.set(info, info.opacity ? highMaterial(info) : lowMaterial(info));
+  return furnMats.get(info);
+};
+// LOD2 merged far meshes (furn_far.py): far_t<tile>__s<x>_<y>_<z> = the opaque materials of one lightmap tile
+// with their mean colour per vertex (no material texture), far_m__<mesh>__s... = a mesh that keeps its material.
+const FAR_NAME = /^far_(?:t(\d{4})|m__(.+))__s-?\d+_-?\d+_-?\d+$/;
+const farMaterials = new Map();
+function farMaterial(tile, list) {
+  if (!farMaterials.has(tile)) {
+    const tmpl = list.find(m => +m.tile === tile) || list[0];
+    const m = highMaterial({ ...tmpl, tile, high: { ...tmpl.high, color: null, normal: null, rome: null, color_factor: [1, 1, 1],
+      rough: 0.8, metal: 0, alpha_tex: null, alpha: 1, emit: null, emit_color: [0, 0, 0], emit_strength: 0, mapping: null, blend: false } });
+    m.vertexColors = true;
+    m.defines = { ...(m.defines || {}), FAR_VC: 1, LOD_CUT: 1 };
+    m.userData.mirror = false;
+    farMaterials.set(tile, m);
+  }
+  return farMaterials.get(tile);
+}
 async function addModel(model, list, named = false) {
   const byName = new Map(list.map(m => [m.name, m]));
   const gltf = await gltfLoader().loadAsync(model);
-  const mats = new Map();   // one material per source mesh, shared by its cells (as the viewer-cut cells did)
   let count = 0, tris = 0;
   gltf.scene.traverse(o => {
     if (!o.isMesh) return;
-    const info = byName.get(o.name) || byName.get(o.name.split('__c')[0]) || byName.get(o.parent && o.parent.name);
-    if (!info) return;
+    const far = o.name.match(FAR_NAME);
+    const info = far ? (far[2] && byName.get(far[2])) : byName.get(o.name) || byName.get(o.name.split('__c')[0]) || byName.get(o.parent && o.parent.name);
+    if (!info && !(far && far[1])) return;
     if (!o.geometry.attributes.uv1) { console.warn('no lightmap UV', o.name); return; }
-    if (!mats.has(info)) mats.set(info, info.opacity ? highMaterial(info) : lowMaterial(info));
-    o.material = mats.get(info);
-    if (info.ceiling) o.userData.ceiling = true;
+    if (far) o.userData.far = true;
+    o.material = far && far[1] ? farMaterial(+far[1], list) : furnMaterial(info);
+    if (info && info.ceiling) o.userData.ceiling = true;
     count++; tris += o.geometry.index ? o.geometry.index.count / 3 : 0;
   });
   scene.add(gltf.scene);
@@ -761,6 +805,7 @@ async function addModel(model, list, named = false) {
 // LOD here separately let simplified triangles change cell, and neighbouring cells on
 // different LOD levels left holes (black patches on rugs, 2026-11-19).
 const CHUNK = 2.5;
+const SPLIT_MIN_TRIS = 20000;
 const cullList = [];
 let planView = false;
 // userData.cellKey matches the LOD levels of one cell: '<node name>|*' for a pipeline cell or an uncut mesh.
@@ -780,7 +825,9 @@ function splitForCulling(root, into = cullList, named = false) {
     g.computeBoundingSphere();
     const wr = g.boundingSphere.radius * o.matrixWorld.getMaxScaleOnAxis();
     o.userData.cellKey = o.name + '|*';
-    if (named || wr <= CHUNK || !g.index) { addCell(o, o.matrixWorld); continue; }
+    // A light mesh is not split: each cell is one more draw call, and culling a few thousand triangles saves
+    // less than that costs (the office's 2,066-triangle space mesh became hundreds of cells, 2026-11-25).
+    if (named || wr <= CHUNK || !g.index || g.index.count / 3 < SPLIT_MIN_TRIS) { addCell(o, o.matrixWorld); continue; }
     const pos = g.attributes.position, idx = g.index.array, m = o.matrixWorld;
     const cells = new Map(), v = new THREE.Vector3();
     for (let t = 0; t < idx.length; t += 3) {
@@ -852,13 +899,28 @@ function lodMaterial(name, level) {
 }
 function refreshLodMaterials() {
   for (const group of lodGroups.values()) {
+    if (!group[2]) continue;                       // member of a merged far mesh: no own LOD2 mesh
     group[2].material = lodMaterial(group[2].name, 2);
     if (group[1]) group[1].material = lodMaterial(group[2].name, 1);
   }
 }
+// Merged LOD2 (furniture_lods.json lod2.groups): a far mesh stands for several LOD0 / LOD1 cells and is switched
+// as one super cell (updateLods). Its members are created when a finer level loads.
+const FAR_GROUPS = LODS && LODS.lod2.groups || null;
+const farGroups = new Map();
 if (lodState.ready) {
   fh.root.traverse(o => {
     if (!o.isMesh || !o.userData.cellKey) return;
+    if (o.userData.far && FAR_GROUPS && FAR_GROUPS[o.name]) {
+      const fg = { far: o, level: 2, has: [false, false], sphere: o.geometry.boundingSphere.clone().applyMatrix4(o.matrixWorld) };
+      farGroups.set(o.name, fg);
+      for (const member of FAR_GROUPS[o.name]) {
+        const group = [null, null, null];
+        group.level = 2; group.far = fg; group.sphere = fg.sphere;
+        lodGroups.set(member + '|*', group);
+      }
+      return;
+    }
     lodMaterials.set(o.name, o.material);
     const group = [null, null, o];
     group.level = 2;
@@ -868,6 +930,7 @@ if (lodState.ready) {
   lodState.tris[2] = fh.tris;
   refreshLodMaterials();
 }
+const furnByName = new Map((manifest.furniture_high?.meshes || []).map(m => [m.name, m]));
 async function loadLod(level) {
   lodRequested[level] = true;
   loadingLod = true;
@@ -878,9 +941,22 @@ async function loadLod(level) {
       if (!o.isMesh) return;
       const group = lodGroups.get(o.name + '|*');
       if (!group) { drop.push(o); return; }
-      o.material = lodMaterial(group[2].name, level);
-      o.userData.cellKey = group[2].userData.cellKey;
-      o.onBeforeRender = group[2].onBeforeRender;
+      if (group.far) {
+        // member of a merged far mesh: its own material (made on first use), the far mesh's room probe
+        if (!lodMaterials.has(o.name)) {
+          const info = furnByName.get(o.name.split('__c')[0]);
+          if (!info) { drop.push(o); return; }
+          lodMaterials.set(o.name, furnMaterial(info));
+        }
+        o.material = lodMaterial(o.name, level);
+        o.userData.cellKey = o.name + '|*';
+        o.onBeforeRender = group.far.far.onBeforeRender;
+        group.far.has[Math.min(level, 1)] = true;
+      } else {
+        o.material = lodMaterial(group[2].name, level);
+        o.userData.cellKey = group[2].userData.cellKey;
+        o.onBeforeRender = group[2].onBeforeRender;
+      }
       o.visible = false;
       group[level] = o;
       lodState.tris[level] += o.geometry.index ? o.geometry.index.count / 3 : 0;
@@ -905,7 +981,37 @@ function updateLods(k) {
   lodFrustum.setFromProjectionMatrix(lodProjection);
   lodCount.fill(0);
   let requestLevel = 2;
+  const lod1Rule = LOD_RULE.lod1_below, lod2Rule = LOD_RULE.lod2_below;
+  // merged far super cells first: far mesh, or its members at LOD1 / LOD0 once that level is loaded.
+  // No small-size culling here: a far mesh holds a whole super cell, so nothing vanishes when zoomed out.
+  for (const fg of farGroups.values()) {
+    const sphere = fg.sphere;
+    const inView = lodFrustum.intersectsSphere(sphere);
+    let want = 2;
+    if (inView) {
+      if (LOD_PIN !== null) want = LOD_PIN;
+      else {
+        // the radius, not the diameter: a super cell's sphere holds 8 cells of mostly empty space, so its diameter
+        // kept the office overview on LOD1 cells (504 extra draw calls, 2026-11-25)
+        const share = sphere.radius * k / Math.max(camera.position.distanceTo(sphere.center), 1e-3) / H;
+        const l1 = lod1Rule * (fg.level === 0 ? 1 : hysteresis), l2 = lod2Rule * (fg.level === 2 ? hysteresis : 1);
+        want = share < l2 ? 2 : share < l1 ? 1 : 0;
+      }
+      want = canonLod[want];
+      if (want < 2 && !lodRequested[want]) requestLevel = Math.min(requestLevel, want);
+    }
+    fg.level = want;
+    const level = want === 2 ? 2 : fg.has[want] ? want : want === 0 && fg.has[1] ? 1 : 2;
+    fg.far.visible = level === 2;
+    if (inView) lodCount[level]++;
+  }
   for (const group of lodGroups.values()) {
+    if (group.far) {
+      const level = group.far.far.visible ? 2 : (group[group.far.level] ? group.far.level : 1);
+      if (group[0]) group[0].visible = level === 0;
+      if (group[1]) group[1].visible = level === 1;
+      continue;
+    }
     const sphere = group.sphere;
     const px = 2 * sphere.radius * k / Math.max(camera.position.distanceTo(sphere.center), 1e-3);
     const inView = lodFrustum.intersectsSphere(sphere);
@@ -934,6 +1040,144 @@ function updateLods(k) {
   }
   if (canLoadLods && !loadingLod && requestLevel < 2) void loadLod(requestLevel);
 }
+// ---- instanced products (pipeline/furn_inst.py): one shared geometry per product and LOD level, per placement a
+// matrix and its lightmap block (lm = su, sv, ou, ov). Placements are drawn by InstancedMesh buckets of
+// (product, level, lightmap tile, room probe), refilled every cull pass: each placement is culled against the view
+// and picks its own LOD (same rules as the cells), so a far office draws ~1 call per product x material x tile.
+const INST = manifest.furniture_inst || null;
+const INST_FILES = INST ? (LODS && LODS.inst ? [0, 1, 2].map(l => LODS.inst['lod' + l]?.model || null) : [INST.model, null, null]) : null;
+const instRoot = new THREE.Group(); instRoot.name = 'furniture_inst';
+scene.add(instRoot);
+const instGeo = [null, null, null];
+const instLoading = [false, false, false];
+const instMats = new Map();
+const instState = { groups: [], buckets: new Map(), drawn: 0, files: INST_FILES };
+window.__inst = instState;
+if (INST) {
+  for (const g of INST.groups) {
+    const items = g.instances.map(ins => {
+      const m = new THREE.Matrix4().fromArray(ins.m);
+      return { m, lm: ins.lm, tile: ins.tile, center: new THREE.Vector3().setFromMatrixPosition(m),
+               radius: g.radius * m.getMaxScaleOnAxis(), level: 2, probe: -1 };
+    });
+    const cap = new Map();
+    for (const it of items) cap.set(it.tile, (cap.get(it.tile) || 0) + 1);
+    instState.groups.push({ g, items, cap });
+  }
+}
+async function loadInstLevel(level) {
+  if (!INST || instGeo[level] || instLoading[level] || !INST_FILES[level]) return;
+  const same = [0, 1, 2].find(l => l !== level && instGeo[l] && INST_FILES[l] === INST_FILES[level]);
+  if (same !== undefined) { instGeo[level] = instGeo[same]; requestRender(); return; }
+  instLoading[level] = true;
+  try {
+    const { scene: root } = await gltfLoader(new THREE.LoadingManager()).loadAsync(INST_FILES[level]);
+    const map = new Map();
+    root.traverse(o => { if (o.isMesh) map.set(o.name, o.geometry); });
+    instGeo[level] = map;
+  } catch (error) {
+    console.warn('instanced LOD' + level + ' load failed', error);
+    instGeo[level] = new Map();
+  } finally {
+    instLoading[level] = false;
+    requestRender();
+  }
+}
+function instMaterial(mesh, tile, level) {
+  const key = mesh.name + '|' + tile + '|' + (level > 0 ? 1 : 0);
+  if (!instMats.has(key)) {
+    const p = mesh.material;
+    const m = highMaterial({ name: mesh.name, tile, material: p, high: mesh.high,
+      light: `lm/${p}_light.${tile}.png`, shadow: `lm/${p}_shadow.${tile}.png`, opacity: `lm/${p}_alpha.${tile}.png`,
+      lamp: `lm/${p}_lamp.${tile}.png`, ao: `lm/${p}_ao.${tile}.png` });
+    if (level > 0) m.defines = { ...(m.defines || {}), LOD_CUT: 1 };
+    instMats.set(key, m);
+  }
+  return instMats.get(key);
+}
+function instBucket(gi, G, level, tile, probe) {
+  const key = gi + '|' + level + '|' + tile + '|' + probe;
+  let b = instState.buckets.get(key);
+  if (b) return b;
+  const cap = G.cap.get(tile), meshes = [];
+  // LOD2: the product's opaque materials come merged (furn_lod.py 'far', base colour per vertex): one call
+  let far = level === 2 && LODS && LODS.inst && LODS.inst.lod2 && LODS.inst.lod2.far ? LODS.inst.lod2.far[G.g.name] : null;
+  if (far && !instGeo[level].get(far.mesh)) far = null;
+  const list = far ? [{ name: far.mesh, far: true }, ...G.g.meshes.filter(m => !far.members.includes(m.name))] : G.g.meshes;
+  for (const mesh of list) {
+    const src = instGeo[level].get(mesh.name);
+    if (!src) continue;                            // all its triangles were dropped at this level (small parts)
+    const geo = new THREE.BufferGeometry();        // shares the vertex buffers, own per-placement lightmap block
+    for (const k in src.attributes) geo.setAttribute(k, src.attributes[k]);
+    geo.setIndex(src.index);
+    const lmso = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4);
+    lmso.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('lmso', lmso);
+    const im = new THREE.InstancedMesh(geo, mesh.far ? farMaterial(tile, manifest.furniture_high.meshes) : instMaterial(mesh, tile, level), cap);
+    im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    im.frustumCulled = false;                      // culled per placement in updateInst
+    im.count = 0;
+    im.name = mesh.name + '@' + tile + '#' + level;
+    im.userData.inst = true;
+    if (probe >= 0) im.onBeforeRender = probeBefore(probes[probe]);
+    instRoot.add(im);
+    meshes.push(im);
+  }
+  b = { meshes, n: 0 };
+  instState.buckets.set(key, b);
+  return b;
+}
+function instAssignProbes() {
+  if (!INST || !probes.length) return;
+  for (const G of instState.groups) for (const it of G.items) {
+    let best = -1, bd = Infinity;
+    probes.forEach((p, i) => { const d = p.box.containsPoint(it.center) ? 0 : p.box.distanceToPoint(it.center); if (d < bd) { bd = d; best = i; } });
+    it.probe = best;
+  }
+  for (const b of instState.buckets.values()) for (const im of b.meshes) instRoot.remove(im);
+  instState.buckets.clear();
+  requestRender();
+}
+const _instSphere = new THREE.Sphere();
+function updateInst(k) {
+  if (!INST || !instGeo.some(Boolean) || (fh && !fh.root.visible)) { instRoot.visible = !!(fh && fh.root.visible); return; }
+  instRoot.visible = true;
+  const H = renderer.domElement.height;
+  const rule = LOD_RULE || { lod1_below: 0.3, lod2_below: 0.1 }, hyst = 1 + (LODS ? LODS.rules.hysteresis : 0.1);
+  const avail = l => !!(instGeo[l] && instGeo[l].size);
+  for (const b of instState.buckets.values()) b.n = 0;
+  let need = 3;
+  instState.drawn = 0;
+  instState.groups.forEach((G, gi) => {
+    for (const it of G.items) {
+      if (!lodFrustum.intersectsSphere(_instSphere.set(it.center, it.radius))) continue;
+      let want = 2;
+      if (LOD_PIN !== null) want = LOD_PIN;
+      else {
+        const share = 2 * it.radius * k / Math.max(camera.position.distanceTo(it.center), 1e-3) / H;
+        const l1 = rule.lod1_below * (it.level === 0 ? 1 : hyst), l2 = rule.lod2_below * (it.level === 2 ? hyst : 1);
+        want = share < l2 ? 2 : share < l1 ? 1 : 0;
+      }
+      it.level = want;
+      if (!avail(want) && INST_FILES[want]) need = Math.min(need, want);
+      const level = [want, want + 1, want + 2, want - 1, want - 2].find(l => l >= 0 && l <= 2 && avail(l));
+      if (level === undefined) continue;
+      const b = instBucket(gi, G, level, it.tile, it.probe);
+      const i = b.n++;
+      for (const im of b.meshes) { im.setMatrixAt(i, it.m); im.geometry.attributes.lmso.setXYZW(i, it.lm[0], it.lm[1], it.lm[2], it.lm[3]); }
+      instState.drawn++;
+    }
+  });
+  for (const b of instState.buckets.values()) for (const im of b.meshes) {
+    im.count = b.n;
+    im.visible = b.n > 0;
+    im.instanceMatrix.needsUpdate = true;
+    im.geometry.attributes.lmso.needsUpdate = true;
+    im.boundingSphere = null; im.boundingBox = null;   // raycasts (furniture picking) recompute them
+  }
+  if (canLoadLods && need < 3) void loadInstLevel(need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
+}
+if (INST) await loadInstLevel(LODS && LODS.inst ? 2 : 0);     // coarsest first, finer levels on demand
 // high: the original (not decimated) meshes with their uploaded materials, loaded on demand.
 async function loadHigh() {
   if (!fh && manifest.furniture_high) {
@@ -946,9 +1190,29 @@ async function loadHigh() {
 if (filtersAsset) {
   const g = filtersAsset;
   const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide });
-  g.scene.traverse(o => { if (o.isMesh) o.material = m; });
-  scene.add(g.scene);
-  fl = g.scene;
+  // one mesh: the office had 1,933 strips of ~3 triangles, one draw call each (2026-11-25)
+  g.scene.updateMatrixWorld(true);
+  const parts = [];
+  g.scene.traverse(o => {
+    if (!o.isMesh) return;
+    const geo = new THREE.BufferGeometry().setAttribute('position', o.geometry.attributes.position.clone());
+    if (o.geometry.index) geo.setIndex(o.geometry.index.clone());
+    parts.push(geo.applyMatrix4(o.matrixWorld));
+  });
+  // mergeGeometries needs all parts indexed or all not
+  const flat = parts.some(p => !p.index) ? parts.map(p => (p.index ? p.toNonIndexed() : p)) : parts;
+  const merged = parts.length > 1 ? mergeGeometries(flat, false) : null;
+  if (merged) {
+    const root = new THREE.Group(); root.name = 'filters';
+    root.add(new THREE.Mesh(merged, m));
+    for (const p of parts) p.dispose();
+    scene.add(root);
+    fl = root;
+  } else {
+    g.scene.traverse(o => { if (o.isMesh) o.material = m; });
+    scene.add(g.scene);
+    fl = g.scene;
+  }
 }
 $('stat').textContent =
   `공간: 메시 ${sp.count}개, 삼각형 ${sp.tris}개\n` +
@@ -1239,6 +1503,7 @@ function buildProbes() {
   scene.traverse(o => {
     if (!o.isMesh || !o.material || !o.material.uniforms || !o.material.uniforms.uUseBox) return;
     if (o.material.userData.ownProbe) return;                   // mirror cube capture
+    if (o.userData.inst) return;                                // instanced: per room bucket (instAssignProbes)
     if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
     c.copy(o.geometry.boundingSphere.center).applyMatrix4(o.matrixWorld);
     let best = null, bd = Infinity;
@@ -1247,16 +1512,20 @@ function buildProbes() {
       if (d < bd) { bd = d; best = p; }
     }
     if (!best) return;
-    o.onBeforeRender = (r, s, cam, g, mat) => {
-      const u = mat.uniforms;
-      const on = !capturing && shared.uEnvRoom.value > 1.5;      // 2 = room probes
-      // while a probe is captured, nothing may sample a probe (render-target feedback)
-      u.uEnvCube.value = (on ? best.rt : cubeRTs[1 - cubeIdx]).texture;
-      u.uUseBox.value = on ? 1 : 0;
-      u.uProbePos.value = best.pos; u.uBoxMin.value = best.box.min; u.uBoxMax.value = best.box.max;
-      mat.uniformsNeedUpdate = true;
-    };
+    o.onBeforeRender = probeBefore(best);
   });
+  instAssignProbes();
+}
+function probeBefore(best) {
+  return (r, s, cam, g, mat) => {
+    const u = mat.uniforms;
+    const on = !capturing && shared.uEnvRoom.value > 1.5;      // 2 = room probes
+    // while a probe is captured, nothing may sample a probe (render-target feedback)
+    u.uEnvCube.value = (on ? best.rt : cubeRTs[1 - cubeIdx]).texture;
+    u.uUseBox.value = on ? 1 : 0;
+    u.uProbePos.value = best.pos; u.uBoxMin.value = best.box.min; u.uBoxMax.value = best.box.max;
+    mat.uniformsNeedUpdate = true;
+  };
 }
 // Mirrors: the camera-position capture shows the room as seen from the viewer, so a mirror
 // in another spot reflected the wrong place (or the dark side of a wall) and read black.
@@ -1371,7 +1640,7 @@ function cullFar() {
   const k = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));   // px per unit at distance 1
   const lookingDown = camera.position.y > controls.target.y;
   for (const o of cullList) {
-    if (lodGroups.get(o.userData.cellKey)?.[2] === o) continue;   // switched by updateLods
+    if (o.userData.far || lodGroups.get(o.userData.cellKey)?.[2] === o) continue;   // switched by updateLods
     const top = o.userData.ceilingTop;
     if (top !== undefined && (planView || (lookingDown && camera.position.y > top))) {
       o.visible = false;
@@ -1385,6 +1654,7 @@ function cullFar() {
   }
   for (const r of reflectors) r.visible = camera.position.distanceTo(r.position) < MAX_MIRROR;
   updateLods(k);
+  updateInst(k);
 }
 window.__cull = cullFar;   // DevTools: apply culling / LOD for the current camera without waiting for a frame
 // The room reflection is captured where the camera comes to rest (the drag glides on after 'end').
@@ -2713,7 +2983,15 @@ await (async function presentation() {
     qReady(true);
   }
   const closeQuote = () => el('pvQuoteScrim').classList.remove('show');
-  el('pvQuote').onclick = openQuote;
+  const hasQuoteEditor = EMBED && qs.get('quoteEditor') === '1' && window.parent !== window;
+  el('pvQuote').onclick = hasQuoteEditor ? () => {
+    if (touring) setTour(false);
+    window.parent.postMessage({ source: 'scene-bake-viewer', type: 'edit-estimate' }, '*');
+  } : openQuote;
+  if (hasQuoteEditor) window.addEventListener('message', event => {
+    if (event.source === window.parent && event.data?.source === 'scene-bake-host' &&
+        event.data.type === 'open-shared-quote') void openQuote();
+  });
   el('pvQuoteX').onclick = closeQuote;
   el('pvQuoteScrim').onclick = e => { if (e.target === el('pvQuoteScrim')) closeQuote(); };
   el('pvQuoteShare').onclick = () => openShare(viewerLink({ open: 'quote' }), '견적서 공유', 'QR을 찍으면 견적서와 3D를 함께 볼 수 있어요.');
