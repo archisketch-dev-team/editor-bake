@@ -321,7 +321,7 @@ PY
     mkdir -p "$P/pages/w$k" || return $?
     local args=("furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp"
       LM_PAGE_CHECKPOINT="$PAGE_STATE" LM_PAGE_KEY="$K_BF" LM_TILES="${batch[*]}" LM_NO_SAVE=1
-      LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" LM_PAGE_HEAVY_FACES="${EB_PAGE_HEAVY_FACES:-3000000}"
+      LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" LM_PAGE_HEAVY_FACES="${EB_PAGE_HEAVY_FACES:-8000000}"
       LM_FURN_ITEM_REPORT="$FOUT/report_furn_items_high.json")
     if [ "$parallel" = 1 ]; then
       bake_obj "${args[@]}" & pids+=($!)
@@ -335,10 +335,13 @@ PY
   page_state save-complete "${page_groups[@]}"
 }
 PAGE_STATE="$SK/furniture_pages"
+# Heavy furniture (EB_PAGE_HEAVY_FACES, 8 M): pages bake with only their own faces + near casters (furniture_page.py).
+# That loses far shadows and bounce: the 3.7 M-face house (no pre-bake reduction since 2026-11-26) came out ~10 %
+# brighter with fewer dark texels than its full-scene bake, so only scenes too big for one bake use it.
 FURNITURE_HEAVY=0
 if [ -f "$FOUT/report_furn_unwrap_high.json" ]; then
   faces=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("faces_out", 0))' "$FOUT/report_furn_unwrap_high.json")
-  if (( faces > ${EB_PAGE_HEAVY_FACES:-3000000} )); then
+  if (( faces > ${EB_PAGE_HEAVY_FACES:-8000000} )); then
     FURNITURE_HEAVY=1
     : "${EB_PAGE_GROUPS:=auto:1}"
   fi
@@ -350,7 +353,7 @@ page_state() {
 K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$LM_LIGHT_PATHS")
 K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py page_checkpoint.py furniture_page.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT" \
   "$EB_BLENDER" "${LM_PROBE_LIGHT_PATHS:-scene}" "${LM_PROBE_BACK_FACES:-2000000}" "${LM_ALPHA_TILES_PER_BAKE:-2}" \
-  "${EB_PAGE_HEAVY_FACES:-3000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
+  "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1

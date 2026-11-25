@@ -520,7 +520,7 @@ if bake_dir:
     two_sided = os.environ.get('LM_TWO_SIDED') in ('1', 'sheet')
     page_worker = None
     if requested and os.environ.get('LM_NO_SAVE') == '1' and len(me.polygons) > int(
-            os.environ.get('LM_PAGE_HEAVY_FACES', '3000000')):
+            os.environ.get('LM_PAGE_HEAVY_FACES', '8000000')):
         from furniture_page import FurniturePage
         if any(len(group) != 1 for group in groups):
             raise ValueError('Heavy furniture must bake one atlas page at a time')
