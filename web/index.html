@@ -1160,6 +1160,23 @@ function instAssignProbes() {
   requestRender();
 }
 const _instSphere = new THREE.Sphere();
+// Heavy products drop out when far: a placement whose on-screen size is under INST_PX_PER_KTRI px per 1,000 triangles
+// of its level (at most INST_MAX_PX) is not drawn. The office's mobile drawer (104 under desks, 62 k triangles even at
+// LOD2) was 6.5 M of the 11 M overview triangles at ~6 px each and the overview ran at 18-28 fps (2026-11-26).
+// A chair (3 k triangles) is only dropped under 1 px, so light furniture never vanishes.
+const INST_PX_PER_KTRI = LOW ? 0.3 : 0.2, INST_MAX_PX = LOW ? 18 : 12;
+function instTris(G, level) {
+  G.tris ||= [];
+  if (G.tris[level] === undefined && instGeo[level]) {
+    let n = 0;
+    const far = level === 2 && LODS && LODS.inst && LODS.inst.lod2 && LODS.inst.lod2.far ? LODS.inst.lod2.far[G.g.name] : null;
+    const names = far && instGeo[level].get(far.mesh) ? [far.mesh, ...G.g.meshes.map(m => m.name).filter(nm => !far.members.includes(nm))]
+                                                         : G.g.meshes.map(m => m.name);
+    for (const nm of names) { const g = instGeo[level].get(nm); if (g && g.index) n += g.index.count / 3; }
+    G.tris[level] = n;
+  }
+  return G.tris[level] || 0;
+}
 function updateInst(k) {
   if (!INST || !instGeo.some(Boolean) || (fh && !fh.root.visible)) { instRoot.visible = !!(fh && fh.root.visible); return; }
   instRoot.visible = true;
@@ -1172,10 +1189,12 @@ function updateInst(k) {
   instState.groups.forEach((G, gi) => {
     for (const it of G.items) {
       if (!lodFrustum.intersectsSphere(_instSphere.set(it.center, it.radius))) continue;
+      const px = 2 * it.radius * k / Math.max(camera.position.distanceTo(it.center), 1e-3);
+      if (LOD_PIN === null && px < Math.min(INST_MAX_PX, instTris(G, 2) / 1000 * INST_PX_PER_KTRI)) continue;
       let want = 2;
       if (LOD_PIN !== null) want = LOD_PIN;
       else {
-        const share = 2 * it.radius * k / Math.max(camera.position.distanceTo(it.center), 1e-3) / H;
+        const share = px / H;
         const l1 = rule.lod1_below * (it.level === 0 ? 1 : hyst), l2 = rule.lod2_below * (it.level === 2 ? hyst : 1);
         want = share < l2 ? 2 : share < l1 ? 1 : 0;
       }
@@ -1342,8 +1361,13 @@ function bloomMaterial(material) {
   return blackMaterial;
 }
 
+// While the camera moves the bloom source pass (the whole scene drawn a second time with emission materials) is
+// skipped: the office overview drew 22.6 M triangles a frame for 11 M of geometry and turned at 24 fps (2026-11-26).
+// The glow comes back on the first still frame.
+let cameraMoving = false, bloomSkipped = false, lastMoveAt = 0, bloomTimer = 0;
 function renderView() {
-  const showBloom = bloom.enabled && bloom.strength > 0;
+  const showBloom = bloom.enabled && bloom.strength > 0 && !cameraMoving;
+  bloomSkipped = bloom.enabled && bloom.strength > 0 && cameraMoving;
   viewPass.uniforms.uUseBloom.value = showBloom;
   if (showBloom) {
     const background = scene.background, target = renderer.getRenderTarget();
@@ -1680,7 +1704,10 @@ function cullFar() {
 window.__cull = cullFar;   // DevTools: apply culling / LOD for the current camera without waiting for a frame
 // The room reflection is captured where the camera comes to rest (the drag glides on after 'end').
 let captureOnRest = false;
-controls.addEventListener('end', () => { captureOnRest = true; requestRender(); });
+let controlsDragging = false;
+controls.addEventListener('start', () => { controlsDragging = true; });
+controls.addEventListener('change', () => { lastMoveAt = performance.now(); });   // wheel zoom updates inside its handler
+controls.addEventListener('end', () => { controlsDragging = false; captureOnRest = true; requestRender(); });
 function controlsAtRest() {
   if (shared.uEnvRoom.value === 1 && (!lastCap || camera.position.distanceTo(lastCap) > 1.0)) captureRoom();
 }
@@ -1884,12 +1911,18 @@ function autoClip() {
 }
 function renderFrame() {
   renderRequest = 0;
-  if (!controls.update() && captureOnRest) { captureOnRest = false; controlsAtRest(); }
+  const changed = controls.update();
+  // a wheel zoom changes the camera on single frames only, so 'moving' lasts 250 ms after the last change
+  const nowMs = performance.now();
+  if (changed || controlsDragging) lastMoveAt = nowMs;
+  cameraMoving = nowMs - lastMoveAt < 250;
+  if (!changed && captureOnRest) { captureOnRest = false; controlsAtRest(); }
   autoClip();
   frame++;
   cullFar();
   renderer.info.reset();
   renderView();
+  if (bloomSkipped) { clearTimeout(bloomTimer); bloomTimer = setTimeout(requestRender, 260); }   // the first still frame draws the glow again
   if (frame === 1) performance.mark('viewer-first-frame');
   const now = performance.now();
   const dt = now - lastT;
@@ -2523,7 +2556,7 @@ await (async function presentation() {
     refreshUi();
     if (cad.on) { cad.fit(r); return; }
     if (mode === 'plan') {
-      const p = planPose(r ? V(r.min) : flat.min, r ? V(r.max) : flat.max, r ? 1.25 : 1.16);
+      const p = planPose(r ? V(r.min) : planBox.min, r ? V(r.max) : planBox.max, r ? 1.15 : 1.04);
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();   // planClip() again on arrival
       flyTo(p.eye, p.target, 1100, () => {
         // lock the top view only on arrival: OrbitControls clamps the angle at once and would jump there
@@ -2547,16 +2580,49 @@ await (async function presentation() {
   // almost upright like a drawing. Drag pans, pinch / wheel zooms, two fingers turn. Room names float on top.
   const PLAN_FOV = 12, FOV_3D = camera.fov;
   const flat = new THREE.Box3().setFromObject(sp?.root || scene);
+  // what the whole plan frames: the wall-gap strips (the building outline), else the rooms. The space model also holds
+  // pieces placed outside the flat (office: 28 m of stray items west of the walls), which pushed the drawing aside.
+  const planBox = new THREE.Box3();
+  if (fl) planBox.setFromObject(fl);
+  for (const r of rooms) { planBox.expandByPoint(new THREE.Vector3(...r.min)); planBox.expandByPoint(new THREE.Vector3(...r.max)); }
+  if (planBox.isEmpty()) planBox.copy(flat);
+  planBox.min.y = flat.min.y; planBox.max.y = flat.max.y;
   const keep = { buttons: { ...controls.mouseButtons }, touches: { ...controls.touches }, min: controls.minPolarAngle,
                  max: controls.maxPolarAngle, ssp: controls.screenSpacePanning, near: camera.near, far: camera.far };
+  // The part of the canvas the drawing may use: below the top bar, right of the side panel (desktop), above the
+  // view dock / mobile sheet. Fitting the whole canvas put the office plan under the bar and the dock (2026-11-26).
+  function openRect() {
+    const cv = renderer.domElement.getBoundingClientRect();
+    let L = cv.left, T = cv.top, R = cv.right, B = cv.bottom;
+    const box = sel => { const e = document.querySelector(sel); if (!e || !e.offsetParent) return null; const r = e.getBoundingClientRect(); return r.width && r.height ? r : null; };
+    const top = box('.pv-top'); if (top && top.bottom < cv.top + cv.height / 3) T = Math.max(T, top.bottom);
+    const side = box('#pvSide');
+    if (side && side.height > cv.height / 2 && side.right < cv.left + cv.width / 2) L = Math.max(L, side.right);   // desktop panel
+    else if (side && side.top > cv.top + cv.height / 2) B = Math.min(B, side.top);                                 // mobile sheet
+    const dock = box('#pvDock'); if (dock && dock.top > cv.top + cv.height / 2) B = Math.min(B, dock.top);
+    const pad = 12;
+    return { cv, L: L + pad, T: T + pad, R: R - pad, B: B - pad };
+  }
+  const _planCam = new THREE.PerspectiveCamera(), _ray = new THREE.Raycaster(), _floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   function planPose(mn, mx, margin) {
     const c = mn.clone().add(mx).multiplyScalar(.5), w = mx.x - mn.x, d = mx.z - mn.z;
-    const turn = (camera.aspect >= 1) !== (w >= d);             // lay the long side along the long screen side
+    const o = openRect(), vw = Math.max(o.R - o.L, 50), vh = Math.max(o.B - o.T, 50);
+    const turn = (vw >= vh) !== (w >= d);                       // lay the long side along the long side of the open area
     const t = Math.tan(THREE.MathUtils.degToRad(PLAN_FOV) / 2);
     const across = turn ? d : w, up = turn ? w : d;
-    const dist = Math.max(up / 2 / t, across / 2 / (t * camera.aspect)) * margin + (flat.max.y - flat.min.y);
+    // pixels per metre on the floor = canvas height / (2 dist tan): both sides must fit the open area
+    const H = o.cv.height;
+    const dist = Math.max(up * H / (2 * t * vh), across * H / (2 * t * vw)) * margin + (flat.max.y - flat.min.y);
     const target = new THREE.Vector3(c.x, flat.min.y, c.z);
     const eye = target.clone().add(turn ? new THREE.Vector3(1e-3, dist, 0) : new THREE.Vector3(0, dist, 1e-3));
+    // move both so the plan centre sits under the centre of the open area, not of the canvas
+    _planCam.fov = PLAN_FOV; _planCam.aspect = o.cv.width / o.cv.height; _planCam.near = 0.1; _planCam.far = dist * 2;
+    _planCam.position.copy(eye); _planCam.up.set(0, 1, 0); _planCam.lookAt(target); _planCam.updateProjectionMatrix(); _planCam.updateMatrixWorld();
+    const nx = ((o.L + o.R) / 2 - o.cv.left) / o.cv.width * 2 - 1, ny = -(((o.T + o.B) / 2 - o.cv.top) / o.cv.height * 2 - 1);
+    _ray.setFromCamera(new THREE.Vector2(nx, ny), _planCam);
+    _floor.constant = -flat.min.y;
+    const hit = _ray.ray.intersectPlane(_floor, new THREE.Vector3());
+    if (hit) { const shift = target.clone().sub(hit); shift.y = 0; target.add(shift); eye.add(shift); }
     return { eye, target };
   }
   function planClip() {           // depth range around the floor: no z-fighting from 200 m away
