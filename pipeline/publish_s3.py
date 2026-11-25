@@ -47,7 +47,8 @@ if not delivery.get('lods'):
 
 skip_sources = set(delivery.get('ktx2') or [])            # the viewer loads <name>.ktx2 / _m.ktx2 / _p.*
 SKIP_TOP = {'furniture_high.glb', 'furniture_high.opt.glb', 'furniture_mobile.glb', 'env.jpg',
-            'ref_camera_workbench.png', 'furniture_lods.json', 'lod_validation.json'}   # bake_status / run_info: read by the viewer
+            'ref_camera_workbench.png', 'furniture_lods.json', 'lod_validation.json',
+            'furniture_inst.glb'}   # bake_status / run_info: read by the viewer; instances load delivery.lods.inst (.opt.glb)
 SKIP_DIRS = ('plannertest', 'glbtest', 'lm_fast', 'debug_')
 
 
