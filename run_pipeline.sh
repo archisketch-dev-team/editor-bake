@@ -233,7 +233,7 @@ web_prepare() {
   fi
   done_stage web_prepare "$K_WG"
 }
-K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
+K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
   if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
@@ -266,7 +266,7 @@ bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]  
   env LM_SAMPLES="$spp" LM_NO_SOLVER=1 LM_DEFER_READBACK="$defer_readback" "$@" "$EB_BLENDER" -b --debug-cycles --python-exit-code 1 \
     --python "$EB_PIPE/combined_setup.py" -- "$in" "$out" "$obj" "$EB_TILE_PX" "$RAW" > "$blog" 2>&1 || rc=$?
   kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
-  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|BAKE_GROUP|TWO_SIDED|ALPHA_SHEET|LIGHT_PATHS|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
+  grep -E '^(DEVICE|BAKE_DEVICE|SOLVER_OFF|ORIENT|SETUP|BAKED|BAKE_GROUP|BAKE_PAGE_FACES|BAKE_SHARED_CASTERS|TWO_SIDED|ALPHA_SHEET|LIGHT_PATHS|TOTAL|PHASE_END)|Traceback|Error' "$blog" | cut -c1-600
   if [ $rc -ne 0 ]; then tail -30 "$blog"; return $rc; fi
   python3 "$EB_QA/bake_timing.py" "$blog" "$mlog" "$QAD/bake_timing_$tag.json"
 }
@@ -283,16 +283,17 @@ bake_pages() {
   local -a gpus
   IFS=',' read -ra gpus <<< "${EB_GPU_IDS:-0}"
   local groups="$EB_PAGE_GROUPS"
+  local parallel="${EB_PAGE_PARALLEL:-0}"
+  if [ "$FURNITURE_HEAVY" = 1 ]; then
+    groups=auto:1
+    parallel=0
+  fi
   if [[ "$groups" == auto:* ]]; then   # auto:N = the atlas pages of this scene, N per worker (any floorplan)
-    groups=$(python3 - "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${groups#auto:}" "${EB_PAGE_HEAVY_FACES:-3000000}" <<'PY'
+    groups=$(python3 - "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${groups#auto:}" <<'PY'
 import json, re, sys
 line = next(l for l in open(sys.argv[1], errors='replace') if l.startswith('PHASE_END setup'))
 info = json.loads(re.search(r'\{.*\}', line).group())
 tiles, n = info['tiles'], int(sys.argv[2])
-# Heavy scene: one page per worker. Every worker holds the whole scene in Cycles plus its pages;
-# 2 pages of 4096 on a 5 M-face office passed 17 GB, 1 page peaked at 15.3 GB (2026-11-23).
-if info.get('faces', 0) > int(sys.argv[3]):
-    n = 1
 print(' '.join(','.join(map(str, tiles[i:i + n])) for i in range(0, len(tiles), n)))
 PY
 ) || return $?
@@ -307,7 +308,7 @@ PY
   local batch_size=1
   # Reuse the loaded scene and the flipped mesh. Each bake call still holds one group of tiles.
   # Periodically exit Blender to bound its allocator's high-water mark on large floorplans.
-  if [ "${EB_PAGE_PARALLEL:-0}" = 0 ] && [ "${#gpus[@]}" = 1 ]; then batch_size=4; fi
+  if [ "$FURNITURE_HEAVY" = 0 ] && [ "$parallel" = 0 ] && [ "${#gpus[@]}" = 1 ]; then batch_size=4; fi
   while (( k < ${#page_groups[@]} )); do
     local span=("${page_groups[@]:k:batch_size}") batch=() group
     for group in "${span[@]}"; do
@@ -318,8 +319,9 @@ PY
     mkdir -p "$P/pages/w$k" || return $?
     local args=("furniture_page$k" "$setup" "$P/pages/w$k/unsaved.blend" Furniture_High "$spp"
       LM_PAGE_CHECKPOINT="$PAGE_STATE" LM_PAGE_KEY="$K_BF" LM_TILES="${batch[*]}" LM_NO_SAVE=1
-      LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid")
-    if [ "${EB_PAGE_PARALLEL:-0}" = 1 ]; then
+      LM_TWO_SIDED=sheet LM_ALPHA_SHEET=0 LM_GPU_IDS="$gid" LM_PAGE_HEAVY_FACES="${EB_PAGE_HEAVY_FACES:-3000000}"
+      LM_FURN_ITEM_REPORT="$FOUT/report_furn_items_high.json")
+    if [ "$parallel" = 1 ]; then
       bake_obj "${args[@]}" & pids+=($!)
     else
       bake_obj "${args[@]}" || return $?
@@ -331,14 +333,22 @@ PY
   page_state save-complete "${page_groups[@]}"
 }
 PAGE_STATE="$SK/furniture_pages"
+FURNITURE_HEAVY=0
+if [ -f "$FOUT/report_furn_unwrap_high.json" ]; then
+  faces=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("faces_out", 0))' "$FOUT/report_furn_unwrap_high.json")
+  if (( faces > ${EB_PAGE_HEAVY_FACES:-3000000} )); then
+    FURNITURE_HEAVY=1
+    : "${EB_PAGE_GROUPS:=auto:1}"
+  fi
+fi
 page_state() {
   python3 "$EB_PIPE/page_checkpoint.py" "$1" "$PAGE_STATE" "$K_BF" "$P/furniture_prebake_nf.blend" \
     "$P/furniture_prebake_combined.blend" "$RAW" "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${@:2}"
 }
 K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$LM_LIGHT_PATHS")
-K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py page_checkpoint.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT" \
+K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py page_checkpoint.py furniture_page.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT" \
   "$EB_BLENDER" "${LM_PROBE_LIGHT_PATHS:-scene}" "${LM_PROBE_BACK_FACES:-2000000}" "${LM_ALPHA_TILES_PER_BAKE:-2}" \
-  "${EB_PAGE_HEAVY_FACES:-3000000}" "${EB_GPU_IDS:-0}")
+  "${EB_PAGE_HEAVY_FACES:-3000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1
@@ -394,14 +404,19 @@ par() {  # run the given commands (one per argument, bash -c strings) side by si
   for c in "${pids[@]}"; do wait "$c" 2>/dev/null || { s=$?; [ $s -ne 127 ] && rc=$s; }; done
   return $rc
 }
-K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
+# EB_FURN_LM_ZERO: LM_ZERO of the furniture sheets only (space keeps EB_LM_ZERO). classify (default) fills the
+# solid zero areas of buried faces from their neighbours. Kept at 0 they sit beside lit islands and the mip
+# levels average them in: 2026-11-25 office 1p-kTB62TB6DyX4, sheet 1001 had 51 % of its written texels at 0
+# (96 % of them buried) and 28 % of the lit 16x16 blocks fell below half brightness at mip 4, so beds and
+# blankets turned black when zoomed out.
+K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_FURN_LM_ZERO:-classify}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
 if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; then
   rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
-  # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
+  # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_FURN_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
   export LM_ZERO="${EB_LM_ZERO:-fill}" LM_FILL_SRC="${EB_LM_FILL_SRC:-raw}" LM_EDGE_LEAK="${EB_LM_EDGE_LEAK:-0}"
   CMDS=()
   for t in $(ls "$RAW" | sed -nE 's/^Furniture_High_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
-    CMDS+=("LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
+    CMDS+=("LM_ZERO='${EB_FURN_LM_ZERO:-classify}' LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
   done
   CMDS+=("'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Space_Lightmap_combined 3")
   step post par "${CMDS[@]}"
@@ -482,7 +497,7 @@ WEBOPT_PID=""
 if [ -n "$WEBPREP_PID" ]; then
   wait "$WEBPREP_PID" || die "web GLB job failed (logs/web_glb.log, logs/web_opt_early.log)"
 fi
-K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py furn_lod.py bake_status.py glb_atlas_check.py lm_stats.py)" "${EB_FURN_LOD:-1}")
+K_WF=$(key "$K_WG" "$K_DN" "$K_BF" "$(code web_opt.py furn_lod.py furn_far.py bake_status.py glb_atlas_check.py lm_stats.py)" "${EB_FURN_LOD:-1}")
 WF_OUT="$WEB/furniture_high.opt.glb"; [ "${EB_FURN_LOD:-1}" = 1 ] && WF_OUT="$WEB/furniture_lods.json"
 if want web && fresh web_final "$K_WF" "$WF_OUT"; then
   find "$WEB/lmc" -type f -delete

@@ -62,16 +62,35 @@ uv = np.empty(nl * 2, np.float32); me.uv_layers[uv_name].data.foreach_get('uv', 
 
 # ---- UV islands (edge with identical vertices and identical UVs on both faces -> same island)
 def island_labels():
-    q = np.round(uv * 2 ** 20).astype(np.int64)
-    a, b = lv, lv[nxt]
+    # One 64-bit hash per loop edge instead of a 6 x int64 key + lexsort: the 19 M-face office
+    # (1p-kTB62TB6DyX4, 2026-11-25) needed several GB more than the open scene for the key, its sorted copy
+    # and the sort order, hit the agent memory limit and only re-read the blend from disk for 45 min.
+    # Equal hashes are checked against the full key, so a collision never joins two islands.
+    q = np.round(uv * 2 ** 20).astype(np.int32)                  # UDIM u, v < 10: fits int32
+    a, b = lv.astype(np.int32), lv[nxt].astype(np.int32)
     swap = a > b
     va, vb = np.where(swap, b, a), np.where(swap, a, b)
-    ua = np.where(swap[:, None], q[nxt], q); ub = np.where(swap[:, None], q, q[nxt])
-    key = np.stack([va, vb, ua[:, 0], ua[:, 1], ub[:, 0], ub[:, 1]], 1)
-    order = np.lexsort(key.T[::-1])
-    ks = key[order]
-    same = np.all(ks[1:] == ks[:-1], 1)
-    fa, fb = face_of_loop[order[:-1][same]], face_of_loop[order[1:][same]]
+    del a, b
+    qn = q[nxt]
+    ua = np.where(swap[:, None], qn, q); ub = np.where(swap[:, None], q, qn)
+    del q, qn, swap
+    mul = np.uint64(0x9E3779B97F4A7C15)
+    h = va.astype(np.uint64)
+    for col in (vb, ua[:, 0], ua[:, 1], ub[:, 0], ub[:, 1]):
+        h *= mul
+        h ^= col.astype(np.int64).view(np.uint64)
+        h ^= h >> np.uint64(29)
+    order = np.argsort(h, kind='stable')
+    hs = h[order]
+    del h
+    cand = np.flatnonzero(hs[1:] == hs[:-1])
+    del hs
+    i, j = order[cand], order[cand + 1]
+    del order, cand
+    same = (va[i] == va[j]) & (vb[i] == vb[j]) & np.all(ua[i] == ua[j], 1) & np.all(ub[i] == ub[j], 1)
+    del va, vb, ua, ub
+    fa, fb = face_of_loop[i[same]], face_of_loop[j[same]]
+    del i, j, same
     lab = np.arange(nf)
     for _ in range(200):                                          # min-label propagation + pointer jumping
         m = np.minimum(lab[fa], lab[fb])

@@ -403,6 +403,7 @@ def add_back_faces(obj):
         col.objects.link(dup)
     dup.select_set(True)
     me.uv_layers.active = me.uv_layers[UV]
+    return dup
 
 
 def bake_group(img, replace_files):
@@ -517,7 +518,14 @@ if bake_dir:
         print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)
         raise SystemExit(0)
     two_sided = os.environ.get('LM_TWO_SIDED') in ('1', 'sheet')
-    if two_sided:
+    page_worker = None
+    if requested and os.environ.get('LM_NO_SAVE') == '1' and len(me.polygons) > int(
+            os.environ.get('LM_PAGE_HEAVY_FACES', '3000000')):
+        from furniture_page import FurniturePage
+        if any(len(group) != 1 for group in groups):
+            raise ValueError('Heavy furniture must bake one atlas page at a time')
+        page_worker = FurniturePage(obj, UV, os.environ.get('LM_FURN_ITEM_REPORT'))
+    if two_sided and page_worker is None:
         add_back_faces(obj)
     checkpoint_dir = os.environ.get('LM_PAGE_CHECKPOINT')
     if checkpoint_dir:
@@ -537,8 +545,32 @@ if bake_dir:
                 img.tiles.active = tile
                 with bpy.context.temp_override(edit_image=img):
                     bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
-        print('BAKE_GROUP', group, 'faces', len(obj.data.polygons), flush=True)
-        bake_group(img, replace_files=bool(checkpoint_dir))
+        if page_worker is None:
+            print('BAKE_GROUP', group, 'faces', len(obj.data.polygons), flush=True)
+            bake_group(img, replace_files=bool(checkpoint_dir))
+        else:
+            front_faces, caster_faces = page_worker.faces(group[0], reach=15.0)
+            print('BAKE_PAGE_FACES', group, len(front_faces), 'casters', len(caster_faces), flush=True)
+            previous_hide = obj.hide_render
+            copies = []
+            obj.hide_render = True
+            try:
+                front = page_worker.link(scene, front_faces, 'BAKE_PAGE_FRONT')
+                copies.append(front)
+                if len(caster_faces):
+                    copies.extend(page_worker.link_casters(scene, caster_faces))
+                obj.select_set(False)
+                front.data.uv_layers.active = front.data.uv_layers[UV]
+                front.select_set(True)
+                vl.objects.active = front
+                if two_sided:
+                    back_obj = add_back_faces(front)
+                    if back_obj is not None:
+                        copies.append(back_obj)
+                bake_group(img, replace_files=bool(checkpoint_dir))
+            finally:
+                page_worker.clear(copies)
+                obj.hide_render = previous_hide
         if checkpoint_dir:
             marker, files = page_checkpoint.group_files(Path(checkpoint_dir), Path(src), Path(bake_dir), group)
             page_checkpoint.save(marker, os.environ['LM_PAGE_KEY'], files)
