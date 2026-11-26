@@ -2171,8 +2171,14 @@ await (async function presentation() {
   .pv-empty span { display:block; font-size:14px; line-height:21px; color:var(--sub); }
   .pv-cad.show { opacity:1; pointer-events:auto; }
   .pv-cad:active { cursor:grabbing; }
-  .pv-cad img { position:absolute; left:0; top:0; transform-origin:0 0; user-select:none; -webkit-user-drag:none; max-width:none; }
+  #pvCadSheet { position:absolute;left:0;top:0;transform-origin:0 0;width:max-content; }
+  #pvCadHits { position:absolute;inset:0;width:100%;height:100%;pointer-events:none; }
+  #pvCadHits circle { pointer-events:all;cursor:pointer; }
+  #pvCadHits circle:focus { stroke:#3030dc; }
+  #pvCadChoice { position:absolute;right:12px;top:124px;padding:12px;background:white;border:1px solid #ccc;border-radius:8px;max-width:min(65vw,260px);font-size:13px;pointer-events:none; }
+  .pv-cad img { display:block; user-select:none; -webkit-user-drag:none; max-width:none; }
   .pv-cadbar { position:absolute; right:16px; bottom:20px; display:flex; gap:8px; padding:6px; z-index:6; }
+  #pvCadView { border:1px solid #ddd;background:white;color:#23252a;border-radius:8px;padding:4px; }
   .pv-cadbar.hide { display:none; }
   .pv-hint { position:absolute; left:50%; top:calc(var(--top) + 16px); transform:translateX(-50%); font-size:12px; line-height:16px; color:var(--sub); z-index:4;
              background:#fff; padding:6px 12px; border-radius:999px; box-shadow:0 2px 10px rgba(28,25,37,.1); transition:opacity .6s; pointer-events:none; white-space:nowrap; }
@@ -2423,8 +2429,9 @@ await (async function presentation() {
     </div>
     <div class="pv-labels" id="pvLabels"></div>
     <svg class="pv-sel" id="pvSel"><path d=""/></svg><div class="pv-tag" id="pvTag"></div>
-    <div class="pv-cad" id="pvCad" aria-label="도면"><img id="pvCadImg" alt="도면" draggable="false"></div>
+    <div class="pv-cad" id="pvCad" aria-label="도면"><div id="pvCadSheet"><img id="pvCadImg" alt="도면" draggable="false"><svg id="pvCadHits" aria-label="가구 번호"></svg></div><output id="pvCadChoice" hidden></output></div>
     <div class="pv-card pv-cadbar hide" id="pvCadBar">
+      <select id="pvCadView" aria-label="도면 방향" hidden></select>
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
     <div class="pv-options">
@@ -2697,7 +2704,7 @@ await (async function presentation() {
     active = r;
     if (!keepSel) selected = null;
     refreshUi();
-    if (cad.on) { cad.fit(r); return; }
+    if (cad.on) { if (!viewMenu.hidden) viewMenu.value = '평면도'; cad.fit(r); return; }
     if (mode === 'plan') {
       const p = planPose(r ? V(r.min) : planBox.min, r ? V(r.max) : planBox.max, r ? 1.15 : 1.04);
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();   // planClip() again on arrival
@@ -2876,15 +2883,18 @@ await (async function presentation() {
   // a wide plan on a tall phone screen (or the other way) is turned 90° so it fills the screen
   const cad = { on: false, s: 1, x: 0, y: 0, rot: 0, vb: null };
   const cadBox = el('pvCad'), cadImg = el('pvCadImg');
-  const cadApply = () => { cadImg.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
+  const sheet = el('pvCadSheet'), hits = el('pvCadHits'), choice = el('pvCadChoice');
+  const viewMenu = el('pvCadView'), viewBoxes = new Map();
+  let selectNumber = () => {};
+  const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
   cad.fit = r => {
-    if (!cad.vb) return;
+    if (!cad.vb || !cadImg.naturalWidth) return;
     const [vx, vy, vw, vh] = cad.vb;
-    const box = r ? [r.min[0] * 1000, r.min[2] * 1000, (r.max[0] - r.min[0]) * 1000, (r.max[2] - r.min[2]) * 1000] : [vx, vy, vw, vh];
+    const box = viewBoxes.get(viewMenu.value) && viewMenu.value !== '평면도' ? viewBoxes.get(viewMenu.value) : r ? [r.min[0] * 1000, r.min[2] * 1000, (r.max[0] - r.min[0]) * 1000, (r.max[2] - r.min[2]) * 1000] : viewBoxes.get(viewMenu.value) || cad.vb;
     const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132, bottom = W0 < 760 ? 170 : 96;   // clear of the bars
     const L = W0 >= 760 && rooms.length ? 284 : 0, W = W0 - L;                                          // and of the left panel
     const Hv = H - top - bottom;
-    cad.rot = (W < Hv) !== (vw < vh) ? 90 : 0;
+    cad.rot = viewMenu.hidden && (W < Hv) !== (vw < vh) ? 90 : 0;
     const [bw, bh] = cad.rot ? [box[3], box[2]] : [box[2], box[3]];                    // on screen
     const k = Math.min(W / (bw * 1.1), Hv / (bh * 1.1));                               // screen px per mm
     cad.s = k * vw / cadImg.naturalWidth;                                              // image px -> screen px
@@ -2892,8 +2902,8 @@ await (async function presentation() {
     // rotate(90deg) sends (x, y) to (-y, x)
     cad.x = L + W / 2 - (cad.rot ? -cy : cx) * k;
     cad.y = top + Hv / 2 - (cad.rot ? cx : cy) * k;
-    cadImg.style.transition = 'transform .5s cubic-bezier(.2,.7,.2,1)'; cadApply();
-    setTimeout(() => { cadImg.style.transition = ''; }, 520);
+    sheet.style.transition = 'transform .5s cubic-bezier(.2,.7,.2,1)'; cadApply();
+    setTimeout(() => { sheet.style.transition = ''; }, 520);
   };
   function setView(view) {
     root.querySelectorAll('.pv-chip[data-view]').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -2923,15 +2933,60 @@ await (async function presentation() {
     const m = text && text.match(/viewBox="([-\d. ]+)"/);
     if (!m) return noPlan();
     cad.vb = m[1].trim().split(/\s+/).map(Number);
+    const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+    const planBox = doc.documentElement.getAttribute('data-plan-box');
+    if (planBox && doc.querySelector('[data-view-name]')) {
+      viewBoxes.set('평면도', planBox.split(' ').map(Number));
+      for (const item of doc.querySelectorAll('[data-view-name]'))
+        viewBoxes.set(item.dataset.viewName, item.dataset.box.split(' ').map(Number));
+      viewBoxes.set('전체 도면', cad.vb);
+      for (const label of viewBoxes.keys()) viewMenu.add(new Option(label, label));
+      viewMenu.hidden = false;
+      viewMenu.onchange = () => { choice.hidden = true; cad.fit(null); };
+      el('pvCadFit').lastChild.textContent = '맞춤';
+    }
+    hits.setAttribute('viewBox', cad.vb.join(' '));
+    const rows = new Map([...doc.querySelectorAll('[data-row]')].map(g => [g.dataset.row, g]));
+    const svgNode = name => document.createElementNS('http://www.w3.org/2000/svg', name);
+    const highlight = svgNode('rect');
+    highlight.setAttribute('fill', 'rgba(55,65,225,.15)');
+    hits.append(highlight);
+    selectNumber = number => {
+      const row = rows.get(number);
+      if (!row) return;
+      const box = row.querySelector('rect');
+      for (const attr of ['x','y','width','height']) highlight.setAttribute(attr, box.getAttribute(attr));
+      for (const badge of hits.querySelectorAll('circle'))
+        badge.setAttribute('stroke', badge.dataset.number === number ? '#3030dc' : 'transparent');
+      choice.hidden = false;
+      choice.textContent = number + '. ' + row.dataset.name + ' · ' + row.dataset.count + '개 · ' + row.dataset.size;
+    };
+    for (const src of doc.querySelectorAll('circle[data-piece]')) {
+      const number = src.dataset.piece, row = rows.get(number);
+      if (!row) continue;
+      const badge = svgNode('circle');
+      for (const attr of ['cx','cy','r']) badge.setAttribute(attr, src.getAttribute(attr));
+      badge.dataset.number = number;
+      badge.setAttribute('fill','transparent');
+      badge.setAttribute('stroke-width', Number(src.getAttribute('r')) * .32);
+      badge.setAttribute('tabindex','0');
+      badge.setAttribute('role','button');
+      badge.setAttribute('aria-label', number + '번 ' + row.dataset.name);
+      badge.onkeydown = e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNumber(number); }
+      };
+      hits.append(badge);
+    }
     cadImg.onload = () => { if (cad.on) cad.fit(active); };
     cadImg.src = 'plan.svg';
     el('pvCadDl').href = 'plan.svg';
   }).catch(noPlan);
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
-  let pinch = null;
-  cadBox.addEventListener('pointerdown', e => { cadBox.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); });
+  let pinch = null, tap = null;
+  cadBox.addEventListener('pointerdown', e => { tap = !touches.size && e.target.dataset.number ? { number:e.target.dataset.number, x:e.clientX, y:e.clientY } : null; cadBox.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); });
   cadBox.addEventListener('pointermove', e => {
+    if (tap && Math.hypot(e.clientX-tap.x, e.clientY-tap.y)>5) tap=null;
     const prev = touches.get(e.pointerId); if (!prev) return;
     touches.set(e.pointerId, [e.clientX, e.clientY]);
     if (touches.size === 1) { cad.x += e.clientX - prev[0]; cad.y += e.clientY - prev[1]; cadApply(); return; }
@@ -2940,7 +2995,7 @@ await (async function presentation() {
     if (pinch) zoomAt(cx, cy, d / pinch.d, cx - pinch.cx, cy - pinch.cy);
     pinch = { d, cx, cy };
   });
-  const lift = e => { touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
+  const lift = e => { if (tap && e.type === 'pointerup') selectNumber(tap.number); tap=null; touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
   cadBox.addEventListener('pointerup', lift); cadBox.addEventListener('pointercancel', lift);
   function zoomAt(px, py, f, dx = 0, dy = 0) {
     const r = cadBox.getBoundingClientRect(), x = px - r.left, y = py - r.top;

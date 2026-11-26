@@ -223,11 +223,13 @@ def merge(spans, gap=30):
 
 
 wall_sides, caps, other = {}, {}, []
+elevation_parts = []
 structures = bpy.data.objects.get('structures')
 for o in (structures.children_recursive if structures else []):
     if o.type != 'MESH' or o.hide_render or o.name.startswith(('floor_', 'roof_')):
         continue
     co, tri = world_mesh(o, depsgraph)
+    elevation_parts.append((co, tri))
     wall = o.get('wall') if o.name.startswith('edge_') else None
     if o.name.startswith('wall-ceiling-'):
         caps[o.name[len('wall-ceiling-'):]] = co
@@ -264,6 +266,7 @@ for o in (construction.children_recursive if construction else []):
     if o.type != 'MESH' or o.hide_render:
         continue
     co, tri = world_mesh(o, depsgraph)
+    elevation_parts.append((co, tri))
     (cols if 'column' in o.name else boxes).extend(cut_segments(co, tri, cut_z))
 loops, open_lines = chain(cols)                  # columns: black like the walls
 c_loops, c_lines = chain(boxes)                  # counters, boxes: grey
@@ -530,6 +533,7 @@ for top in (items.children if items else []):
     name = prop(top, 'productName') or prop(top, 'categoryLabelKo')
     cls = str(prop(top, 'semanticClass')).lower()
     if cls in ('door', 'window'):
+        elevation_parts.append(gather(meshes))
         sym = opening_symbol(cls, top, meshes, M)
         if sym is not None:
             sym['name'] = name
@@ -582,7 +586,22 @@ per_col = max(1, int(H // row))
 cols_n = math.ceil(len(order) / per_col) if order else 0
 col_w = lfs * 28
 legend_w = (unit + cols_n * col_w) if cols_n else 0
-vb = (x0 - pad, y0 - pad, W + 2 * pad + legend_w, H + 2 * pad + unit * 4)
+# World-aligned orthographic views. Depth testing preserves recesses, doors and windows.
+elevations = []
+if elevation_parts:
+    coords = np.concatenate([co for co, _ in elevation_parts]) * MM
+    offsets = np.cumsum([0] + [len(co) for co, _ in elevation_parts[:-1]])
+    faces = np.concatenate([tri + off for (_, tri), off in zip(elevation_parts, offsets)])
+    if len(faces):
+        for title, axis, depth, sign in (('정면도', 0, 1, -1), ('우측면도', 1, 0, 1)):
+            view = make_block(np.column_stack((coords[:, axis], -coords[:, 2], sign * coords[:, depth])), faces)
+            if view['loops']:
+                elevations.append((title, view))
+sheet_bottom = y1 + pad + unit * 4
+elevation_height = sum(v['d'] + fs * 5 for _, v in elevations)
+sheet_width = max([W + 2 * pad + legend_w] + [v['w'] + 2 * pad for _, v in elevations])
+vb = (x0 - pad, y0 - pad, sheet_width, sheet_bottom - y0 + pad + elevation_height)
+
 
 
 def text_w(text, size):
@@ -595,6 +614,7 @@ def short(text, n):
 
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
+       f'data-plan-box="{vb[0]:.1f} {vb[1]:.1f} {W+2*pad+legend_w:.1f} {sheet_bottom-vb[1]:.1f}" '
        f'width="{vb[2] / 100:.0f}mm" height="{vb[3] / 100:.0f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
        '<title>도면</title>',
@@ -761,7 +781,7 @@ for sh in sorted(furn, key=lambda sh: -sh['top']):
     cx, cy, box = spot
     taken.append(box)
     by = cy - (nfs * 0.75 if with_name else 0)
-    out.append(f'<circle cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
+    out.append(f'<circle data-piece="{sh["num"]}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
                f'<text x="{cx:.0f}" y="{by:.0f}" font-size="{rb * 1.1:.0f}" fill="#fff" '
                f'dominant-baseline="central">{sh["num"]}</text>')
     if with_name:
@@ -782,7 +802,7 @@ out += room_labels
 SIDE_TOL = 400            # mm: how far past a room / opening edge to test for 'outside the building'
 
 
-def chain(side, cuts, off):
+def dimension_chain(side, cuts, off):
     """One dimension string along a side ('top', 'bottom', 'left', 'right') through the cut coordinates."""
     cuts = sorted(cuts)
     horizontal = side in ('top', 'bottom')
@@ -871,9 +891,9 @@ for side in ('top', 'bottom', 'left', 'right'):
     if len(tiers) == 2 and tiers[0] == tiers[1]:
         tiers = tiers[:1]
     for k, cuts in enumerate(tiers):
-        out += chain(side, cuts, unit * (2.2 + 2.2 * k))
+        out += dimension_chain(side, cuts, unit * (2.2 + 2.2 * k))
         n_dims += len(cuts) - 1
-    out += chain(side, [x0, x1] if side in ('top', 'bottom') else [y0, y1], unit * (2.2 + 2.2 * len(tiers)))
+    out += dimension_chain(side, [x0, x1] if side in ('top', 'bottom') else [y0, y1], unit * (2.2 + 2.2 * len(tiers)))
 out.append('</g>')
 # scale bar (1 m) and title
 sb_y = y1 + pad + unit
@@ -890,7 +910,10 @@ if order:
         k = kinds[n]
         x = lx0 + (i // per_col) * col_w
         y = y0 + (i % per_col) * row + lfs
-        out.append(f'<circle cx="{x + lfs * 0.8:.0f}" cy="{y:.0f}" r="{lfs * 0.8:.0f}" fill="#2b3240"/>'
+        out.append(f'<g data-row="{k["num"]}" data-name="{html.escape(n[0], quote=True)}" '
+                   f'data-size="{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm" data-count="{k["count"]}">'
+                   f'<rect x="{x:.0f}" y="{y-lfs:.0f}" width="{col_w-lfs:.0f}" height="{row:.0f}" fill="none"/>'
+                   f'<circle cx="{x + lfs * 0.8:.0f}" cy="{y:.0f}" r="{lfs * 0.8:.0f}" fill="#2b3240"/>'
                    f'<text x="{x + lfs * 0.8:.0f}" y="{y:.0f}" fill="#fff" font-size="{lfs * 0.85:.0f}" font-weight="700" '
                    f'text-anchor="middle" dominant-baseline="central">{k["num"]}</text>'
                    f'<text x="{x + lfs * 2.1:.0f}" y="{y:.0f}" dominant-baseline="central" font-weight="500">'
@@ -910,7 +933,18 @@ if order:
                        f'viewBox="{vx-margin} {vy-margin} {vw+2*margin} {vh+2*margin}" preserveAspectRatio="xMinYMid meet">'
                        f'<path fill="none" stroke="#4b5160" stroke-linejoin="round" stroke-width="{margin * .3}" '
                        f'd="{" ".join(path(l) for l in view["loops"])} {" ".join(path(l, False) for l in view["lines"])}"/></svg>')
+        out.append('</g>')
     out.append('</g>')
+for title, view in elevations:
+    vx, vy = np.min([p for loop in view['loops'] for p in loop], axis=0)
+    sheet_bottom += fs * 2
+    out.append(f'<text data-view-name="{title}" data-box="{x0-pad:.1f} {sheet_bottom-fs*1.5:.1f} {view["w"]+2*pad:.1f} {view["d"]+4*fs:.1f}" '
+               f'x="{x0:.0f}" y="{sheet_bottom:.0f}" font-size="{fs:.0f}">{title} · '
+               f'폭 {fmt(view["w"])} × 높이 {fmt(view["d"])} mm</text>')
+    out.append(f'<g transform="translate({x0-vx:.1f} {sheet_bottom+fs-vy:.1f})" stroke-linejoin="round">'
+               f'<path fill="none" stroke="#252a34" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
+               f'<path fill="none" stroke="#767e8a" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/></g>')
+    sheet_bottom += view['d'] + fs * 3
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
 (WEB / 'plan.svg').write_text('\n'.join(out), encoding='utf-8')
