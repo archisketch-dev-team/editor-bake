@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# One project: scene -> catalog LOD cache (dev) -> bake -> scene LOD -> dev S3 viewer.
+# One project: scene -> catalog LOD cache -> bake -> scene LOD -> S3 viewer.
 #
 # Usage: tools/bake_project.sh <dev|prod> <projectId> [renderUuid] [name]
-#   dev | prod   where the project lives. prod is read only (public project API + the render engine in
-#                DEBUG mode, which uploads nothing); the result always goes to the DEV bucket.
+#   dev | prod   where the project lives. A manual prod run is read only (public project API + the render engine
+#                in DEBUG mode, which uploads nothing) and its result goes to the DEV bucket. A queued run
+#                (BAKE_JOB_ID set, started by tools/scene_bake_consumer.py) writes to the bucket of its own env.
 #   renderUuid   a finished render shot of the project (default: the newest one); the render engine builds
 #                the scene from it, so it is the floorplan state of that shot
 #   name         run folder name (default <env>-<projectId>)
@@ -16,22 +17,34 @@
 #      RENDER_REPO    render-package-fast checkout with Blender 5.3 support (required)
 #      AWS_PROFILE    profile that can write the dev bucket (default: default)
 #      EB_LOD_TOOL    glb-lod-optimizer checkout (same default as run_pipeline.sh)
-#      BAKE_JOB_ID / BAKE_EXPECTED_FLOORPLAN  fixed result and source IDs for queued dev jobs
+#      BAKE_JOB_ID / BAKE_EXPECTED_FLOORPLAN  fixed result and source IDs for queued jobs
+#      BAKE_API_HOST / BAKE_CDN_URL / BAKE_BUCKET  override the env defaults below
+#      BAKE_ALLOWED_ENTERPRISES  comma list of enterprises a queued job may come from (default 421B6D0E746C4E6D)
 # Output: $BAKE_ROOT/runs/<name>/ (logs/steps.tsv = seconds per stage, publish.json = viewer URL),
 #         $BAKE_ROOT/projects.tsv (one line per run)
 set -Eeuo pipefail
-[ $# -ge 2 ] || { sed -n 2,16p "$0"; exit 64; }
+[ $# -ge 2 ] || { sed -n 2,22p "$0"; exit 64; }
 ENV_NAME="$1"; PROJECT="$2"; UUID="${3:-}"
-case "$ENV_NAME" in dev) API=https://dev-api.archisketch.com ;; prod) API=https://api.archisketch.com ;;
+case "$ENV_NAME" in
+  dev)  API=https://dev-api.archisketch.com CDN=https://dev-resources.archisketch.com BUCKET=dev-archisketch-resources
+        RENDER_ENV=development ;;
+  prod) API=https://api.archisketch.com CDN=https://resources.archisketch.com BUCKET=archisketch-resources
+        RENDER_ENV=production ;;
   *) echo "env must be dev or prod" >&2; exit 64 ;; esac
+API="${BAKE_API_HOST:-$API}"; CDN="${BAKE_CDN_URL:-$CDN}"; BUCKET="${BAKE_BUCKET:-$BUCKET}"
 [[ "$PROJECT" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "invalid projectId" >&2; exit 64; }
 [ -z "$UUID" ] || [[ "$UUID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || { echo "invalid renderUuid" >&2; exit 64; }
 NAME="${4:-$ENV_NAME-$PROJECT}"
 [[ "$NAME" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "invalid name" >&2; exit 64; }
+# WRITE: this run may write product LODs to the env's bucket. Manual prod runs stay read only.
+WRITE=0
 if [ -n "${BAKE_JOB_ID:-}" ]; then
-  [[ "$ENV_NAME" = dev && -n "$UUID" && -n "${BAKE_EXPECTED_FLOORPLAN:-}" && "$BAKE_JOB_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || {
-    echo "queued bakes require dev, bakeId, renderUuid and floorplanId" >&2; exit 64;
+  [[ -n "$UUID" && -n "${BAKE_EXPECTED_FLOORPLAN:-}" && "$BAKE_JOB_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || {
+    echo "queued bakes require bakeId, renderUuid and floorplanId" >&2; exit 64;
   }
+  WRITE=1
+elif [ "$ENV_NAME" = dev ]; then
+  WRITE=1
 fi
 EB="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="${BAKE_ROOT:-/home/archi/bake-runs/scene-bake-dev}"
@@ -87,9 +100,9 @@ PRODUCT_SOURCES="$ROOT/scenes/$NAME-$UUID.products.json"
 echo "project $PROJECT ($ENV_NAME) shot $UUID floorplan $FLOORPLAN"
 
 # 2) scene blend with the render engine (DEBUG: renders locally, uploads nothing)
-if [ ! -f "$SCENE" ] || { [ "$ENV_NAME" = dev ] && [ ! -f "$PRODUCT_SOURCES" ]; }; then
+if [ ! -f "$SCENE" ] || { [ "$WRITE" = 1 ] && [ ! -f "$PRODUCT_SOURCES" ]; }; then
   source_file=
-  if [ "$ENV_NAME" = dev ]; then source_file="$PRODUCT_SOURCES.pending.$$"; fi
+  if [ "$WRITE" = 1 ]; then source_file="$PRODUCT_SOURCES.pending.$$"; fi
   if [ -n "${BAKE_JOB_ID:-}" ] && [ -n "${BAKE_ENGINE_BLEND:-}" ]; then
     data_dir="$ROOT/runs/$NAME.scene-data"
     mkdir -p "$data_dir"
@@ -97,13 +110,12 @@ if [ ! -f "$SCENE" ] || { [ "$ENV_NAME" = dev ] && [ ! -f "$PRODUCT_SOURCES" ]; 
       cd "$RENDER_REPO"
       # ENABLE_CULLING=false: the render camera's view must not decide the furniture. A render shot keeps only
       # what its camera sees (prod 1p-kTB62TB6DyX4-mV4jFA: 691 items -> 53 in view), a bake needs every room.
-      ENV=development DEPLOYMENT=dev DEBUG=true ENABLE_CULLING=false DATA_DIR="$data_dir" \
-        API_HOST=https://dev-api.archisketch.com CDN_URL=https://dev-resources.archisketch.com \
-        BUCKET_NAME=dev-archisketch-resources \
+      ENV=$RENDER_ENV DEPLOYMENT=$ENV_NAME DEBUG=true ENABLE_CULLING=false DATA_DIR="$data_dir" \
+        API_HOST="$API" CDN_URL="$CDN" BUCKET_NAME="$BUCKET" \
         BAKE_PRODUCT_LOD_SOURCES="$source_file" SCENE_BAKE_OUTPUT="$data_dir/space.blend" \
         "${BLENDER_BIN:?set BLENDER_BIN for queued bakes}" --background --python-exit-code 1 \
         "$BAKE_ENGINE_BLEND" --python render/script/render_script.py -- \
-        "--uuid=$UUID" "--projectId=$PROJECT" --env=dev
+        "--uuid=$UUID" "--projectId=$PROJECT" "--env=$ENV_NAME"
     ) > "$ROOT/runs/$NAME.scene.log" 2>&1
   else
   data_dir=$(python3 - "$RENDER_REPO/common/setting/local.py" <<'PY'
@@ -126,9 +138,11 @@ PY
 fi
 t_scene=$(( $(date +%s) - t0 ))
 
-# Cache registered product assets separately from scene-specific lightmaps. The prod test stays read-only.
-if [ "$ENV_NAME" = dev ]; then
-  python3 "$EB/pipeline/product_lod_s3.py" dev "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json"
+# Cache registered product assets separately from scene-specific lightmaps. A manual prod run stays read only.
+if [ "$WRITE" = 1 ]; then
+  lod_args=()
+  if [ "$ENV_NAME" = prod ]; then lod_args=(--allow-prod-write); fi   # only queued prod jobs get here
+  python3 "$EB/pipeline/product_lod_s3.py" "$ENV_NAME" "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json" "${lod_args[@]}"
 fi
 
 # 3) bake -> LOD (one job at a time on this PC)
@@ -155,11 +169,11 @@ if [ "${BAKE_PUBLISH:-1}" = 0 ]; then
   exit 0
 fi
 
-# 4) dev S3 + viewer URL
+# 4) S3 + viewer URL (manual runs: dev bucket, queued runs: the bucket of their env)
 bake_id="${BAKE_JOB_ID:-$(date +%Y%m%d%H%M%S)-$ENV_NAME}"
 publish_args=()
 if [ -n "${BAKE_JOB_ID:-}" ]; then
-  publish_args=(--bucket dev-archisketch-resources --cdn https://dev-resources.archisketch.com --no-latest)
+  publish_args=(--bucket "$BUCKET" --cdn "$CDN" --no-latest)
 fi
 python3 "$EB/pipeline/publish_s3.py" "$RUN" "$PROJECT" "$FLOORPLAN" "$bake_id" "${publish_args[@]}" | tail -1
 viewer=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['viewer'])" "$RUN/publish.json")

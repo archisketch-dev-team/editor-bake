@@ -1,4 +1,8 @@
-"""Consume one dev scene-bake delivery on a GPU reserved for baking."""
+"""Consume one scene-bake delivery on a GPU reserved for baking.
+
+BAKE_ENV picks the environment (dev by default, or prod). The vhost, the status bucket and the env field that
+dashboard-was writes into each request all follow it; BAKE_VHOST and BAKE_BUCKET override the defaults.
+"""
 
 import argparse
 import fcntl
@@ -19,8 +23,13 @@ from botocore.exceptions import ClientError
 
 
 QUEUE = 'scene-bake'
-VHOST = '/dev-render'
-BUCKET = 'dev-archisketch-resources'
+ENVIRONMENTS = {'dev': ('/dev-render', 'dev-archisketch-resources'),
+                'prod': ('/prod-render', 'archisketch-resources')}
+ENV = os.environ.get('BAKE_ENV') or 'dev'
+if ENV not in ENVIRONMENTS:
+    raise SystemExit(f'BAKE_ENV must be one of {", ".join(ENVIRONMENTS)}')
+VHOST = os.environ.get('BAKE_VHOST') or ENVIRONMENTS[ENV][0]
+BUCKET = os.environ.get('BAKE_BUCKET') or ENVIRONMENTS[ENV][1]
 RUNNER = Path(__file__).with_name('bake_project.sh').resolve()
 JOB_FIELDS = ('projectId', 'floorplanId', 'bakeId', 'renderUuid')
 MAX_JOB_SECONDS = 6600
@@ -32,8 +41,8 @@ log = logging.getLogger(__name__)
 
 def parse_job(body):
     job = json.loads(body)
-    if not isinstance(job, dict) or job.get('env') != 'dev':
-        raise ValueError('only dev bake requests are accepted')
+    if not isinstance(job, dict) or job.get('env') != ENV:
+        raise ValueError(f'only {ENV} bake requests are accepted')
     for field in JOB_FIELDS:
         value = job.get(field)
         pattern = r'[A-Za-z0-9-]{8,64}' if field == 'renderUuid' else r'[A-Za-z0-9_-]{1,64}'
@@ -68,7 +77,7 @@ def run_bake(job):
     env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + env.get('PATH', os.defpath)
     # Do not pass broker credentials to Blender or the asset tools.
     env.pop('BAKE_AMQP_URL', None)
-    args = [str(RUNNER), 'dev', job['projectId'], job['renderUuid'], job['bakeId']]
+    args = [str(RUNNER), ENV, job['projectId'], job['renderUuid'], job['bakeId']]
     with subprocess.Popen(args, env=env, start_new_session=True) as process:
         try:
             return process.wait(timeout=MAX_JOB_SECONDS)
@@ -178,7 +187,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
     parameters = pika.URLParameters(os.environ['BAKE_AMQP_URL'])
     if parameters.virtual_host != VHOST:
-        parser.error('the broker must use the /dev-render vhost')
+        parser.error(f'the broker must use the {VHOST} vhost (BAKE_ENV={ENV})')
     for name in ('BAKE_ENGINE_BLEND', 'BAKE_BASE_ENV', 'BLENDER_BIN', 'RENDER_REPO'):
         if not os.environ.get(name) or not Path(os.environ[name]).exists():
             parser.error(f'{name} must point to an installed file or directory')
