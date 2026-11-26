@@ -1056,7 +1056,7 @@ function updateLods(k) {
   let upgrades = 0;
   const budget = cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL;
   lodPending = false;
-  const hold = (want, cur) => { if (want >= cur) return want; if (upgrades >= budget) { lodPending = true; return cur; } upgrades++; return want; };
+  const hold = (want, cur) => { if (LOD_PIN !== null || want >= cur) return want; if (upgrades >= budget) { lodPending = true; return cur; } upgrades++; return want; };
   // merged far super cells first: far mesh, or its members at LOD1 / LOD0 once that level is loaded.
   // No small-size culling here: a far mesh holds a whole super cell, so nothing vanishes when zoomed out.
   for (const fg of farGroups.values()) {
@@ -1260,7 +1260,7 @@ function updateInst(k) {
         want = share < l2 ? 2 : share < l1 ? 1 : 0;
         if (want === 2 && INST_FILES[3] && px < INST_FAR_PX * (it.level === 3 ? hyst : 1)) want = 3;
       }
-      if (want < it.level && instUpgrades++ >= (cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL)) { want = it.level; lodPending = true; }
+      if (LOD_PIN === null && want < it.level && instUpgrades++ >= (cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL)) { want = it.level; lodPending = true; }
       it.level = want;
       if (!avail(want) && INST_FILES[want]) need = Math.min(need, want);
       const level = [want, want + 1, want + 2, want - 1, want - 2, want - 3].find(l => l >= 0 && l <= 3 && avail(l));
@@ -1278,7 +1278,7 @@ function updateInst(k) {
     im.geometry.attributes.lmso.needsUpdate = true;
     im.boundingSphere = null; im.boundingBox = null;   // raycasts (furniture picking) recompute them
   }
-  if (canLoadLods && need < 4) void loadInstLevel(need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
+  if (canLoadLods && need < 4) void loadInstLevel(LOD_PIN === null && need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
 }
 if (INST) await loadInstLevel(LODS && LODS.inst ? (INST_FILES[3] ? 3 : 2) : 0);     // coarsest first, finer levels on demand
 // high: the original (not decimated) meshes with their uploaded materials, loaded on demand.
@@ -1405,8 +1405,7 @@ const bloomBackground = new THREE.Color(0);
 const bloomOccluders = new WeakMap();
 // The r170 pass normally adds the glow to its input. Keep just the glow for the view pass.
 bloom.blendMaterial.blending = THREE.NoBlending;
-function resizeBloom() {
-  const width = renderer.domElement.width, height = renderer.domElement.height;
+function resizeBloom(width = renderer.domElement.width, height = renderer.domElement.height) {
   bloomTarget.setSize(Math.max(1, Math.ceil(width / 2)), Math.max(1, Math.ceil(height / 2)));
   bloom.setSize(width, height);
 }
@@ -1431,7 +1430,8 @@ let cameraMoving = false, bloomSkipped = false, lastMoveAt = 0, bloomTimer = 0, 
 // While moving the canvas also renders at MOTION_RES of its pixel ratio and no LOD gets finer (no file load, no first
 // GPU upload of a finer cell mid-flight); the first still frame goes back to full resolution and the right LODs.
 // Room clicks stuttered while flying over the office (2026-11-26). The slow tour turn keeps full quality.
-const BASE_PR = renderer.getPixelRatio(), MOTION_RES = 0.75;
+const BASE_PR = renderer.getPixelRatio();
+let motionRes = LOW ? 0.75 : 0.6;
 // finer LOD steps allowed per frame while moving (cells, super cells / instanced placements)
 // Finer LOD steps per frame. Moving fast: none. In the slow end of a flight (flyEnding) and standing still: a few per
 // frame, so the detail fills in over a few frames instead of all at once (the switch read as a quality jump, 2026-11-26).
@@ -1441,21 +1441,20 @@ let flyEnding = false, lodPending = false;
 // A flight (room click, tour) knows where it ends: load the finer LOD files as it starts, so they are there on arrival.
 async function prefetchLods() {
   if (!canLoadLods) return;
-  for (const l of [1, 0]) {
+  const levels = LOD_PIN === null ? [1, 0] : [LOD_PIN];
+  for (const l of levels) {
     const c = LODS ? canonLod[l] : 2;
     if (c < 2 && !lodRequested[c] && !loadingLod) await loadLod(c);
   }
-  for (const l of [1, 0]) await loadInstLevel(l);
+  for (const l of levels) if (INST_FILES?.[l]) await loadInstLevel(l);
 }
 let resScale = 1;
 function applyMotionRes(moving) {
-  const want = moving ? MOTION_RES : 1;
+  const want = moving ? motionRes : 1;
   if (want === resScale) return;
   resScale = want;
   renderer.setPixelRatio(BASE_PR * want);
   composer.setPixelRatio(BASE_PR * want);
-  composer.setSize(innerWidth, innerHeight);
-  resizeBloom();
 }
 function renderView() {
   const showBloom = bloom.enabled && bloom.strength > 0 && !cameraMoving;
@@ -1508,7 +1507,7 @@ async function loadLut(file) {
 }
 const viewPass = new ShaderPass({
   uniforms: {
-    tDiffuse: { value: null }, uBloom: { value: null }, uUseBloom: { value: false }, uLut: { value: null }, uExposure: { value: 0 },
+    tDiffuse: { value: null }, uBloom: { value: null }, uUseBloom: { value: false }, uLut: { value: null }, uExposure: { value: 0 }, uBrightness: { value: 0.75 },
     uEvMin: { value: lutInfo.ev_min }, uEvMax: { value: lutInfo.ev_max }, uSize: { value: lutInfo.size },
   },
   vertexShader: /* glsl */`
@@ -1517,12 +1516,12 @@ const viewPass = new ShaderPass({
   fragmentShader: /* glsl */`
     precision highp sampler3D;
     uniform sampler2D tDiffuse; uniform sampler2D uBloom; uniform bool uUseBloom; uniform sampler3D uLut;
-    uniform float uExposure; uniform float uEvMin; uniform float uEvMax; uniform float uSize;
+    uniform float uExposure; uniform float uBrightness; uniform float uEvMin; uniform float uEvMax; uniform float uSize;
     varying vec2 vUv;
     void main() {
       vec3 c = texture2D(tDiffuse, vUv).rgb;
       if (uUseBloom) c += texture2D(uBloom, vUv).rgb;
-      vec3 l = max(c, 0.0) * exp2(uExposure);                       // Blender view exposure
+      vec3 l = max(c, 0.0) * exp2(uExposure) * uBrightness;                       // Blender view exposure
       vec3 s = clamp((log2(max(l, exp2(uEvMin))) - uEvMin) / (uEvMax - uEvMin), 0.0, 1.0);
       s = s * ((uSize - 1.0) / uSize) + 0.5 / uSize;                     // texel centres
       gl_FragColor = vec4(texture(uLut, s).rgb, 1.0);
@@ -1573,7 +1572,7 @@ slider('bloomThr', 'thrVal', null, 2, v => { bloom.threshold = v; });
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
-  resizeBloom();
+  resizeBloom(innerWidth * BASE_PR, innerHeight * BASE_PR);
   requestRender();
 });
 let cubeIdx = 0, lastCap = null;
@@ -1785,7 +1784,7 @@ function cullFar() {
     }
     const s = o.geometry.boundingSphere; if (!s) continue;
     const r = s.radius * o.matrixWorld.getMaxScaleOnAxis();
-    if (r > 0.4) { o.visible = true; continue; }
+    if (LOD_PIN !== null || r > 0.4) { o.visible = true; continue; }
     _v.copy(s.center).applyMatrix4(o.matrixWorld);
     o.visible = 2 * r * k / Math.max(camera.position.distanceTo(_v), 1e-3) >= MIN_PX;
   }
@@ -2158,6 +2157,11 @@ await (async function presentation() {
   .pv-chip svg { width:18px; height:18px; }
   .pv-chip:hover { color:var(--ink); background:rgba(38,37,43,.05); }
   .pv-chip.on { background:var(--weak); color:var(--brand); }
+  .pv-options { position:absolute;right:12px;top:76px;z-index:12;pointer-events:auto;display:grid;justify-items:end;gap:6px; }
+  #pvSettings { background:white;color:#23252a;border:1px solid #dedede;border-radius:12px;padding:14px;max-width:min(240px,85vw);box-shadow:0 3px 14px #0002; }
+  #pvSettings label { display:block;margin:6px 0;font-size:14px; }
+  #pvSettings input[type=range] { width:100%; }
+  #pvWarning { color:#8a450e;font-size:13px; }
   .pv-layer { display:none; }
   .pv-roombar { display:none; }
   .pv-cad { position:absolute; inset:0; z-index:4; background:#fff; overflow:hidden; touch-action:none; cursor:grab; opacity:0; pointer-events:none; transition:opacity .35s; }
@@ -2423,6 +2427,16 @@ await (async function presentation() {
     <div class="pv-card pv-cadbar hide" id="pvCadBar">
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
+    <div class="pv-options">
+      <button class="pv-btn" id="pvOptions" aria-expanded="false" aria-controls="pvSettings">옵션</button>
+      <div id="pvSettings" hidden>
+        <label>품질 <select id="pvQuality"><option value="0">최상 · LOD0 (느려질 수 있음)</option><option value="auto" selected>상 · 자동</option><option value="1">중 · LOD1</option><option value="2">하 · LOD2</option></select></label>
+        <p id="pvWarning" hidden role="status">최상은 먼 가구도 원본으로 그려요. 큰 도면은 느려질 수 있어요.</p>
+        <label><input type="checkbox" id="pvBloom"> 빛 번짐</label>
+        <label>조명 밝기 <output id="pvBrightnessValue">75%</output><input id="pvBrightness" type="range" min="25" max="150" value="75" step="5"></label>
+        <label><input type="checkbox" id="pvFast" checked> 이동 중 해상도 낮추기</label>
+      </div>
+    </div>
     <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
     <div class="pv-card pv-dock" id="pvDock"></div>
     <aside class="pv-card pv-info" id="pvInfo" aria-label="선택한 가구">
@@ -2823,6 +2837,35 @@ await (async function presentation() {
   }
   addEventListener('resize', placeLabels);
 
+  const settings = el('pvSettings'), options = el('pvOptions'), quality = el('pvQuality');
+  const toggleSettings = open => {
+    settings.hidden = !open;
+    options.setAttribute('aria-expanded', String(open));
+  };
+  options.onclick = () => toggleSettings(settings.hidden);
+  quality.disabled = !LODS;
+  quality.value = LOD_PIN === null ? 'auto' : String(LOD_PIN);
+  const warn = () => { el('pvWarning').hidden = quality.value !== '0'; };
+  warn();
+  quality.onchange = () => {
+    LOD_PIN = quality.value === 'auto' ? null : Number(quality.value);
+    warn();
+    requestRender();
+  };
+  el('pvBloom').checked = bloom.enabled;
+  el('pvBloom').onchange = e => {
+    $('useBloom').checked = bloom.enabled = e.target.checked;
+    requestRender();
+  };
+  el('pvBrightness').oninput = e => {
+    viewPass.uniforms.uBrightness.value = Number(e.target.value) / 100;
+    el('pvBrightnessValue').value = e.target.value + '%';
+    requestRender();
+  };
+  el('pvFast').onchange = e => {
+    motionRes = e.target.checked ? (LOW ? 0.75 : 0.6) : 1;
+    requestRender();
+  };
   const dock = el('pvDock');
   const chip = (label, onclick, data, ico) => {
     const b = document.createElement('button'); b.className = 'pv-chip'; const [lg, sh] = [].concat(label); b.innerHTML = `${ico || ''}<span class="lg">${lg}</span><span class="sh">${sh || lg}</span>`; b.setAttribute('aria-label', lg); b.onclick = onclick;
@@ -3272,7 +3315,8 @@ await (async function presentation() {
   };
   addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      if (el('pvScrim').classList.contains('show')) closeShare();
+      if (!settings.hidden) { toggleSettings(false); options.focus(); }
+      else if (el('pvScrim').classList.contains('show')) closeShare();
       else if (el('pvQuoteScrim').classList.contains('show')) closeQuote();
       else if (el('pvSide').classList.contains('open')) closeDrawer();
       else if (selected) clearSel();
@@ -3310,9 +3354,9 @@ void afterPaint().then(async () => {
   requestRender();
   if (!LOW) void prefetchLods();                    // phones keep loading a level when it is needed (memory)
   await textures;
+  await prepareReflections();
   const rest = READY_HOLD_MS - (performance.now() - tReady);
   setTimeout(showViewer, Math.max(0, rest));
-  await prepareReflections();
 }).catch(error => { showViewer(); showErr('반사 준비 오류: ' + error.message); });
 </script>
 </body>

@@ -282,24 +282,43 @@ def sample(co, limit=4000):
     return co if len(co) <= limit else co[np.linspace(0, len(co) - 1, limit).astype(int)]
 
 
-def surface_points(co, tri, cell):
-    """Points covering every triangle at least every half cell (vertices, centroids, barycentric grids)."""
-    p = co[tri]
-    e = np.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 1], p[:, 0] - p[:, 2]], 1)[:, :, :2]
-    n = np.clip(np.ceil(np.linalg.norm(e, axis=2).max(1) / (cell * 0.5)), 1, 48).astype(int)
-    out = [co]
-    for k in np.unique(n):
-        t = p[n == k]
-        if k == 1:
-            out.append(t.mean(1))
-            continue
-        i, j = np.meshgrid(np.arange(k + 1), np.arange(k + 1))
-        m = (i + j) <= k
-        w = np.stack([i[m], j[m], k - i[m] - j[m]], 1) / k
-        step = max(1, 2_000_000 // len(w))
-        for s in range(0, len(t), step):
-            out.append(np.einsum('qa,kab->kqb', w, t[s:s + step]).reshape(-1, 3))
-    return np.concatenate(out)
+def surface_grid(co, tri, cell, ox, oy, nx, ny):
+    """Scan triangle spans at cell centres, keeping the nearest surface depth."""
+    H = np.full((ny, nx), -np.inf)
+    if not len(tri):
+        return H
+    # Bound temporary arrays even for very large products.
+    for start in range(0, len(tri), 8192):
+        p = co[tri[start:start + 8192]]
+        q = np.roll(p, -1, axis=1)
+        bottom, top = p[:, :, 1].min(1), p[:, :, 1].max(1)
+        for row in range(max(0, math.ceil((bottom.min() - oy) / cell - .5)),
+                         min(ny, math.ceil((top.max() - oy) / cell - .5))):
+            y = oy + (row + .5) * cell
+            active = (bottom <= y) & (y < top)
+            if not active.any():
+                continue
+            u, v = p[active], q[active]
+            hit = (u[:, :, 1] > y) != (v[:, :, 1] > y)
+            t = np.divide(y - u[:, :, 1], v[:, :, 1] - u[:, :, 1],
+                          out=np.zeros_like(u[:, :, 1]), where=hit)
+            x = u[:, :, 0] + t * (v[:, :, 0] - u[:, :, 0])
+            z = u[:, :, 2] + t * (v[:, :, 2] - u[:, :, 2])
+            i = np.arange(len(u))
+            left = np.where(hit, x, np.inf).argmin(1)
+            right = np.where(hit, x, -np.inf).argmax(1)
+            lo, hi = x[i, left], x[i, right]
+            first = np.ceil((lo - ox) / cell - .5).astype(int)
+            last = np.floor((hi - ox) / cell - .5).astype(int)
+            slope = np.divide(z[i, right] - z[i, left], hi - lo,
+                              out=np.zeros_like(lo), where=hi > lo)
+            for offset in range(max(0, int((last - first).max()) + 1)):
+                col = first + offset
+                mask = col <= last
+                c = col[mask]
+                depth = z[i[mask], left[mask]] + (ox + (c + .5) * cell - lo[mask]) * slope[mask]
+                np.maximum.at(H[row], c, depth)
+    return H
 
 
 def simplify(line, tol, closed=False):
@@ -325,15 +344,6 @@ def simplify(line, tol, closed=False):
             stack += [(s, s + 1 + k), (s + 1 + k, e)]
     q = p[keep]
     return (q[:-1] if closed else q).tolist()
-
-
-def spread(a, f):
-    """3 x 3 neighbourhood reduce (the grid has an empty border, so the wrap of np.roll is harmless)."""
-    r = a.copy()
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            r = f(r, np.roll(np.roll(a, dy, 0), dx, 1))
-    return r
 
 
 def trace_loops(occ):
@@ -375,19 +385,11 @@ def trace_loops(occ):
 def make_block(co, tri):
     lo, hi = co.min(0), co.max(0)
     size = hi - lo
-    cell = max(float(max(size[0], size[1])) / 110, 5.0)       # ≈ 110 cells on the long side
+    cell = max(float(max(size[0], size[1])) / 220, 2.5)       # ≈ 220 cells on the long side
     nx, ny = int(size[0] // cell) + 3, int(size[1] // cell) + 3
     ox, oy = lo[0] - cell, lo[1] - cell
-    pts = surface_points(co, tri, cell) if len(tri) else co
-    idx = ((pts[:, 1] - oy) // cell).astype(np.int64) * nx + ((pts[:, 0] - ox) // cell).astype(np.int64)
-    H = np.full(ny * nx, -np.inf)
-    np.maximum.at(H, idx, pts[:, 2])
-    H = H.reshape(ny, nx)
+    H = surface_grid(co, tri, cell, ox, oy, nx, ny)
     occ = np.isfinite(H)
-    closed = ~spread(~spread(occ, np.logical_or), np.logical_or)     # fill one-cell pinholes of the sampling
-    near = spread(H, np.maximum)
-    H = np.where(closed & ~occ, near, H)
-    occ = closed
     Hz = np.where(occ, H, 0.0)
     inner = []
     # height steps on the cell borders: between columns (vertical segments) and between rows (horizontal segments)
@@ -402,9 +404,9 @@ def make_block(co, tri):
                 y = oy + (i0 + 1) * cell
                 inner.append([(ox + j0 * cell, y), (ox + (j0 + 1) * cell, y)])
     loops = [[(ox + x * cell, oy + y * cell) for x, y in l] for l in trace_loops(occ)]
-    loops = [q for q in (simplify(l, cell * 0.75, True) for l in loops) if len(q) >= 3 and area_mm2(q) > cell * cell * 4]
+    loops = [q for q in (simplify(l, cell * 1.15, True) for l in loops) if len(q) >= 3 and area_mm2(q) > cell * cell * 4]
     i_loops, i_lines = chain(inner)
-    lines = [simplify(l + l[:1], cell * 0.75) for l in i_loops] + [simplify(l, cell * 0.75) for l in i_lines]
+    lines = [simplify(l + l[:1], cell * 1.15) for l in i_loops] + [simplify(l, cell * 1.15) for l in i_lines]
     lines = [q for q in lines if sum(math.dist(q[k - 1], q[k]) for k in range(1, len(q))) > cell * 3]
     return {'loops': loops, 'lines': lines, 'w': float(size[0]), 'd': float(size[1]), 'zmin': float(lo[2]), 'zmax': float(hi[2]),
             'hull': hull([tuple(p) for p in np.round(sample(co)[:, :2], 1).tolist()])}
@@ -445,7 +447,13 @@ def place(cls, name, M, key, local_geometry):
         co, tri = local_geometry()
         if not len(co):
             return
-        blocks_by_key[key] = make_block(to_block(co, M, rz), tri)
+        coords = to_block(co, M, rz)
+        blk = blocks_by_key[key] = make_block(coords, tri)
+        if cls not in OPENING:
+            blk['views'] = []
+            for axis, depth, sign in ((0, 1, 1), (1, 0, 1)):
+                view = make_block(np.column_stack((coords[:, axis], -coords[:, 2], sign * coords[:, depth])), tri)
+                blk['views'].append(view)
         blocks_by_key[key]['id'] = f'b{len(blocks_by_key)}'
     blk = blocks_by_key[key]
     if blk['zmin'] / MM + M[2, 3] - z0 > CEILING_ITEM_M * 1000 / MM:
@@ -550,13 +558,14 @@ for inst in bpy.context.scene.objects:
 furn = sorted((sh for sh in shapes if sh['kind'] == 'furniture'), key=lambda sh: sh['top'])
 kinds = {}
 for sh in furn:
-    k = kinds.setdefault(sh['name'].strip() or '가구', {'count': 0, 'w': sh['block']['w'], 'd': sh['block']['d']})
+    key = (sh['name'].strip() or '가구', sh['block']['id'])
+    k = kinds.setdefault(key, {'count': 0, **sh['block']})
     k['count'] += 1
 order = sorted(kinds, key=lambda n: (-kinds[n]['count'], -kinds[n]['w'] * kinds[n]['d']))
 for i, n in enumerate(order, 1):
     kinds[n]['num'] = i
 for sh in furn:
-    sh['num'] = kinds[sh['name'].strip() or '가구']['num']
+    sh['num'] = kinds[(sh['name'].strip() or '가구', sh['block']['id'])]['num']
 
 # ---------------------------------------------------------------- extents and SVG
 allpts = [p for l in walls + loops + c_loops for p in l] + [p for l in open_lines + c_lines for p in l] + [p for r in rooms for p in r['poly']]
@@ -568,10 +577,10 @@ pad = unit * 9.5                       # room for three dimension strings on eve
 fs, sw = unit * 1.3, unit * 0.08
 # furniture list to the right of the plan: number, name, count, size
 lfs = fs * 0.62
-row = lfs * 2.5
+row = lfs * 7.5
 per_col = max(1, int(H // row))
 cols_n = math.ceil(len(order) / per_col) if order else 0
-col_w = lfs * 21
+col_w = lfs * 28
 legend_w = (unit + cols_n * col_w) if cols_n else 0
 vb = (x0 - pad, y0 - pad, W + 2 * pad + legend_w, H + 2 * pad + unit * 4)
 
@@ -876,7 +885,7 @@ out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
 if order:
     lx0 = x1 + pad + unit
     out.append(f'<g id="furniture-list" font-size="{lfs:.0f}" fill="#1b1d22">'
-               f'<text x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록</text>')
+               f'<text x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록 · 수량 · 폭 × 깊이 × 높이</text>')
     for i, n in enumerate(order):
         k = kinds[n]
         x = lx0 + (i // per_col) * col_w
@@ -885,9 +894,22 @@ if order:
                    f'<text x="{x + lfs * 0.8:.0f}" y="{y:.0f}" fill="#fff" font-size="{lfs * 0.85:.0f}" font-weight="700" '
                    f'text-anchor="middle" dominant-baseline="central">{k["num"]}</text>'
                    f'<text x="{x + lfs * 2.1:.0f}" y="{y:.0f}" dominant-baseline="central" font-weight="500">'
-                   f'{html.escape(short(n, 12))} <tspan fill="#6b7079">× {k["count"]}</tspan></text>'
+                   f'{html.escape(short(n[0], 20))} <tspan fill="#6b7079">× {k["count"]}</tspan></text>'
                    f'<text x="{x + lfs * 2.1:.0f}" y="{y + lfs * 1.05:.0f}" font-size="{lfs * 0.75:.0f}" fill="#6b7079" '
-                   f'dominant-baseline="central">{fmt(k["w"])} × {fmt(k["d"])} mm</text>')
+                   f'dominant-baseline="central">{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm</text>')
+        for j, (label, view) in enumerate(zip(('정면', '측면'), k['views'])):
+            points = [pt for loop in view['loops'] for pt in loop]
+            if not points:
+                continue
+            vx, vy = np.min(points, axis=0)
+            vw, vh = np.ptp(points, axis=0)
+            margin = max(vw, vh) * .04 + 1
+            sx = x + lfs * (2 + 12 * j)
+            out.append(f'<text x="{sx:.1f}" y="{y + lfs * 2.5:.1f}" font-size="{lfs * .75:.1f}">{label}</text>'
+                       f'<svg x="{sx:.1f}" y="{y + lfs * 3:.1f}" width="{lfs * 10:.1f}" height="{lfs * 3:.1f}" '
+                       f'viewBox="{vx-margin} {vy-margin} {vw+2*margin} {vh+2*margin}" preserveAspectRatio="xMinYMid meet">'
+                       f'<path fill="none" stroke="#4b5160" stroke-linejoin="round" stroke-width="{margin * .3}" '
+                       f'd="{" ".join(path(l) for l in view["loops"])} {" ".join(path(l, False) for l in view["lines"])}"/></svg>')
     out.append('</g>')
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
