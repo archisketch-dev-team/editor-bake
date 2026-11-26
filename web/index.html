@@ -962,6 +962,37 @@ if (lodState.ready) {
   refreshLodMaterials();
 }
 const furnByName = new Map((manifest.furniture_high?.meshes || []).map(m => [m.name, m]));
+// A loaded LOD level's cells are uploaded to the GPU (buffers, shader) a few at a time while the camera rests, into a
+// 1 x 1 target. Before, they were uploaded on the first frame that showed them: after a flight up to 160 cells at once,
+// which froze the office demo for about a second (2026-11-26).
+const warmQueue = [];
+const warmTarget = new THREE.WebGLRenderTarget(1, 1);
+const WARM_TRIS = LOW ? 80000 : 250000;
+let warmTimer = 0;
+function scheduleWarm() {
+  if (!warmTimer && warmQueue.length) warmTimer = setTimeout(warmStep, 40);
+}
+function warmStep() {
+  warmTimer = 0;
+  if (!warmQueue.length) return;
+  if (cameraMoving || !viewerReady) { scheduleWarm(); return; }
+  const target = renderer.getRenderTarget(), auto = renderer.autoClear;
+  renderer.setRenderTarget(warmTarget);
+  renderer.autoClear = false;
+  let tris = 0;
+  while (warmQueue.length && tris < WARM_TRIS) {
+    const o = warmQueue.shift();
+    if (!o.parent || o.visible) continue;          // dropped, or already on screen (uploaded by the normal frame)
+    // rendered as its own root: keep the world matrix from its parents (render() would reset it to the local one)
+    const autoWorld = o.matrixWorldAutoUpdate;
+    o.visible = true; o.frustumCulled = false; o.matrixWorldAutoUpdate = false;
+    try { renderer.render(o, camera); } finally { o.visible = false; o.frustumCulled = true; o.matrixWorldAutoUpdate = autoWorld; }
+    tris += o.geometry.index ? o.geometry.index.count / 3 : 0;
+  }
+  renderer.autoClear = auto;
+  renderer.setRenderTarget(target);
+  scheduleWarm();
+}
 async function loadLod(level) {
   lodRequested[level] = true;
   loadingLod = true;
@@ -995,6 +1026,8 @@ async function loadLod(level) {
     for (const o of drop) { o.parent.remove(o); o.geometry.dispose(); }
     fh.root.add(root);
     root.updateMatrixWorld(true);
+    root.traverse(o => { if (o.isMesh) warmQueue.push(o); });
+    scheduleWarm();
   } catch (error) {
     console.warn('LOD' + level + ' load failed; keeping the available geometry', error);
   } finally {
