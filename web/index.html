@@ -755,24 +755,31 @@ function highMaterial(info) {
   // Opaque only: metal 1 / rough 0 WITH alpha is the engine's glass (shower booth 'G',
   // alpha 0.1), which must stay see-through, not turn into a mirror.
   m.userData.mirror = h.metal > 0.9 && h.rough < 0.1 && !h.blend && h.alpha >= 0.9;
-  if (h.rome && !h.blend) romeChecks.push(new Promise(res => {
-    // mirrors keep metal / roughness in the ROME texture (G rough, B metal), not in constants
-    const img = new Image();
-    img.onload = () => {
-      const cv = document.createElement('canvas'); cv.width = cv.height = 16;
-      const g = cv.getContext('2d'); g.drawImage(img, 0, 0, 16, 16);
-      const d = g.getImageData(0, 0, 16, 16).data; let rs = 0, ms = 0;
-      for (let i = 0; i < d.length; i += 4) { rs += d[i + 1]; ms += d[i + 2]; }
-      const n = d.length / 4;
-      if (ms / n > 0.85 * 255 && rs / n < 0.12 * 255) m.userData.mirror = true;
-      res();
-    };
-    img.onerror = () => res();
-    img.src = (KTX && DELIV.kinds[h.rome]) ? h.rome.replace(/\.[^./]+$/, '_p.png') : h.rome;   // average only: the preview is enough
-  }));
+  if (h.rome && !h.blend) romeChecks.push(isMirrorRome(h.rome).then(yes => { if (yes) m.userData.mirror = true; }));
   return track(m);
 }
 const romeChecks = [];
+// Mirrors keep metal / roughness in the ROME texture (G rough, B metal), not in constants. One check per texture:
+// every LOD cell and instance bucket makes its own material, and each used to load and scale the image again on the
+// main thread (110-130 ms 'onload' frames while flying to a piece in the office demo, 2026-11-26). The image is
+// decoded and shrunk off the main thread (createImageBitmap) and the answer is shared.
+const romeMirror = new Map();
+function isMirrorRome(path) {
+  if (!romeMirror.has(path)) romeMirror.set(path, (async () => {
+    try {
+      const src = (KTX && DELIV.kinds[path]) ? path.replace(/\.[^./]+$/, '_p.png') : path;   // average only: the preview is enough
+      const blob = await (await fetch(src)).blob();
+      const bmp = await createImageBitmap(blob, { resizeWidth: 16, resizeHeight: 16, resizeQuality: 'low' });
+      const cv = new OffscreenCanvas(16, 16), g = cv.getContext('2d', { willReadFrequently: true });
+      g.drawImage(bmp, 0, 0); bmp.close();
+      const d = g.getImageData(0, 0, 16, 16).data; let rs = 0, ms = 0;
+      for (let i = 0; i < d.length; i += 4) { rs += d[i + 1]; ms += d[i + 2]; }
+      const n = d.length / 4;
+      return ms / n > 0.85 * 255 && rs / n < 0.12 * 255;
+    } catch (e) { return false; }
+  })());
+  return romeMirror.get(path);
+}
 
 const $ = id => document.getElementById(id);
 // named: the model is already cut into cells by pipeline/furn_lod.py (node <mesh>__c<x>_<y>_<z>); each node is
@@ -1950,6 +1957,9 @@ function autoClip() {
     camera.far = far; camera.near = near; camera.updateProjectionMatrix();
   }
 }
+// ?perf=1: per-frame timings in window.__perf (cull / render incl. GPU via gl.finish, draw calls, shader programs)
+const PERF_LOG = qs.get('perf') === '1' ? (window.__perf = []) : null;
+const gl = renderer.getContext();
 function renderFrame() {
   renderRequest = 0;
   const changed = controls.update();
@@ -1961,9 +1971,12 @@ function renderFrame() {
   if (!changed && captureOnRest) { captureOnRest = false; controlsAtRest(); }
   autoClip();
   frame++;
+  const tA = performance.now();
   cullFar();
+  const tB = performance.now();
   renderer.info.reset();
   renderView();
+  if (PERF_LOG) { gl.finish(); PERF_LOG.push({ t: tA, cull: tB - tA, render: performance.now() - tB, moving: cameraMoving, bloom: !cameraMoving && bloom.enabled && bloom.strength > 0, calls: renderer.info.render.calls, progs: renderer.info.programs.length }); }
   // the first still frame after a move: glow, full resolution and the finer LODs again
   if (cameraMoving) { clearTimeout(bloomTimer); bloomTimer = setTimeout(requestRender, 260); }
   else if (lodPending) requestRender();          // still refining LODs a few cells a frame
