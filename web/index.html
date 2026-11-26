@@ -1003,6 +1003,12 @@ function updateLods(k) {
   lodCount.fill(0);
   let requestLevel = 2;
   const lod1Rule = LOD_RULE.lod1_below, lod2Rule = LOD_RULE.lod2_below;
+  // While moving only LOD_STEP_BUDGET cells / super cells get finer per frame (spread over the flight instead of all
+  // popping in on the first still frame); standing still there is no limit.
+  let upgrades = 0;
+  const budget = cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL;
+  lodPending = false;
+  const hold = (want, cur) => { if (want >= cur) return want; if (upgrades >= budget) { lodPending = true; return cur; } upgrades++; return want; };
   // merged far super cells first: far mesh, or its members at LOD1 / LOD0 once that level is loaded.
   // No small-size culling here: a far mesh holds a whole super cell, so nothing vanishes when zoomed out.
   for (const fg of farGroups.values()) {
@@ -1021,7 +1027,7 @@ function updateLods(k) {
       want = canonLod[want];
       if (want < 2 && !lodRequested[want]) requestLevel = Math.min(requestLevel, want);
     }
-    if (cameraMoving && want < fg.level) want = fg.level;     // finer only once the camera stops
+    want = hold(want, fg.level);
     fg.level = want;
     const level = want === 2 ? 2 : fg.has[want] ? want : want === 0 && fg.has[1] ? 1 : 2;
     fg.far.visible = level === 2;
@@ -1052,7 +1058,7 @@ function updateLods(k) {
       want = canonLod[want];
       if (!lodRequested[want]) requestLevel = Math.min(requestLevel, want);
     }
-    if (cameraMoving && want < group.level) want = group.level;
+    want = hold(want, group.level);
     // Keep a coarse mesh available to reflection cameras; Three.js culls it for the main view.
     group.level = want;
     const level = group[want] ? want : group[1] && want === 0 ? 1 : 2;
@@ -1061,7 +1067,7 @@ function updateLods(k) {
     }
     if (inView && !tiny) lodCount[level]++;
   }
-  if (canLoadLods && !loadingLod && requestLevel < 2 && !cameraMoving) void loadLod(requestLevel);
+  if (canLoadLods && !loadingLod && requestLevel < 2) void loadLod(requestLevel);
 }
 // ---- instanced products (pipeline/furn_inst.py): one shared geometry per product and LOD level, per placement a
 // matrix and its lightmap block (lm = su, sv, ou, ov). Placements are drawn by InstancedMesh buckets of
@@ -1186,7 +1192,7 @@ function updateInst(k) {
   const rule = LOD_RULE || { lod1_below: 0.3, lod2_below: 0.1 }, hyst = 1 + (LODS ? LODS.rules.hysteresis : 0.1);
   const avail = l => !!(instGeo[l] && instGeo[l].size);
   for (const b of instState.buckets.values()) b.n = 0;
-  let need = 3;
+  let need = 3, instUpgrades = 0;
   instState.drawn = 0;
   instState.groups.forEach((G, gi) => {
     for (const it of G.items) {
@@ -1200,7 +1206,7 @@ function updateInst(k) {
         const l1 = rule.lod1_below * (it.level === 0 ? 1 : hyst), l2 = rule.lod2_below * (it.level === 2 ? hyst : 1);
         want = share < l2 ? 2 : share < l1 ? 1 : 0;
       }
-      if (cameraMoving && want < it.level) want = it.level;
+      if (want < it.level && instUpgrades++ >= (cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL)) { want = it.level; lodPending = true; }
       it.level = want;
       if (!avail(want) && INST_FILES[want]) need = Math.min(need, want);
       const level = [want, want + 1, want + 2, want - 1, want - 2].find(l => l >= 0 && l <= 2 && avail(l));
@@ -1218,7 +1224,7 @@ function updateInst(k) {
     im.geometry.attributes.lmso.needsUpdate = true;
     im.boundingSphere = null; im.boundingBox = null;   // raycasts (furniture picking) recompute them
   }
-  if (canLoadLods && need < 3 && !cameraMoving) void loadInstLevel(need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
+  if (canLoadLods && need < 3) void loadInstLevel(need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
 }
 if (INST) await loadInstLevel(LODS && LODS.inst ? 2 : 0);     // coarsest first, finer levels on demand
 // high: the original (not decimated) meshes with their uploaded materials, loaded on demand.
@@ -1371,7 +1377,22 @@ let cameraMoving = false, bloomSkipped = false, lastMoveAt = 0, bloomTimer = 0, 
 // While moving the canvas also renders at MOTION_RES of its pixel ratio and no LOD gets finer (no file load, no first
 // GPU upload of a finer cell mid-flight); the first still frame goes back to full resolution and the right LODs.
 // Room clicks stuttered while flying over the office (2026-11-26). The slow tour turn keeps full quality.
-const BASE_PR = renderer.getPixelRatio(), MOTION_RES = LOW ? 0.75 : 0.6;
+const BASE_PR = renderer.getPixelRatio(), MOTION_RES = 0.75;
+// finer LOD steps allowed per frame while moving (cells, super cells / instanced placements)
+// Finer LOD steps per frame. Moving fast: none. In the slow end of a flight (flyEnding) and standing still: a few per
+// frame, so the detail fills in over a few frames instead of all at once (the switch read as a quality jump, 2026-11-26).
+// A budget spent while still asks for one more frame until every cell has its level.
+const LOD_STEP_END = LOW ? 12 : 24, LOD_STEP_STILL = LOW ? 60 : 160;
+let flyEnding = false, lodPending = false;
+// A flight (room click, tour) knows where it ends: load the finer LOD files as it starts, so they are there on arrival.
+async function prefetchLods() {
+  if (!canLoadLods) return;
+  for (const l of [1, 0]) {
+    const c = LODS ? canonLod[l] : 2;
+    if (c < 2 && !lodRequested[c] && !loadingLod) await loadLod(c);
+  }
+  for (const l of [1, 0]) await loadInstLevel(l);
+}
 let resScale = 1;
 function applyMotionRes(moving) {
   const want = moving ? MOTION_RES : 1;
@@ -1933,7 +1954,7 @@ function renderFrame() {
   const nowMs = performance.now();
   if (changed || controlsDragging) lastMoveAt = nowMs;
   cameraMoving = nowMs - lastMoveAt < 250 && !dwellActive;
-  applyMotionRes(cameraMoving);
+  applyMotionRes(cameraMoving && !flyEnding);
   if (!changed && captureOnRest) { captureOnRest = false; controlsAtRest(); }
   autoClip();
   frame++;
@@ -1942,6 +1963,7 @@ function renderFrame() {
   renderView();
   // the first still frame after a move: glow, full resolution and the finer LODs again
   if (cameraMoving) { clearTimeout(bloomTimer); bloomTimer = setTimeout(requestRender, 260); }
+  else if (lodPending) requestRender();          // still refining LODs a few cells a frame
   if (frame === 1) performance.mark('viewer-first-frame');
   const now = performance.now();
   const dt = now - lastT;
@@ -2421,6 +2443,7 @@ await (async function presentation() {
   function tick(now) {
     raf = 0;
     dwellActive = !fly && touring && !!tour.dwell;
+    flyEnding = !!fly && (now - fly.t0) / fly.ms > 0.6;   // ease-out: the camera is slow from here on
     if (fly) {
       lastMoveAt = now;
       const t = Math.min(1, (now - fly.t0) / fly.ms), k = ease(t);
@@ -2432,7 +2455,7 @@ await (async function presentation() {
       if (fly.f1 != null) { camera.fov = THREE.MathUtils.lerp(fly.f0, fly.f1, k); camera.updateProjectionMatrix(); }
       placeLabels();
       if (touring && fly.tour) tourProgress(0.25 * t);
-      if (t >= 1) { const done = fly.done; fly = null; controls.enabled = true; done && done(); }
+      if (t >= 1) { const done = fly.done; fly = null; flyEnding = false; controls.enabled = true; done && done(); }
     } else if (touring && tour.dwell) {
       const d = tour.dwell, t = Math.min(1, (now - d.t0) / d.ms), k = easeSine(t);
       camera.position.copy(d.target).add(d.off.clone().applyAxisAngle(UP, d.turn * k).multiplyScalar(1 - d.push * k));
@@ -2468,6 +2491,7 @@ await (async function presentation() {
     }
     if (REDUCED) ms = Math.min(ms, 700);
     fly = { p0, t0v: controls.target.clone(), p1, t1, c, ms, t0: performance.now(), done, f0: camera.fov, f1: fov, tour: !!opts.tour };
+    void prefetchLods();
     run();
   }
   const tourBar = el('pvTourBar');
@@ -2491,7 +2515,7 @@ await (async function presentation() {
     }
   }
   // the user takes over: stop the automatic motion (the button turns it back on)
-  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; controls.enabled = true; });
+  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; flyEnding = false; controls.enabled = true; });
   renderer.domElement.addEventListener('wheel', () => { if (touring) setTour(false); }, { passive: true });
   tourBtns.forEach(b => { b.onclick = () => { setTour(!touring); closeDrawer(); }; });
 
