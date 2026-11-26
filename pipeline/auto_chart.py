@@ -11,6 +11,7 @@ each chart is unwrapped as ONE island (conformal / LSCM), island scales are aver
 (same texel density), then UVPackmaster packs them into 0-1 with a pixel margin.
 """
 import math
+import os
 from collections import deque
 
 import addon_utils
@@ -86,12 +87,116 @@ def unwrap(obj, uv_name, tex_px, margin_px=2):
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.unwrap(method='CONFORMAL', fill_holes=True, correct_aspect=True, margin=0.0)
+    packed = _pack_edit(obj, uv_name, tex_px, margin_px)
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.mesh.mark_seam(clear=True)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return {'charts': int(count), 'packer': packed}
+
+
+def repack(obj, uv_name, tex_px, margin_px=2):
+    """Re-pack the islands already in layer uv_name (e.g. a copy of the render UV) so they fill 0-1.
+
+    The render UV of uploaded models is the modeller's own layout, kept as is by the PBR bake when it is
+    valid (render-package-fast modeling/bake/pbr.py), so it often uses only 24-55% of the square. A lightmap
+    needs the whole square: same island shapes, scales averaged, UVPackmaster pack with a pixel margin.
+    """
+    bpy.ops.object.select_all(action='DESELECT')
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    obj.data.uv_layers.active = obj.data.uv_layers[uv_name]
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    packed = _pack_edit(obj, uv_name, tex_px, margin_px)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return {'packer': packed}
+
+
+def inside_unit_object(obj, uv_name, tol=1e-3):
+    """True when every UV of layer uv_name lies in [0, 1] (object mode)."""
+    uv = np.empty(len(obj.data.loops) * 2, np.float32)
+    obj.data.uv_layers[uv_name].data.foreach_get('uv', uv)
+    return not uv.size or (uv.min() >= -tol and uv.max() <= 1 + tol)
+
+
+def uv_fill(me, uv_name):
+    """Share of the 0-1 square covered by the triangles of layer uv_name (overlaps counted twice)."""
+    me.calc_loop_triangles()
+    n = len(me.loop_triangles)
+    if not n:
+        return 0.0
+    t = np.empty(n * 3, np.int64)
+    me.loop_triangles.foreach_get('loops', t)
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers[uv_name].data.foreach_get('uv', uv)
+    uv = uv.reshape(-1, 2)[t].reshape(n, 3, 2)
+    return float(0.5 * np.abs((uv[:, 1, 0] - uv[:, 0, 0]) * (uv[:, 2, 1] - uv[:, 0, 1])
+                              - (uv[:, 2, 0] - uv[:, 0, 0]) * (uv[:, 1, 1] - uv[:, 0, 1])).sum())
+
+
+def render_uv_check(obj, uv_name):
+    """(clean, out_of_range_loops, overlap_faces) of layer uv_name. Object mode in, object mode out.
+
+    clean = every coordinate inside 0-1 and no UV faces overlapping (bpy select_overlap).
+    Tiling UVs (SKP-style, coordinates past 1) or stacked/mirrored islands are not clean.
+    """
+    me = obj.data
+    src = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers[uv_name].data.foreach_get('uv', src)
+    s = src.reshape(-1, 2)
+    oob = int(((s < -1e-4) | (s > 1 + 1e-4)).any(1).sum())
+    if oob:
+        return False, oob, None
+    bpy.ops.object.select_all(action='DESELECT')
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    me.uv_layers.active = me.uv_layers[uv_name]
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.context.scene.tool_settings.use_uv_select_sync = False
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.select_all(action='DESELECT')
+    bpy.ops.uv.select_overlap()
+    bpy.ops.object.mode_set(mode='OBJECT')
+    # Blender 5.x keeps the UV selection in the '.uv_select_face' face attribute.
+    att = me.attributes.get('.uv_select_face')
+    if att is None:
+        overlap = 0
+    else:
+        sel = np.zeros(len(me.polygons), bool)
+        att.data.foreach_get('value', sel)
+        overlap = int(sel.sum())
+    return overlap == 0, 0, overlap
+
+
+def _enable_uvpm():
+    """Make UVPackmaster usable in this Blender, also after --factory-startup / read_factory_settings.
+
+    Those reset the preferences: the add-on is no longer registered (get_main_props raised KeyError
+    'uvpackmaster4') and the engine path is gone, so product_uv2.py always fell back to Blender's pack.
+    Same steps as render-package-fast modeling/bake/uvs.py. Engine: UVPACKMASTER_ENGINE_PATH, else
+    /opt/uvpackmaster4 (bake image), else the one already in the preferences.
+    """
+    if 'uvpackmaster4' not in bpy.context.preferences.addons \
+            and addon_utils.enable('uvpackmaster4', default_set=True) is None:
+        raise RuntimeError('UVPackmaster 4 add-on is unavailable')
+    from uvpackmaster4.app_iface import get_prefs
+    prefs = get_prefs()
+    engine = os.environ.get('UVPACKMASTER_ENGINE_PATH') or ('/opt/uvpackmaster4' if os.path.isdir('/opt/uvpackmaster4') else '')
+    if engine and (not prefs.engine_initialized or prefs.engine_path != engine):
+        from uvpackmaster4.register_utils import register_engine
+        register_engine(engine)
+    if not get_prefs().engine_initialized:
+        raise RuntimeError('UVPackmaster engine is not registered (set UVPACKMASTER_ENGINE_PATH)')
+
+
+def _pack_edit(obj, uv_name, tex_px, margin_px):
+    """Average island scales and pack all islands of the active layer into 0-1 (edit mode, all selected)."""
     bpy.context.scene.tool_settings.use_uv_select_sync = False
     bpy.ops.uv.select_all(action='SELECT')
     bpy.ops.uv.average_islands_scale()
     packed = 'uvpm'
     try:
-        addon_utils.enable('uvpackmaster4', default_set=False)
+        _enable_uvpm()
         from uvpackmaster4.app_iface import get_main_props
         main = get_main_props(bpy.context)
         main.rotation_enable = True
@@ -116,7 +221,4 @@ def unwrap(obj, uv_name, tex_px, margin_px=2):
         bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
                                 margin_method='FRACTION', margin=margin_px / max(64, tex_px))
         packed = 'blender (uvpm unpacked)'
-    bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.mesh.mark_seam(clear=True)
-    bpy.ops.object.mode_set(mode='OBJECT')
-    return {'charts': int(count), 'packer': packed}
+    return packed

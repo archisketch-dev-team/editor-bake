@@ -339,34 +339,8 @@ def _grow_small_islands(piece):
 
 
 def render_uv_check(piece, render_name):
-    """(clean, out_of_range_loops, overlap_faces) of the piece's own render UV.
-
-    clean = every coordinate inside 0-1 and no UV faces overlapping (bpy select_overlap).
-    Tiling UVs (SKP-style, coordinates past 1) or stacked/mirrored islands are not clean.
-    """
-    me = piece.data
-    src = np.empty(len(me.loops) * 2, np.float32)
-    me.uv_layers[render_name].data.foreach_get('uv', src)
-    s = src.reshape(-1, 2)
-    oob = int(((s < -1e-4) | (s > 1 + 1e-4)).any(1).sum())
-    if oob:
-        return False, oob, None
-    me.uv_layers.active = me.uv_layers[render_name]
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.context.scene.tool_settings.use_uv_select_sync = False
-    bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.uv.select_all(action='DESELECT')
-    bpy.ops.uv.select_overlap()
-    bpy.ops.object.mode_set(mode='OBJECT')
-    # Blender 5.x keeps the UV selection in the '.uv_select_face' face attribute.
-    att = me.attributes.get('.uv_select_face')
-    if att is None:
-        overlap = 0
-    else:
-        sel = np.zeros(len(me.polygons), bool)
-        att.data.foreach_get('value', sel)
-        overlap = int(sel.sum())
-    return overlap == 0, 0, overlap
+    """(clean, out_of_range_loops, overlap_faces) of the piece's own render UV (auto_chart.render_uv_check)."""
+    return auto_chart.render_uv_check(piece, render_name)
 
 
 # Bed check (bed_probe3.py, top-view ray grid on 3 beds): the black specks seen from above
@@ -451,7 +425,7 @@ if MODEL_CACHE and MODEL_CACHE_DIR is None:
     raise SystemExit('FURN_LM error: LM_MODEL_CACHE=1 needs LM_MODEL_CACHE_DIR')
 # mc4: UV2 no longer taken from the name-keyed .npy cache on a model-cache miss (mc3 entries
 # could hold such a UV2), so every mc3 entry is a miss.
-MODEL_CACHE_VER = 'mc6'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too)
+MODEL_CACHE_VER = 'mc7'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too, mc7: own UV re-packed)
 # UV2 checks at the model stage (moved from lm_repack.py): a reused UV that squeezes part of
 # the surface far below the model's own texel density (wardrobe doors: 1.2 m2 triangles on a
 # few texels) is re-unwrapped once here; the scene atlas never edits UV2 again.
@@ -618,6 +592,13 @@ def reveal(me):
         items.foreach_set('hide', np.zeros(len(items), bool))
 
 
+def _model_side(me):
+    """Expected lightmap side (texels) of one model: its surface at PX_PER_CM, at least MIN_TEXELS_PER_FACE per face."""
+    area_cm2 = sum(p.area for p in me.polygons) * UNIT_CM * UNIT_CM
+    need = len(me.polygons) * MIN_TEXELS_PER_FACE / (PX_PER_CM ** 2)
+    return min(TILE - 16, math.sqrt(max(area_cm2, need)) * PX_PER_CM)
+
+
 def lightmap_uv(piece, stored=None, force=False):
     """UV2 for one furniture piece in 0-1. Returns (fill, method, check).
 
@@ -670,17 +651,25 @@ def lightmap_uv(piece, stored=None, force=False):
             me.uv_layers.new(name=UV)
             me.uv_layers[UV].data.foreach_set('uv', buf)
             me.uv_layers.active = me.uv_layers[UV]
-            me.uv_layers[render_name].active_render = True
-            return _uv_fill(me, UV), 'own', check
+            # The render UV keeps the modeller's layout (24-55% of the square on uploaded models).
+            # Same islands, re-packed with UVPackmaster so the lightmap uses the whole square.
+            check['own_repack'] = auto_chart.repack(piece, UV, _model_side(me), margin_px=2)
+            fill = _uv_fill(me, UV)
+            check['own_repacked_fill'] = round(fill, 4)
+            if 0.05 < fill <= 1.0:
+                buf = np.empty(len(me.loops) * 2, np.float32)
+                me.uv_layers[UV].data.foreach_get('uv', buf)
+                me.uv_layers[UV].data.foreach_set('uv', np.clip(buf, 0, 1))
+                me.uv_layers[render_name].active_render = True
+                return fill, 'own', check
+            me.uv_layers.remove(me.uv_layers[UV])   # pack failed: unwrap a new UV2 below
     me.uv_layers.new(name=UV)
     me.uv_layers.active = me.uv_layers[UV]
     # Auto unwrap (auto_chart.py): charts grown over the surface, one LSCM island per
     # chart, scales averaged, UVPackmaster pack. Bed test: UV fill 0.0-0.12 with Smart UV
     # + Blender pack -> 0.49-0.73. Smart UV stays as the fallback.
     if AUTO_CHART:
-        area_cm2 = sum(p.area for p in me.polygons) * UNIT_CM * UNIT_CM
-        need = len(me.polygons) * MIN_TEXELS_PER_FACE / (PX_PER_CM ** 2)
-        side = min(TILE - 16, math.sqrt(max(area_cm2, need)) * PX_PER_CM)
+        side = _model_side(me)
         try:
             info = auto_chart.unwrap(piece, UV, side, margin_px=2)
             fill = _uv_fill(me, UV)
