@@ -2019,6 +2019,15 @@ await (async function presentation() {
   .pv-row svg { width:18px; height:18px; flex:none; }
   .pv-row span { flex:1; min-width:0; overflow-wrap:anywhere; }
   .pv-row em { font-style:normal; font-weight:500; font-size:12px; color:var(--sub); flex:none; }
+  .pv-rw { display:flex; align-items:center; gap:2px; min-width:0; }
+  .pv-rw > .pv-row { flex:1; min-width:0; }
+  .pv-exp { flex:none; width:32px; height:32px; display:grid; place-items:center; border:0; border-radius:8px; background:transparent;
+            color:var(--sub); cursor:pointer; }
+  .pv-exp:hover { background:#f6f5f8; color:var(--ink, #1b1920); }
+  .pv-exp svg { width:16px; height:16px; transition:transform .16s; }
+  .pv-exp[aria-expanded="true"] svg { transform:rotate(90deg); }
+  .pv-exp:focus-visible { outline:3px solid rgba(46,46,232,.32); outline-offset:2px; }
+  @media (pointer:coarse) { .pv-exp { width:40px; height:44px; } }
   .pv-sub { padding:4px 0 6px 12px; margin-left:18px; border-left:2px solid var(--line); display:flex; flex-direction:column; gap:2px; }
   .pv-sub h4 { margin:4px 8px 4px; font-size:12px; line-height:16px; font-weight:600; color:var(--sub); }
   .pv-piece { display:block; width:100%; text-align:left; border:0; background:transparent; border-radius:8px; padding:6px 8px; cursor:pointer;
@@ -2848,13 +2857,25 @@ await (async function presentation() {
     if (count) b.append(txt('em', '', count));
     b.onclick = fn; return b;
   }
+  // A room's furniture list opens only with its arrow button (or when a piece of it is selected), not on the room click.
+  const expanded = new Set();
   function renderSide() {
     const list = el('pvList'); list.replaceChildren();
     list.append(rowBtn(null, '전체 공간', '전체', !active && !selected, () => { show(null); closeDrawer(); }, '전체 모델 보기'));
     for (const r of rooms) {
       const on = active === r, ps = pieces.filter(s => s.room === r);
-      list.append(rowBtn(r, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); if (!ps.length) closeDrawer(); }, ROOM_KIND[roomIcon(r)]));
-      if (on && ps.length) {
+      const row = rowBtn(r, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); closeDrawer(); }, ROOM_KIND[roomIcon(r)]);
+      const open = ps.length > 0 && (expanded.has(r) || (selected && selected.room === r));
+      if (ps.length) {
+        const wrap = h('div', 'pv-rw');
+        const exp = h('button', 'pv-exp', '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+        exp.setAttribute('aria-expanded', open ? 'true' : 'false');
+        exp.setAttribute('aria-label', `${r.name} 집기 목록 ${open ? '접기' : '펼치기'}`);
+        exp.onclick = e => { e.stopPropagation(); if (open) { expanded.delete(r); if (selected && selected.room === r) clearSel(); } else expanded.add(r); renderSide(); };
+        wrap.append(row, exp);
+        list.append(wrap);
+      } else list.append(row);
+      if (open) {
         const sub = h('div', 'pv-sub'); sub.append(txt('h4', '', `집기 보기 · ${ps.length}개`));
         for (const s of ps) {
           const b = h('button', 'pv-piece' + (selected === s ? ' on' : ''));
