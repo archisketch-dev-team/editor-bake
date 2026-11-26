@@ -441,9 +441,10 @@ def xf_apply(xf, pts):
 
 
 blocks_by_key, shapes = {}, []
+block_geometry = {}
 
 
-def place(cls, name, M, key, local_geometry):
+def place(cls, name, placement, M, key, local_geometry):
     rz, shape, xf = frame(M)
     key = (key, shape)
     if key not in blocks_by_key:
@@ -457,7 +458,9 @@ def place(cls, name, M, key, local_geometry):
             for axis, depth, sign in ((0, 1, 1), (1, 0, 1)):
                 view = make_block(np.column_stack((coords[:, axis], -coords[:, 2], sign * coords[:, depth])), tri)
                 blk['views'].append(view)
-        blocks_by_key[key]['id'] = f'b{len(blocks_by_key)}'
+        blk['id'] = f'b{len(blocks_by_key)}'
+        if cls not in OPENING:
+            block_geometry[blk['id']] = (coords, tri)
     blk = blocks_by_key[key]
     if blk['zmin'] / MM + M[2, 3] - z0 > CEILING_ITEM_M * 1000 / MM:
         return                                         # ceiling lights, upper decor
@@ -466,7 +469,8 @@ def place(cls, name, M, key, local_geometry):
     poly = hull(xf_apply(xf, blk['hull']))
     if len(poly) >= 3 and area_mm2(poly) > 2500:       # skip specks under 5 x 5 cm
         shapes.append({'kind': 'opening' if cls in OPENING else 'furniture', 'name': name, 'poly': poly,
-                       'xf': xf, 'block': blk, 'top': blk['zmax'] / MM + M[2, 3]})
+                       'xf': xf, 'block': blk, 'placement': placement, 'z': M[2, 3] * MM,
+                       'top': blk['zmax'] / MM + M[2, 3]})
 
 
 def gather(meshes, to_local=None):
@@ -539,7 +543,7 @@ for top in (items.children if items else []):
             sym['name'] = name
             symbols.append(sym)
             continue
-    place(str(prop(top, 'semanticClass')).lower(), name, M, ('item', top.name),
+    place(cls, name, prop(top, 'id'), M, ('item', top.name),
           lambda meshes=meshes, M=M: gather(meshes, np.linalg.inv(M)))
 for inst in bpy.context.scene.objects:
     if inst.instance_type != 'COLLECTION' or not inst.instance_collection or inst.hide_render:
@@ -554,7 +558,7 @@ for inst in bpy.context.scene.objects:
     M = np.array(inst.matrix_world @ Matrix.Translation(-col.instance_offset), np.float64)
     # o.matrix_world of a collection object is its place inside the collection: already the product frame
     place(str(prop(src, 'semanticClass')).lower() if src else '',
-          (prop(src, 'productName') or prop(src, 'categoryLabelKo')) if src else '', M, ('col', col.name),
+          (prop(src, 'productName') or prop(src, 'categoryLabelKo')) if src else '', prop(inst, 'id'), M, ('col', col.name),
           lambda meshes=meshes: gather(meshes))
 
 # one number per product name (most placed first), shown on the plan and in the furniture list
@@ -586,20 +590,41 @@ per_col = max(1, int(H // row))
 cols_n = math.ceil(len(order) / per_col) if order else 0
 col_w = lfs * 28
 legend_w = (unit + cols_n * col_w) if cols_n else 0
-# World-aligned orthographic views. Depth testing preserves recesses, doors and windows.
-elevations = []
+# Architectural lines form the backdrop of the interior view. Furniture keeps its installed
+# orientation and elevation, and is drawn far to near so the foreground pieces stay visible.
+elevations, elevation_blocks = [], {}
 if elevation_parts:
     coords = np.concatenate([co for co, _ in elevation_parts]) * MM
     offsets = np.cumsum([0] + [len(co) for co, _ in elevation_parts[:-1]])
     faces = np.concatenate([tri + off for (_, tri), off in zip(elevation_parts, offsets)])
     if len(faces):
-        for title, axis, depth, sign in (('정면도', 0, 1, -1), ('우측면도', 1, 0, 1)):
+        for title, axis, depth, sign in (('실내 정면도', 0, 1, -1), ('실내 우측면도', 1, 0, 1)):
             view = make_block(np.column_stack((coords[:, axis], -coords[:, 2], sign * coords[:, depth])), faces)
-            if view['loops']:
-                elevations.append((title, view))
+            if not view['loops']:
+                continue
+            placements = []
+            for sh in furn:
+                a, b, c, d, x, y = sh['xf']
+                bid = sh['block']['id']
+                # Reuse the rotated projection for chairs and other repeated products.
+                key = (axis, bid, round(a, 6), round(b, 6))
+                if key not in elevation_blocks:
+                    points, triangles = block_geometry[bid]
+                    px, py = points[:, 0], points[:, 1]
+                    horizontal = (px*a + py*c, -px*b - py*d)
+                    projection = np.column_stack((horizontal[axis], -points[:, 2], sign * horizontal[depth]))
+                    block = make_block(projection, triangles)
+                    elevation_blocks[key] = (f'e{len(elevation_blocks)}', block)
+                draw_id, block = elevation_blocks[key]
+                # The plan stores -Y as its downward coordinate.
+                centre = ((min(p[0] for p in sh['poly']) + max(p[0] for p in sh['poly']))/2,
+                          -(min(p[1] for p in sh['poly']) + max(p[1] for p in sh['poly']))/2)
+                if block['loops']:
+                    placements.append((sign * centre[depth], draw_id, (x, -y)[axis], -sh['z']))
+            elevations.append((title, view, sorted(placements)))
 sheet_bottom = y1 + pad + unit * 4
-elevation_height = sum(v['d'] + fs * 5 for _, v in elevations)
-sheet_width = max([W + 2 * pad + legend_w] + [v['w'] + 2 * pad for _, v in elevations])
+elevation_height = sum(v['d'] + fs * 5 for _, v, _ in elevations)
+sheet_width = max([W + 2 * pad + legend_w] + [v['w'] + 2 * pad for _, v, _ in elevations])
 vb = (x0 - pad, y0 - pad, sheet_width, sheet_bottom - y0 + pad + elevation_height)
 
 
@@ -614,6 +639,7 @@ def short(text, n):
 
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
+       f'data-mm-per-meter="{MM * 10:.8f}" '
        f'data-plan-box="{vb[0]:.1f} {vb[1]:.1f} {W+2*pad+legend_w:.1f} {sheet_bottom-vb[1]:.1f}" '
        f'width="{vb[2] / 100:.0f}mm" height="{vb[3] / 100:.0f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
@@ -781,7 +807,8 @@ for sh in sorted(furn, key=lambda sh: -sh['top']):
     cx, cy, box = spot
     taken.append(box)
     by = cy - (nfs * 0.75 if with_name else 0)
-    out.append(f'<circle data-piece="{sh["num"]}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
+    placement = html.escape(str(sh['placement']), quote=True)
+    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{placement}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
                f'<text x="{cx:.0f}" y="{by:.0f}" font-size="{rb * 1.1:.0f}" fill="#fff" '
                f'dominant-baseline="central">{sh["num"]}</text>')
     if with_name:
@@ -935,15 +962,29 @@ if order:
                        f'd="{" ".join(path(l) for l in view["loops"])} {" ".join(path(l, False) for l in view["lines"])}"/></svg>')
         out.append('</g>')
     out.append('</g>')
-for title, view in elevations:
+if elevation_blocks:
+    out.append('<defs>')
+    for draw_id, block in elevation_blocks.values():
+        if not block['loops']:
+            continue
+        out.append(f'<g id="{draw_id}" stroke-linejoin="round">'
+                   f'<path fill="#fff" fill-rule="evenodd" stroke="#303846" stroke-width="{sw:.1f}" '
+                   f'd="{" ".join(path(l) for l in block["loops"])}"/>'
+                   f'<path fill="none" stroke="#7a8290" stroke-width="{sw*.7:.1f}" '
+                   f'd="{" ".join(path(l,False) for l in block["lines"])}"/></g>')
+    out.append('</defs>')
+for title, view, placements in elevations:
     vx, vy = np.min([p for loop in view['loops'] for p in loop], axis=0)
     sheet_bottom += fs * 2
     out.append(f'<text data-view-name="{title}" data-box="{x0-pad:.1f} {sheet_bottom-fs*1.5:.1f} {view["w"]+2*pad:.1f} {view["d"]+4*fs:.1f}" '
                f'x="{x0:.0f}" y="{sheet_bottom:.0f}" font-size="{fs:.0f}">{title} · '
                f'폭 {fmt(view["w"])} × 높이 {fmt(view["d"])} mm</text>')
     out.append(f'<g transform="translate({x0-vx:.1f} {sheet_bottom+fs-vy:.1f})" stroke-linejoin="round">'
-               f'<path fill="none" stroke="#252a34" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
-               f'<path fill="none" stroke="#767e8a" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/></g>')
+               f'<path fill="none" stroke="#838e9e" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
+               f'<path fill="none" stroke="#b1bac7" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/>')
+    for _, draw_id, x, y in placements:
+        out.append(f'<use href="#{draw_id}" xlink:href="#{draw_id}" x="{x:.1f}" y="{y:.1f}"/>')
+    out.append('</g>')
     sheet_bottom += view['d'] + fs * 3
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
