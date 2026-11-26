@@ -22,6 +22,7 @@ from pathlib import Path
 import bpy
 import numpy as np
 
+import math
 import os
 
 work, out, space_out, web = map(Path, sys.argv[sys.argv.index('--') + 1:])
@@ -396,6 +397,54 @@ class Const:
         self.default_value = value
 
 
+def split_opaque_faces(me, mat_index, starts, orig, high, solid=0.98):
+    """Faces of a blend material whose own alpha texture reads opaque get an opaque copy of the material.
+
+    One product material often holds a glass top and a wood body (bedside table '1.001', 2026-11-26): the whole
+    material went to the transparent pass (no depth write, no AO) and the wood looked see-through. The alpha texture
+    is sampled at each face's corners and centre (mapping applied, repeat), mat_index is changed in place and the
+    copies are added to high."""
+    nl = len(orig)
+    ends = np.append(starts[1:], nl)
+    for i, h in list(high.items()):
+        if not (h.get('blend') and h.get('alpha_tex')):
+            continue
+        faces = np.flatnonzero(mat_index == i)
+        if not len(faces):
+            continue
+        img = bpy.data.images.load(str(web / h['alpha_tex']), check_existing=True)
+        w, hgt = img.size
+        if not w:
+            continue
+        px = np.empty(w * hgt * 4, np.float32)
+        img.pixels.foreach_get(px)
+        bpy.data.images.remove(img)
+        a = px.reshape(hgt, w, 4)[..., 3 if h.get('alpha_ch', 'a') == 'a' else 0] * float(h.get('alpha', 1.0))
+        mp = h.get('mapping') or {}
+        sx, sy = (mp.get('scale') or [1, 1])[:2]
+        lx, ly = (mp.get('location') or [0, 0])[:2]
+        rz = (mp.get('rotation') or [0, 0, 0])[2]
+        c, s = math.cos(rz), math.sin(rz)
+
+        def alpha_at(uv):
+            u, v = uv[:, 0] * sx, uv[:, 1] * sy
+            u, v = c * u - s * v + lx, s * u + c * v + ly
+            x = np.clip((np.mod(u, 1.0) * w).astype(np.int64), 0, w - 1)
+            y = np.clip((np.mod(v, 1.0) * hgt).astype(np.int64), 0, hgt - 1)
+            return a[y, x]
+
+        loop_alpha = alpha_at(orig)
+        lo = np.minimum.reduceat(loop_alpha, starts)[faces]
+        centre = np.add.reduceat(orig, starts, axis=0)[faces] / (ends - starts)[faces, None]
+        opaque = faces[(lo >= solid) & (alpha_at(centre) >= solid)]
+        if not len(opaque) or len(opaque) == len(faces):
+            continue                                   # nothing to split (all glass, or the blend flag was wrong)
+        k = max(high) + 1
+        high[k] = {**h, 'blend': False, 'alpha_tex': None, 'alpha': 1.0, 'name': f"{h.get('name')}__opaque"}
+        mat_index[opaque] = k
+        print(f'[opaque split] {h.get("name")}: {len(opaque)} of {len(faces)} faces opaque', flush=True)
+
+
 def high_material(mat):
     """glTF-style parameters of a GLTF_NODE / Principled material for the web high mode."""
     info = {'name': mat.name if mat else None, 'color': None, 'color_factor': [.8, .8, .8], 'normal': None,
@@ -734,6 +783,8 @@ for obj_name, prefix in OBJECTS.items():
             me.uv_layers[name].data.foreach_get('uv', other)
             sel = loop_mat == i
             orig[sel] = other.reshape(-1, 2)[sel]
+    if HIGH:
+        split_opaque_faces(me, mat_index, starts, orig, high)
     # repeated products -> furniture_inst.glb (furn_inst.py); their faces leave the joined mesh below
     inst_drop, inst_manifest = (None, None)
     if HIGH:

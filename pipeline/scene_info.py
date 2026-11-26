@@ -16,7 +16,12 @@ from mathutils import Matrix, Vector
 
 WEB = Path(sys.argv[sys.argv.index('--') + 1])
 PIECE_CAP = 80                                # pieces listed per room (largest footprint first)
-SCALE = 0.1                                   # scene units -> metres, as the web export
+SCALE = 0.1                                   # scene units -> viewer units, as the web export
+# real size: the render engine scales the planner's millimetre glTF by 0.015 under 'Anchor', so one scene unit is
+# 66.7 mm, not the 100 mm of SCALE. Only the sizes shown to people (size_mm) use it; positions stay in viewer units.
+_anchor = bpy.data.objects.get('Anchor')
+_anchor_scale = abs(_anchor.matrix_world.to_scale()[0]) if _anchor else 0.0
+REAL = (1.0 / _anchor_scale) / 100.0 if _anchor_scale > 1e-6 else 1.0   # viewer metres -> real metres
 # what the user looks at in a room, most important first (semanticClass of the render engine)
 SKIP = {'ceiling_light', 'wall_light', 'floor_light', 'light', 'lighting', 'door', 'window', 'curtain', 'blind', 'rug', 'carpet'}
 ROOM_NAME = {'sofa': '거실', 'bed': '침실', 'dining_table': '다이닝', 'desk': '서재', 'kitchen': '주방', 'sink_cabinet': '주방',
@@ -143,7 +148,7 @@ for r in sorted(rooms, key=lambda r: -(r['hi'].x - r['lo'].x) * (r['hi'].y - r['
         pmin, pmax = web_box(i['lo'], i['hi'])
         plist.append({'id': i['id'], 'name': i['name'] or i['category'], 'category': i['category'], 'class': i['class'],
                       'min': pmin, 'max': pmax,
-                      'size_mm': [round((pmax[0] - pmin[0]) * 1000), round((pmax[2] - pmin[2]) * 1000), round((pmax[1] - pmin[1]) * 1000)]})
+                      'size_mm': [round((pmax[0] - pmin[0]) * 1000 * REAL), round((pmax[2] - pmin[2]) * 1000 * REAL), round((pmax[1] - pmin[1]) * 1000 * REAL)]})
     out.append({
         'id': r['id'], 'name': name, 'height': r['height'], 'pieces': plist,
         'min': rmin, 'max': rmax,

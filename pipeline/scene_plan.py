@@ -8,7 +8,9 @@ Reads the same render-engine scene as the bake, so the plan matches the 3D exact
              gaps because nothing is there at 1 m.
   rooms      floor_<roomId> meshes (idprop 'room': label, height): outline, name, area (m2), width x depth (mm)
   furniture  the products under 'items' and every collection instance, as the convex outline seen from above.
-             Doors / windows get their own style; ceiling lights (bottom above 1.8 m) are left out.
+             Ceiling lights (bottom above 1.8 m) are left out.
+  doors      swing doors (editorType 51): frame, open leaf and quarter-circle swing on the hinge side the
+             planner shows (handle / push signs are in the object scale); windows: frame and glass lines.
 SVG units are millimetres (1 unit = 1 mm, y down = viewer -Z), so the file opens at true scale in CAD tools.
 A failure here never fails the bake: the viewer simply has no 도면 tab.
 """
@@ -26,7 +28,12 @@ from mathutils import Matrix, Vector
 ARGS = sys.argv[sys.argv.index('--') + 1:]
 WEB = Path(ARGS[0])
 TITLE = ARGS[1] if len(ARGS) > 1 else ''
-MM = 100.0                    # scene units -> mm (scene units / 10 = metres, as the web export)
+# scene units -> mm. The render engine places the planner's millimetre glTF under 'Anchor' scaled 0.015, so one
+# scene unit is 1 / 0.015 = 66.7 mm. The old fixed 100 (0.1 m units) drew X9nDHZ04EEAD945E3324912 1.5 x too large:
+# 13,860 mm and 100 m2 where the planner shows 9,240 mm and 44.5 m2 (2026-11-26).
+_anchor = bpy.data.objects.get('Anchor')
+_anchor_scale = abs(_anchor.matrix_world.to_scale()[0]) if _anchor else 0.0
+MM = 1.0 / _anchor_scale if _anchor_scale > 1e-6 else 100.0
 CUT_M = 1.0                   # section height above the floor
 CEILING_ITEM_M = 1.8          # products starting above this are ceiling lights / upper decor: not drawn
 SNAP = 2.0                    # mm: endpoints closer than this are the same point when chaining the cut
@@ -463,6 +470,49 @@ def gather(meshes, to_local=None):
     return (np.concatenate(cos), np.concatenate(tris)) if cos else (np.zeros((0, 3)), np.zeros((0, 3), np.int64))
 
 
+SWING_DOOR = 51                       # editorType.code of the planner's swing door (render-package-fast swing_door.py)
+# The planner draws a swing door in its own frame: centre at the origin, x along the wall, hinge on the
+# +x end, opening towards +depth (packages/player SwingDoor2.tsx). The render engine imports the product
+# glTF (Y-up: planner depth +z -> Blender local -y) and multiplies the handle / push signs into the object
+# scale, so the same canonical drawing in the object frame lands on the right side by itself.
+DOOR_DEPTH_SIGN = -1.0
+symbols = []
+
+
+def opening_symbol(cls, top, meshes, M):
+    """Door swing (arc + open leaf) or window (frame + glass lines) in plan mm, or None."""
+    co, _ = gather(meshes, np.linalg.inv(M))
+    if len(co) < 4:
+        return None
+    lo, hi = co.min(0), co.max(0)
+    up = int(np.argmax([abs(M[2, i]) / max(np.linalg.norm(M[:3, i]), 1e-12) for i in range(3)]))
+    flat = [i for i in range(3) if i != up]
+    ext = hi - lo
+    wall, depth = (flat[0], flat[1]) if ext[flat[0]] >= ext[flat[1]] else (flat[1], flat[0])
+    c = (lo + hi) / 2
+    c[up] = lo[up]
+
+    def at(u, v):                                 # wall / depth offsets (local units) -> plan mm
+        q = c.copy()
+        q[wall] += u
+        q[depth] += v
+        w = M @ np.append(q, 1.0)
+        return plan(w[0], w[1])
+
+    hw, hd = ext[wall] / 2, ext[depth] / 2
+    if cls == 'door' and int(prop(top, 'editorTypeCode', 0) or 0) == SWING_DOOR:
+        r = ext[wall]
+        hinge, closed, opened = at(hw, 0), at(-hw, 0), at(hw, DOOR_DEPTH_SIGN * r)
+        rad = math.dist(hinge, closed)
+        cross = (closed[0] - hinge[0]) * (opened[1] - hinge[1]) - (closed[1] - hinge[1]) * (opened[0] - hinge[0])
+        return {'kind': 'door', 'frame': [at(-hw, -hd), at(hw, -hd), at(hw, hd), at(-hw, hd)],
+                'leaf': [hinge, opened], 'arc': (closed, opened, rad, 1 if cross > 0 else 0)}
+    if cls == 'window':
+        return {'kind': 'window', 'frame': [at(-hw, -hd), at(hw, -hd), at(hw, hd), at(-hw, hd)],
+                'lines': [[at(-hw, v), at(hw, v)] for v in (-hd / 3, hd / 3)]}
+    return None
+
+
 items = bpy.data.objects.get('items')
 for top in (items.children if items else []):
     meshes = [c for c in [top, *top.children_recursive] if c.type == 'MESH' and not c.hide_render]
@@ -470,6 +520,13 @@ for top in (items.children if items else []):
         continue
     M = np.array(top.matrix_world, np.float64)
     name = prop(top, 'productName') or prop(top, 'categoryLabelKo')
+    cls = str(prop(top, 'semanticClass')).lower()
+    if cls in ('door', 'window'):
+        sym = opening_symbol(cls, top, meshes, M)
+        if sym is not None:
+            sym['name'] = name
+            symbols.append(sym)
+            continue
     place(str(prop(top, 'semanticClass')).lower(), name, M, ('item', top.name),
           lambda meshes=meshes, M=M: gather(meshes, np.linalg.inv(M)))
 for inst in bpy.context.scene.objects:
@@ -562,6 +619,20 @@ for sh in furn:
 out.append('</g>')
 out.append(f'<g id="openings" fill="#fff" stroke="#3d6fd8" stroke-width="{sw * 1.4:.1f}">')
 out += [f'<path d="{path(sh["poly"])}"><title>{html.escape(sh["name"])}</title></path>' for sh in shapes if sh['kind'] == 'opening']
+out.append('</g>')
+# doors: frame, open leaf and the quarter-circle swing; windows: frame and two glass lines (planner 2D style)
+out.append(f'<g id="door-window" fill="none" stroke="#3d6fd8" stroke-width="{sw * 1.4:.1f}" stroke-linejoin="round">')
+for sym in symbols:
+    t = f'<title>{html.escape(sym["name"])}</title>'
+    if sym['kind'] == 'door':
+        (cx, cy), (ox, oy), rad, sweep = sym['arc']
+        (hx, hy), _ = sym['leaf']
+        out.append(f'<g>{t}<path fill="#fff" d="{path(sym["frame"])}"/>'
+                   f'<path stroke-width="{sw * 0.9:.1f}" d="M{cx:.1f} {cy:.1f}A{rad:.1f} {rad:.1f} 0 0 {sweep} {ox:.1f} {oy:.1f}"/>'
+                   f'<path stroke-width="{sw * 2.2:.1f}" d="M{hx:.1f} {hy:.1f}L{ox:.1f} {oy:.1f}"/></g>')
+    else:
+        out.append(f'<g>{t}<path fill="#fff" d="{path(sym["frame"])}"/>'
+                   + ''.join(f'<path d="{path(l, False)}"/>' for l in sym['lines']) + '</g>')
 out.append('</g>')
 # walls: cut outlines filled black (even-odd keeps holes), loose cut lines stroked
 out.append(f'<g id="walls" fill="#1b1d22" fill-rule="evenodd" stroke="#1b1d22" stroke-width="{sw * 1.6:.1f}" stroke-linejoin="miter">')

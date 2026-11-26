@@ -20,7 +20,7 @@ The error is the upper limit of a level (EB_LOD1_ERROR 5 mm,
 EB_LOD2_ERROR 20 mm); a cell whose shape cannot lose half within it keeps more (2026-11-24: an error-only
 LOD1 at 0.5 mm kept 99.8 % of an office's LOD0, so it was never delivered).
 Run: python3 furn_lod.py <web_dir>
-Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.005 m), EB_LOD2_ERROR (0.02 m), EB_LOD_RATIO (0.5), EB_LOD_ABSOLUTE (1),
+Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.002 m), EB_LOD2_ERROR (0.006 m), EB_LOD2_MODE (--lightmap-lock), EB_LOD2_DROP_PART_M (0), EB_LOD_RATIO (0.5), EB_LOD_ABSOLUTE (1),
      EB_LOD_CHUNK_M (2.5)
 Writes <web>/furniture_lod0.glb, furniture_lod1.glb, furniture_lod2.glb, furniture_lods.json. A level that keeps over
 MIN_SHARE of LOD0's triangles is not written: its slot names LOD0 ('same_as').
@@ -38,8 +38,12 @@ import numpy as np
 
 WEB = Path(sys.argv[1]).resolve()                  # absolute: the LOD tool runs in its own folder
 TOOL = Path(os.environ.get('EB_LOD_TOOL', str(Path.home() / '.local/webopt/glb-lod-optimizer')))
-ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.005')),
-          'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.02'))}
+# Shape first (2026-11-26, user: LOD must not break the form): small errors, island borders locked on both levels and
+# no part dropped, so a level only removes vertices the eye cannot miss. The bedside table (1,748 faces, glass top on a
+# turned wood body) lost its form at 20 mm permissive + 5 cm part drop. A level that cannot lose 10 % within its error
+# is simply not delivered (MIN_SHARE), so a low-poly product stays LOD0 at every distance.
+ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.002')),
+          'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.006'))}
 RATIO = float(os.environ.get('EB_LOD_RATIO', '0.5'))          # triangles of a level / the level it is built from
 SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
 # Seam mode per level (see the docstring). LOD1 keeps the lightmap-island borders (seen fairly close, must not
@@ -47,16 +51,16 @@ SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
 # 88 % of LOD0 at LOD2 (2026-11-24, 27 M locked vertices), so far views were as heavy as close ones. Its faces may
 # now cross an island gap, which reads the filled gap (combined_post.py fill, EB_FURN_LM_ZERO=classify) instead of
 # the black buried texels of 2026-11-22; a little darkening is accepted at this distance.
-MODES = {'lod1': '--lightmap-lock', 'lod2': os.environ.get('EB_LOD2_MODE', '--permissive')}
+MODES = {'lod1': '--lightmap-lock', 'lod2': os.environ.get('EB_LOD2_MODE', '--lightmap-lock')}
 # LOD2 triangle target as a share of LOD0 (EB_LOD2_RATIO), LOD1 stays LOD0 x EB_LOD_RATIO.
 LOD2_RATIO = float(os.environ.get('EB_LOD2_RATIO', '0.125'))
 # EB_LOD2_MERGE=1 (default): LOD2 is merged into few draw calls (furn_far.py); super cell = EB_LOD2_SUPER_CELLS^3 cells.
 MERGE = os.environ.get('EB_LOD2_MERGE', '1') == '1'
 SUPER = int(os.environ.get('EB_LOD2_SUPER_CELLS', '2'))
-DROP_PART_M = float(os.environ.get('EB_LOD2_DROP_PART_M', '0.05'))   # furn_far.py: loose parts left out of LOD2
+DROP_PART_M = float(os.environ.get('EB_LOD2_DROP_PART_M', '0'))      # furn_far.py: loose parts left out of LOD2 (0 = keep all)
 # Instanced products' LOD2 error (furn_inst.py). Blender MCP check on a dining chair (2026-11-25): 5 cm kept 269 of 2,178
 # triangles but bent the backrest (85 % of the LOD0 silhouette); 1 cm keeps 422 with 99 % of it, no black texels in either.
-INST_LOD2_ERROR = float(os.environ.get('EB_INST_LOD2_ERROR', '0.01'))
+INST_LOD2_ERROR = float(os.environ.get('EB_INST_LOD2_ERROR', '0.006'))
 # EB_LOD_ABSOLUTE=1 (default): the errors are metres in the scene. One primitive spans a whole flat
 # (material x lightmap tile), so a share of its extent (=0) allowed ~10 cm at 0.01 and the inner
 # layer of thin cloth (1-9 mm below the outer one) came through as black patches on rugs / blankets.
