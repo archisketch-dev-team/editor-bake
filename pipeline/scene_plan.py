@@ -411,7 +411,8 @@ def make_block(co, tri):
     i_loops, i_lines = chain(inner)
     lines = [simplify(l + l[:1], cell * 1.15) for l in i_loops] + [simplify(l, cell * 1.15) for l in i_lines]
     lines = [q for q in lines if sum(math.dist(q[k - 1], q[k]) for k in range(1, len(q))) > cell * 3]
-    return {'loops': loops, 'lines': lines, 'w': float(size[0]), 'd': float(size[1]), 'zmin': float(lo[2]), 'zmax': float(hi[2]),
+    return {'loops': loops, 'lines': lines, 'w': float(size[0]), 'd': float(size[1]),
+            'xmin': float(lo[0]), 'ymin': float(lo[1]), 'zmin': float(lo[2]), 'zmax': float(hi[2]),
             'hull': hull([tuple(p) for p in np.round(sample(co)[:, :2], 1).tolist()])}
 
 
@@ -491,7 +492,20 @@ SWING_DOOR = 51                       # editorType.code of the planner's swing d
 # glTF (Y-up: planner depth +z -> Blender local -y) and multiplies the handle / push signs into the object
 # scale, so the same canonical drawing in the object frame lands on the right side by itself.
 DOOR_DEPTH_SIGN = -1.0
-symbols = []
+symbols, openings = [], []
+
+
+def record_opening(kind, name, M, co, tri):
+    if not len(co):
+        return
+    elevation_parts.append((co, tri))
+    rz, _, _ = frame(M)
+    size = np.ptp((co - M[:3, 3]) @ rz, axis=0) * MM
+    lo, hi = co.min(0) * MM, co.max(0) * MM
+    code = 'D' if kind == 'door' else 'W'
+    i = sum(item['kind'] == kind for item in openings) + 1
+    openings.append({'id': f'{code}{i:02}', 'kind': kind, 'name': name, 'lo': lo, 'hi': hi,
+                     'width': round(max(size[:2])), 'height': round(size[2]), 'base': round(lo[2] - z0 * MM)})
 
 
 def opening_symbol(cls, top, meshes, M):
@@ -537,7 +551,7 @@ for top in (items.children if items else []):
     name = prop(top, 'productName') or prop(top, 'categoryLabelKo')
     cls = str(prop(top, 'semanticClass')).lower()
     if cls in ('door', 'window'):
-        elevation_parts.append(gather(meshes))
+        record_opening(cls, name, M, *gather(meshes))
         sym = opening_symbol(cls, top, meshes, M)
         if sym is not None:
             sym['name'] = name
@@ -557,9 +571,12 @@ for inst in bpy.context.scene.objects:
         (o for o in col.all_objects if prop(o, 'semanticClass') or prop(o, 'productName')), None)
     M = np.array(inst.matrix_world @ Matrix.Translation(-col.instance_offset), np.float64)
     # o.matrix_world of a collection object is its place inside the collection: already the product frame
-    place(str(prop(src, 'semanticClass')).lower() if src else '',
-          (prop(src, 'productName') or prop(src, 'categoryLabelKo')) if src else '', prop(inst, 'id'), M, ('col', col.name),
-          lambda meshes=meshes: gather(meshes))
+    cls = str(prop(src, 'semanticClass')).lower() if src else ''
+    name = (prop(src, 'productName') or prop(src, 'categoryLabelKo')) if src else ''
+    if cls in ('door', 'window'):
+        local, triangles = gather(meshes)
+        record_opening(cls, name, M, local @ M[:3, :3].T + M[:3, 3], triangles)
+    place(cls, name, prop(inst, 'id'), M, ('col', col.name), lambda meshes=meshes: gather(meshes))
 
 # one number per product name (most placed first), shown on the plan and in the furniture list
 # drawn low to high: a rug first, the armchair standing on it over the rug
@@ -590,6 +607,18 @@ per_col = max(1, int(H // row))
 cols_n = math.ceil(len(order) / per_col) if order else 0
 col_w = lfs * 28
 legend_w = (unit + cols_n * col_w) if cols_n else 0
+info_w = max(unit * 29, 1500)
+plan_w = W + 2 * pad + legend_w + info_w
+cad_data = {
+    'project': TITLE, 'scale': '1:100', 'unit': 'mm',
+    'plan': {'width': round(W), 'depth': round(H), 'cut': round(CUT_M * 1000),
+             'area': round(sum(area_mm2(r['poly']) for r in rooms) / 1e6, 2)},
+    'rooms': [{'name': str(r['label'] or tour.get(r['id']) or f'공간 {index}'),
+               'size': [round(v) for v in np.ptp(r['poly'], axis=0)],
+               'area': round(area_mm2(r['poly']) / 1e6, 2)} for index, r in enumerate(rooms, 1)],
+    'openings': [{k: v for k, v in item.items() if k not in ('lo', 'hi')} for item in openings],
+    'elevations': {},
+}
 # Architectural lines form the backdrop of the interior view. Furniture keeps its installed
 # orientation and elevation, and is drawn far to near so the foreground pieces stay visible.
 elevations, elevation_blocks = [], {}
@@ -598,11 +627,11 @@ if elevation_parts:
     offsets = np.cumsum([0] + [len(co) for co, _ in elevation_parts[:-1]])
     faces = np.concatenate([tri + off for (_, tri), off in zip(elevation_parts, offsets)])
     if len(faces):
-        for title, axis, depth, sign in (('실내 정면도', 0, 1, -1), ('실내 우측면도', 1, 0, 1)):
+        for code, title, axis, depth, sign in (('A', '실내 정면도', 0, 1, -1), ('B', '실내 우측면도', 1, 0, 1)):
             view = make_block(np.column_stack((coords[:, axis], -coords[:, 2], sign * coords[:, depth])), faces)
             if not view['loops']:
                 continue
-            placements = []
+            placements, measures = [], []
             for sh in furn:
                 a, b, c, d, x, y = sh['xf']
                 bid = sh['block']['id']
@@ -620,11 +649,24 @@ if elevation_parts:
                 centre = ((min(p[0] for p in sh['poly']) + max(p[0] for p in sh['poly']))/2,
                           -(min(p[1] for p in sh['poly']) + max(p[1] for p in sh['poly']))/2)
                 if block['loops']:
-                    placements.append((sign * centre[depth], draw_id, (x, -y)[axis], -sh['z']))
-            elevations.append((title, view, sorted(placements)))
-sheet_bottom = y1 + pad + unit * 4
-elevation_height = sum(v['d'] + fs * 5 for _, v, _ in elevations)
-sheet_width = max([W + 2 * pad + legend_w] + [v['w'] + 2 * pad for _, v, _ in elevations])
+                    offset = (x, -y)[axis]
+                    placements.append((sign * centre[depth], draw_id, offset, -sh['z']))
+                    left = block['xmin'] + offset
+                    measures.append((str(sh['num']), left, left + block['w'],
+                                     sh['z'] + sh['block']['zmin'], sh['z'] + sh['block']['zmax'], sh['placement']))
+            for item in openings:
+                lo, hi = item['lo'], item['hi']
+                if item['width'] > 0 and hi[axis] - lo[axis] >= item['width'] * .55:
+                    measures.append((item['id'], lo[axis], hi[axis], lo[2], hi[2], ''))
+            cad_data['elevations'][title] = {
+                'code': code, 'width': round(view['w']), 'height': round(view['d']),
+                'items': [{'id': key, 'width': round(right - left), 'height': round(top - base),
+                           'base': round(base - z0 * MM)} for key, left, right, base, top, _ in sorted(measures, key=lambda m: m[1])],
+            }
+            elevations.append((code, title, axis, view, sorted(placements), measures))
+sheet_bottom = y1 + pad + unit * 5
+elevation_height = sum(v['d'] + unit * 27 for _, _, _, v, _, _ in elevations)
+sheet_width = max([plan_w] + [v['w'] + 2 * pad + info_w for _, _, _, v, _, _ in elevations])
 vb = (x0 - pad, y0 - pad, sheet_width, sheet_bottom - y0 + pad + elevation_height)
 
 
@@ -640,10 +682,11 @@ def short(text, n):
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
        f'data-mm-per-meter="{MM * 10:.8f}" '
-       f'data-plan-box="{vb[0]:.1f} {vb[1]:.1f} {W+2*pad+legend_w:.1f} {sheet_bottom-vb[1]:.1f}" '
-       f'width="{vb[2] / 100:.0f}mm" height="{vb[3] / 100:.0f}mm" '          # printed at 1:100
+       f'data-plan-box="{vb[0]:.1f} {vb[1]:.1f} {plan_w:.1f} {sheet_bottom-vb[1]:.1f}" '
+       f'width="{vb[2] / 100:.2f}mm" height="{vb[3] / 100:.2f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
-       '<title>도면</title>',
+       '<title>인테리어 도면</title>',
+       '<metadata id="cad-data">' + html.escape(json.dumps(cad_data, ensure_ascii=False)) + '</metadata>',
        f'<desc>1 unit = 1 mm. Walls cut at {CUT_M:g} m. {html.escape(TITLE)}</desc>',
        f'<rect x="{vb[0]:.0f}" y="{vb[1]:.0f}" width="{vb[2]:.0f}" height="{vb[3]:.0f}" fill="#fff"/>']
 # rooms: light fill + outline
@@ -757,7 +800,7 @@ def label_spot(r):
 # room names first, so the furniture badges keep clear of them (drawn last, on top)
 taken = []
 room_labels = [f'<g id="labels" text-anchor="middle" fill="#1b1d22">']
-for r in rooms:
+for room_index, r in enumerate(rooms, 1):
     poly = r['poly']
     a = area_mm2(poly)
     rx = [p[0] for p in poly]
@@ -772,9 +815,10 @@ for r in rooms:
     y = cy - (len(lines) - 1) * fs * k * 0.6
     half = max(text_w(t, fs * size * k) for t, size, _ in lines) / 2
     taken.append((cx - half, y - fs * k * 0.6, cx + half, y + (len(lines) - 0.5) * fs * k * 1.2))
-    for text, size, weight in lines:
+    for line_index, (text, size, weight) in enumerate(lines):
+        edit = f' data-edit="P:공간 이름:{room_index}"' if line_index == 0 and name else ''
         room_labels.append(f'<text x="{cx:.0f}" y="{y:.0f}" font-size="{fs * size * k:.0f}" font-weight="{weight}" '
-                   f'dominant-baseline="middle">{html.escape(text)}</text>')
+                   f'dominant-baseline="middle"{edit}>{html.escape(text)}</text>')
         y += fs * k * 1.2
 room_labels.append('</g>')
 
@@ -829,14 +873,15 @@ out += room_labels
 SIDE_TOL = 400            # mm: how far past a room / opening edge to test for 'outside the building'
 
 
-def dimension_chain(side, cuts, off):
+def dimension_chain(side, cuts, off, *, edit, bounds=None, scale=1):
     """One dimension string along a side ('top', 'bottom', 'left', 'right') through the cut coordinates."""
     cuts = sorted(cuts)
     horizontal = side in ('top', 'bottom')
     sgn = -1 if side in ('top', 'left') else 1
-    base = (y0 if side == 'top' else y1) if horizontal else (x0 if side == 'left' else x1)
+    bx0, by0, bx1, by1 = bounds if bounds is not None else (x0, y0, x1, y1)
+    base = {'top': by0, 'bottom': by1, 'left': bx0, 'right': bx1}[side]
     line = base + sgn * off
-    tsize = fs * .7
+    tsize = fs * .7 * scale
     o = []
     for c in cuts:                                   # extension line from near the plan to just past the line
         if horizontal:
@@ -848,7 +893,7 @@ def dimension_chain(side, cuts, off):
                  f'L{(c + t) if horizontal else (line + t):.0f},{(line - t) if horizontal else (c - t):.0f}"/>')
     a, b = cuts[0], cuts[-1]
     o.append(f'<path d="M{a:.0f},{line:.0f} H{b:.0f}"/>' if horizontal else f'<path d="M{line:.0f},{a:.0f} V{b:.0f}"/>')
-    for p, q in zip(cuts, cuts[1:]):
+    for i, (p, q) in enumerate(zip(cuts, cuts[1:]), 1):
         text = fmt(q - p)
         if q - p < text_w(text, tsize) * 1.15:
             continue                                  # too short for its number
@@ -856,7 +901,8 @@ def dimension_chain(side, cuts, off):
         ty = line - unit * .6 if horizontal else m
         tx = m if horizontal else line - unit * .6
         rot = '' if horizontal else f' transform="rotate(-90 {tx:.0f} {ty:.0f})"'
-        o.append(f'<text x="{tx:.0f}" y="{ty:.0f}" stroke="none" text-anchor="middle" font-size="{tsize:.0f}"{rot}>{text}</text>')
+        o.append(f'<text data-edit="{edit}:{i}" data-numeric="1" x="{tx:.0f}" y="{ty:.0f}" '
+                 f'stroke="none" text-anchor="middle" font-size="{tsize:.0f}"{rot}>{text}</text>')
     return o
 
 
@@ -899,10 +945,8 @@ def side_cuts(side):
         (xs, ys), (a, b) = span(r['poly'])
         if near(xs, ys):
             room_c += [a, b]
-    for sh in shapes:
-        if sh['kind'] != 'opening':
-            continue
-        (xs, ys), (a, b) = span(sh['poly'])
+    for poly in [s['frame'] for s in symbols] + [s['poly'] for s in shapes if s['kind'] == 'opening']:
+        (xs, ys), (a, b) = span(poly)
         if near(xs, ys) and b - a > 300:              # doors / windows, not frames seen end-on
             open_c += [a, b]
     # cuts closer than about half a text size merge: a big plan's ticks would otherwise pile up into a smudge
@@ -918,16 +962,17 @@ for side in ('top', 'bottom', 'left', 'right'):
     if len(tiers) == 2 and tiers[0] == tiers[1]:
         tiers = tiers[:1]
     for k, cuts in enumerate(tiers):
-        out += dimension_chain(side, cuts, unit * (2.2 + 2.2 * k))
+        out += dimension_chain(side, cuts, unit * (2.2 + 2.2 * k), edit=f'P:구간:{side}:{k}')
         n_dims += len(cuts) - 1
-    out += dimension_chain(side, [x0, x1] if side in ('top', 'bottom') else [y0, y1], unit * (2.2 + 2.2 * len(tiers)))
+    out += dimension_chain(side, [x0, x1] if side in ('top', 'bottom') else [y0, y1],
+                           unit * (2.2 + 2.2 * len(tiers)), edit=f'P:전체:{side}')
 out.append('</g>')
 # scale bar (1 m) and title
 sb_y = y1 + pad + unit
 out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<rect x="{x0:.0f}" y="{sb_y:.0f}" width="1000" height="{unit * .5:.0f}"/>'
            f'<text x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
-           f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">{html.escape(TITLE)} · 단위 mm · 1:100 · 벽 단면 {CUT_M:g} m</text></g>')
+           f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m</text></g>')
 # furniture list (legend): number, name, count, size of the product
 if order:
     lx0 = x1 + pad + unit
@@ -973,19 +1018,91 @@ if elevation_blocks:
                    f'<path fill="none" stroke="#7a8290" stroke-width="{sw*.7:.1f}" '
                    f'd="{" ".join(path(l,False) for l in block["lines"])}"/></g>')
     out.append('</defs>')
-for title, view, placements in elevations:
-    vx, vy = np.min([p for loop in view['loops'] for p in loop], axis=0)
-    sheet_bottom += fs * 2
-    out.append(f'<text data-view-name="{title}" data-box="{x0-pad:.1f} {sheet_bottom-fs*1.5:.1f} {view["w"]+2*pad:.1f} {view["d"]+4*fs:.1f}" '
-               f'x="{x0:.0f}" y="{sheet_bottom:.0f}" font-size="{fs:.0f}">{title} · '
-               f'폭 {fmt(view["w"])} × 높이 {fmt(view["d"])} mm</text>')
-    out.append(f'<g transform="translate({x0-vx:.1f} {sheet_bottom+fs-vy:.1f})" stroke-linejoin="round">'
+def title_block(x, y, code, title, lines, axis=None):
+    height = unit * 23
+    out.append(f'<g fill="#162339" font-size="{fs*.74:.0f}">'
+               f'<rect x="{x:.1f}" y="{y:.1f}" width="{info_w-unit:.1f}" height="{height:.1f}" fill="#f7f9fc" stroke="#738194" stroke-width="{sw}"/>'
+               f'<text x="{x+unit:.1f}" y="{y+2.1*unit:.1f}" font-weight="700">{code} · {title}</text>')
+    for i, (label, value, edit) in enumerate(lines):
+        pos = y + (4.4 + i * 2.15) * unit
+        attr = f' data-edit="{edit}"' if edit else ''
+        out.append(f'<text x="{x+unit:.1f}" y="{pos:.1f}" fill="#4a596a">{label}</text>'
+                   f'<text{attr} x="{x+unit*8:.1f}" y="{pos:.1f}">{html.escape(value)}</text>')
+    if axis is not None:
+        factor = min((info_w - 4*unit) / W, unit*8 / H)
+        sx, sy = x + 1.5*unit, y + unit*13
+        out.append(f'<text x="{sx:.1f}" y="{sy-unit:.1f}">입면 위치도</text>'
+                   f'<g transform="translate({sx:.1f} {sy:.1f}) scale({factor:.6f}) translate({-x0:.1f} {-y0:.1f})" '
+                   f'stroke="#4a596a" stroke-width="{sw/factor:.1f}" fill="#e7edf5">')
+        out.extend(f'<path d="{path(r["poly"])}"/>' for r in rooms)
+        out.append('</g>')
+        cx, cy = sx + W * factor / 2, sy + H * factor / 2
+        arrow = f'M{cx-unit:.1f},{cy:.1f} h{2*unit:.1f} l{-unit*.55:.1f},{-unit*.4:.1f}' if axis else (
+            f'M{cx:.1f},{cy+unit:.1f} v{-2*unit:.1f} l{-unit*.4:.1f},{unit*.55:.1f}')
+        out.append(f'<path d="{arrow}" stroke="#253c68" stroke-width="{sw*2:.1f}" fill="none"/>')
+    out.append('</g>')
+
+
+title_block(x1 + pad + legend_w, y0 - pad, 'P-01', '평면도', [
+    ('프로젝트', short(TITLE or '인테리어', 24), 'P:프로젝트'), ('축척', '1:100 · mm', None),
+    ('바닥 면적', f'{cad_data["plan"]["area"]:g} ㎡', None),
+    ('공간', f'{len(rooms)}개', None), ('문 · 창', f'{len(openings)}개', None)])
+
+for code, title, axis, view, placements, measures in elevations:
+    vx, vy = view['xmin'], view['ymin']
+    top = sheet_bottom + unit * 10
+    left, right, bottom = x0, x0 + view['w'], top + view['d']
+    bounds = (left, top, right, bottom)
+    dx, dy = left - vx, top - vy
+    out.append(f'<text data-view-name="{title}" data-code="{code}" data-edit="{code}:도면 제목" '
+               f'data-box="{left-pad:.1f} {sheet_bottom:.1f} {view["w"]+2*pad+info_w:.1f} {view["d"]+unit*27:.1f}" '
+               f'x="{left:.1f}" y="{sheet_bottom+2*unit:.1f}" fill="#172942" font-weight="700" font-size="{fs:.0f}">{title}</text>')
+    out.append(f'<g transform="translate({dx:.2f} {dy:.2f})" stroke-linejoin="round">'
                f'<path fill="none" stroke="#838e9e" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
                f'<path fill="none" stroke="#b1bac7" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/>')
     for _, draw_id, x, y in placements:
         out.append(f'<use href="#{draw_id}" xlink:href="#{draw_id}" x="{x:.1f}" y="{y:.1f}"/>')
     out.append('</g>')
-    sheet_bottom += view['d'] + fs * 3
+    tags = []
+    radius = unit * .53
+    for key, lo, hi, base, peak, placement in sorted(measures, key=lambda item: (not item[0].isdigit(), item[4] - item[3]), reverse=True):
+        if peak - base < radius * 1.65:
+            continue
+        cx, cy = dx + (lo + hi) / 2, dy - (base + peak) / 2
+        if not (left < cx < right and top < cy < bottom):
+            continue
+        if any(math.hypot(cx-x, cy-y) < radius*2.8 for x, y in tags):
+            continue
+        tags.append((cx, cy))
+        if key.isdigit():
+            item_attr = f' data-piece="{key}" data-placement="{html.escape(str(placement), quote=True)}"'
+            out.append(f'<circle{item_attr} cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="#e7eef8" stroke="#3e506a" stroke-width="{sw*.6:.1f}"/>')
+        else:
+            out.append(f'<rect x="{cx-radius*1.45:.1f}" y="{cy-radius*.85:.1f}" width="{radius*2.9:.1f}" height="{radius*1.7:.1f}" fill="#eef3f9"/>')
+        out.append(f'<text x="{cx:.1f}" y="{cy:.1f}" font-size="{fs*.51:.1f}" dominant-baseline="central" '
+                   f'text-anchor="middle" fill="#253c68">{key}</text>')
+    out.append(f'<g stroke="#4a596a" fill="#4a596a" stroke-width="{sw:.1f}">')
+    opening_edges = [t + dx for key, lo, hi, _, _, _ in measures if key[0] in 'DW' for t in (lo, hi)]
+    furniture_edges = [t + dx for key, lo, hi, _, _, _ in measures if key.isdigit() for t in (lo, hi)]
+    levels = [dy - t for _, _, _, lo, hi, _ in measures for t in (lo, hi)]
+    for side, edges, ends, tier, label in (
+            ('top', opening_edges, (left, right), 2.5, '문·창 위치'),
+            ('top', [], (left, right), 5, '전체 폭'),
+            ('bottom', furniture_edges, (left, right), 2.5, '가구 위치'),
+            ('left', levels, (top, bottom), 2.5, '높이 구간'),
+            ('left', [], (top, bottom), 5, '전체 높이')):
+        low, high = ends
+        cuts = [low, *merged([t for t in edges if low+unit < t < high-unit], gap=unit), high]
+        if edges and len(cuts) < 3:
+            continue
+        out += dimension_chain(side, cuts, unit*tier, edit=f'{code}:{label}', bounds=bounds, scale=.88)
+    floor_y = dy - z0 * MM
+    out.append(f'<path d="M{left:.1f},{floor_y:.1f} H{right+unit*1.3:.1f}" stroke-dasharray="{unit*.28:.1f} {unit*.18:.1f}"/>'
+               f'<text x="{right+unit*1.5:.1f}" y="{floor_y:.1f}" stroke="none" font-size="{fs*.58:.1f}">±0</text></g>')
+    title_block(right + pad, sheet_bottom + unit, f'E-0{axis + 1}', f'입면 {code}', [
+        ('축척', '1:100 · mm', None), ('모델 폭', f'{fmt(view["w"])} mm', None),
+        ('모델 높이', f'{fmt(view["d"])} mm', None), ('바닥 기준', '±0 mm', None)], axis)
+    sheet_bottom += view['d'] + unit * 27
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
 (WEB / 'plan.svg').write_text('\n'.join(out), encoding='utf-8')

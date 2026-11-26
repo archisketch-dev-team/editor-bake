@@ -2177,10 +2177,32 @@ await (async function presentation() {
   #pvCadHits circle[aria-pressed=true] { fill:#3030dc33;stroke:#3030dc;stroke-width:2px; }
   #pvCadHits circle:focus { stroke:#3030dc; }
   .pv-info-cad .pv-note { display:none; }
+  #pvCadInfoBody { font-size:13px; line-height:1.5; }
+  #pvCadInfoBody dl { margin:0 0 12px; }
+  #pvCadInfoBody dl div { display:grid; grid-template-columns:5em 1fr; gap:8px; padding:5px 0; border-bottom:1px solid var(--line); }
+  #pvCadInfoBody dt { color:var(--sub); }
+  #pvCadInfoBody dd { margin:0; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  #pvCadInfoBody details { padding:8px 0; border-top:1px solid var(--line); }
+  #pvCadInfoBody summary { cursor:pointer; font-weight:600; }
+  #pvCadInfoBody li { margin:6px 0; }
+  #pvCadInfoBody table { width:100%; border-collapse:collapse; margin-top:6px; font-variant-numeric:tabular-nums; }
+  #pvCadInfoBody td, #pvCadInfoBody th { padding:5px 3px; text-align:right; border-bottom:1px solid var(--line); }
+  #pvCadInfoBody th { color:var(--sub); font-size:11px; }
+  #pvCadInfoBody td:first-child, #pvCadInfoBody th:first-child { text-align:left; }
+  #pvCadInfoBody form { display:grid; gap:8px; margin-top:8px; }
+  #pvCadInfoBody select, #pvCadInfoBody input { min-width:0; width:100%; max-width:100%; padding:6px; border:1px solid var(--line); border-radius:6px; font:inherit; color:var(--ink); background:#fff; }
+  #pvCadInfoBody .pv-btn { height:32px; }
+  #pvCadInfoBody form small { color:var(--sub); }
   .pv-cad img { display:block; user-select:none; -webkit-user-drag:none; max-width:none; }
   .pv-cadbar { position:absolute; right:16px; bottom:20px; display:flex; gap:8px; padding:6px; z-index:6; }
   #pvCadView { border:1px solid #ddd;background:white;color:#23252a;border-radius:8px;padding:4px; }
   .pv-cadbar.hide { display:none; }
+  @media (max-width:760px) {
+    .pv-cadbar:has(#pvCadDetails:not([hidden])) { left:8px; right:8px; gap:4px; margin-bottom:var(--sheet); }
+    .pv-cadbar .pv-btn { flex:none; padding-inline:6px; font-size:12px; }
+    .pv-cadbar .pv-btn svg { width:15px; height:15px; }
+    #pvCadView { min-width:0; flex:1; }
+  }
   .pv-hint { position:absolute; left:50%; top:calc(var(--top) + 16px); transform:translateX(-50%); font-size:12px; line-height:16px; color:var(--sub); z-index:4;
              background:#fff; padding:6px 12px; border-radius:999px; box-shadow:0 2px 10px rgba(28,25,37,.1); transition:opacity .6s; pointer-events:none; white-space:nowrap; }
   .pv-tourbar { position:absolute; left:50%; top:calc(var(--top) + 16px); transform:translateX(-50%); display:flex; gap:4px; z-index:5;
@@ -2444,14 +2466,16 @@ await (async function presentation() {
     <div class="pv-card pv-cadbar hide" id="pvCadBar">
       <select id="pvCadView" aria-label="도면 방향" hidden></select>
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
+      <button class="pv-btn" id="pvCadDetails" aria-expanded="false" aria-controls="pvInfo" hidden>도면 정보</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
     <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
     <div class="pv-card pv-dock" id="pvDock"></div>
     <aside class="pv-card pv-info" id="pvInfo" aria-label="선택한 가구">
       <div class="pv-handle"></div>
-      <div class="pv-ih"><h2>선택한 가구</h2><button class="pv-btn" id="pvDesel">선택 해제</button></div>
+      <div class="pv-ih"><h2 id="pvInfoTitle">선택한 가구</h2><button class="pv-btn" id="pvDesel">선택 해제</button></div>
       <h3 id="pvPName"></h3><div class="pv-psub" id="pvPSub"></div>
       <dl class="pv-dl" id="pvPDl"></dl>
+      <div id="pvCadInfoBody" hidden></div>
       <p class="pv-note">가구와 그림자는 고정되어 있어요. 선택하면 확대해서 정보만 보여줘요.</p>
     </aside>
     <div class="pv-tourbar" id="pvTourBar" aria-hidden="true"></div>
@@ -2890,6 +2914,29 @@ await (async function presentation() {
   const sheet = el('pvCadSheet'), hits = el('pvCadHits');
   const planLabel = '가구 배치 평면도';
   const viewMenu = el('pvCadView'), viewBoxes = new Map();
+  const cadDetails = el('pvCadDetails');
+  const cadFile = 'plan.svg', cadEditKey = 'scene-bake:cad:' + new URL(cadFile, location.href).pathname;
+  let cadData = null, cadDocument = null, cadImageUrl = null;
+  let cadInfoOpen = innerWidth >= 1060;
+  let cadEdits = {};
+  const cadFields = new Map();
+  function applyCadEdits() {
+    for (const [key, { node, original }] of cadFields) node.textContent = cadEdits[key] ?? original;
+    if (cadImageUrl) URL.revokeObjectURL(cadImageUrl);
+    cadImageUrl = Object.keys(cadEdits).length ? URL.createObjectURL(new Blob(
+      [new XMLSerializer().serializeToString(cadDocument)], { type:'image/svg+xml' })) : null;
+    cadImg.src = el('pvCadDl').href = cadImageUrl || cadFile;
+  }
+  cadDetails.onclick = () => {
+    if (selected || cadSelection) {
+      cadInfoOpen = true;
+      clearSel();
+    } else {
+      cadInfoOpen = !cadInfoOpen;
+      renderInfo();
+    }
+    cad.fit(active);
+  };
   let selectNumber = () => {};
   const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
   cad.fit = r => {
@@ -2903,8 +2950,11 @@ await (async function presentation() {
     const inset = [(y - vy) / vh, (vx + vw - x - w) / vw, (vy + vh - y - h) / vh, (x - vx) / vw];
     sheet.style.clipPath = viewBox === cad.vb ? '' : 'inset(' + inset.map(n => Math.max(0, n) * 100 + '%').join(' ') + ')';
     const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132, bottom = W0 < 760 ? 170 : 96;   // clear of the bars
-    const L = W0 >= 760 && rooms.length ? 284 : 0, W = W0 - L;                                          // and of the left panel
-    const Hv = H - top - bottom;
+    const L = W0 >= 760 && rooms.length ? 284 : 0;
+    const panel = el('pvInfo');
+    const R = W0 >= 1060 && panel.classList.contains('show') ? panel.offsetWidth + 24 : 0;
+    const W = W0 - L - R;
+    const Hv = Math.max(60, H - top - bottom);
     cad.rot = viewMenu.hidden && (W < Hv) !== (vw < vh) ? 90 : 0;
     const [bw, bh] = cad.rot ? [box[3], box[2]] : [box[2], box[3]];                    // on screen
     const k = Math.min(W / (bw * 1.1), Hv / (bh * 1.1));                               // screen px per mm
@@ -2942,11 +2992,26 @@ await (async function presentation() {
     box.append(txt('b', '', 'CAD 평면도가 아직 없어요'), txt('span', '', '이 결과는 CAD 평면도 기능 전에 만들어졌어요. 에디터에서 고품질 3D 변환을 다시 하면 함께 만들어져요.'));
     cadBox.append(box);
   };
-  fetch('plan.svg').then(r => (r.ok ? r.text() : null)).then(text => {
+  fetch(cadFile).then(r => (r.ok ? r.text() : null)).then(text => {
     const m = text && text.match(/viewBox="([-\d. ]+)"/);
     if (!m) return noPlan();
     cad.vb = m[1].trim().split(/\s+/).map(Number);
     const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+    const metadata = doc.getElementById('cad-data');
+    if (metadata) {
+      cadDocument = doc;
+      try {
+        cadData = JSON.parse(metadata.textContent);
+        const saved = JSON.parse(localStorage.getItem(cadEditKey) || '{}');
+        for (const node of doc.querySelectorAll('[data-edit]')) {
+          const key = node.dataset.edit;
+          cadFields.set(key, { node, original:node.textContent });
+          if (typeof saved?.[key] === 'string') cadEdits[key] = saved[key];
+        }
+      } catch (error) { console.warn('CAD 정보 읽기 실패', error); }
+      cadDetails.hidden = !cadData;
+      if (cad.on) renderInfo();
+    }
     cad.mmPerMeter = Number(doc.documentElement.getAttribute('data-mm-per-meter')) || 1000;
     const planBox = doc.documentElement.getAttribute('data-plan-box');
     if (planBox && doc.querySelector('[data-view-name]')) {
@@ -2997,9 +3062,11 @@ await (async function presentation() {
       };
       hits.append(badge);
     }
-    cadImg.onload = () => { if (cad.on) cad.fit(active); };
-    cadImg.src = 'plan.svg';
-    el('pvCadDl').href = 'plan.svg';
+    cadImg.onload = () => {
+      cadImg.onload = null;
+      if (cad.on) cad.fit(active);
+    };
+    applyCadEdits();
   }).catch(noPlan);
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
@@ -3108,26 +3175,141 @@ await (async function presentation() {
       }
     }
   }
+  function renderCadInfo(body) {
+    const elevation = cadData.elevations?.[viewMenu.value];
+    const plan = cadData.plan;
+    const code = elevation?.code || 'P';
+    const mm = value => fmt(value) + ' mm';
+    const size = values => values.map(fmt).join(' × ') + ' mm';
+    const heading = elevation ? cadEdits[code + ':도면 제목'] || viewMenu.value
+      : viewMenu.value === '전체 도면' ? viewMenu.value : '가구 배치 평면도';
+    const summary = h('dl');
+    const rows = elevation
+      ? [['도면 번호', 'E-0' + (code === 'A' ? 1 : 2)], ['모델 폭', mm(elevation.width)],
+         ['모델 높이', mm(elevation.height)], ['바닥 기준', '±0 mm']]
+      : [['도면 번호', 'P-01'], ['모델 크기', size([plan.width, plan.depth])],
+         ['바닥 면적', plan.area.toLocaleString('ko-KR', { maximumFractionDigits:2 }) + ' ㎡'], ['평면 절단', mm(plan.cut)]];
+    rows.push(['축척 · 단위', cadData.scale + ' · ' + cadData.unit]);
+    rows.unshift(['프로젝트', cadEdits['P:프로젝트'] || cadData.project || '인테리어']);
+    for (const [label, value] of rows) {
+      const group = h('div');
+      group.append(txt('dt', '', label), txt('dd', '', value));
+      summary.append(group);
+    }
+    body.replaceChildren(summary);
+    el('pvPName').textContent = heading;
+    const list = (title, entries) => {
+      if (!entries.length) return;
+      const section = h('details'), ul = h('ul');
+      section.append(txt('summary', '', title + ' · ' + entries.length), ul);
+      for (const entry of entries) ul.append(txt('li', '', entry));
+      body.append(section);
+    };
+    if (elevation) {
+      const section = h('details'), table = h('table'), head = h('thead'), data = h('tbody');
+      const labels = h('tr');
+      for (const label of ['번호', '폭', '높이', '바닥부터']) labels.append(txt('th', '', label));
+      head.append(labels);
+      for (const item of elevation.items) {
+        const entry = h('tr');
+        for (const cell of [item.id, fmt(item.width), fmt(item.height), fmt(item.base)]) entry.append(txt('td', '', cell));
+        data.append(entry);
+      }
+      table.append(head, data);
+      section.append(txt('summary', '', '입면 상세 치수 · mm'), table);
+      body.append(section);
+    } else {
+      list('공간 치수', cadData.rooms.map((room, i) =>
+        (cadEdits['P:공간 이름:' + (i + 1)] || room.name) + ' · ' + size(room.size) + ' · ' + room.area + ' ㎡'));
+      list('문 · 창 치수', cadData.openings.map(item =>
+        item.id + ' ' + (item.kind === 'door' ? '문' : '창') + ' · ' + size([item.width, item.height]) + ' · 하단 ' + mm(item.base)));
+      list('가구 치수', [...cadDocument.querySelectorAll('[data-row]')].map(row =>
+        row.dataset.row + '. ' + row.dataset.name + ' · ' + row.dataset.size + ' · ' + row.dataset.count + '개'));
+    }
+    const fields = [...cadFields].filter(([key]) => key.startsWith(code + ':') || viewMenu.value === '전체 도면');
+    if (!fields.length) return;
+    const editor = h('details'), form = h('form'), select = h('select'), value = h('input');
+    const message = txt('small', '', '도면에 적힌 값만 바뀝니다. 모델 치수는 유지됩니다.');
+    const status = txt('small', '', '');
+    status.setAttribute('role', 'status');
+    select.setAttribute('aria-label', '수정할 도면 표기');
+    value.setAttribute('aria-label', '도면 표기 값');
+    value.required = true;
+    value.maxLength = 40;
+    const sideName = { top:'위', bottom:'아래', left:'왼쪽', right:'오른쪽' };
+    for (const [key, field] of fields) {
+      const label = key.split(':').map(k => sideName[k] || k).join(' · ');
+      select.add(new Option(label + ' (' + field.original + ')', key));
+    }
+    const loadField = () => {
+      const { node, original } = cadFields.get(select.value);
+      value.inputMode = node.dataset.numeric ? 'decimal' : 'text';
+      value.value = cadEdits[select.value] ?? original;
+      status.textContent = '';
+    };
+    const write = reset => {
+      const field = cadFields.get(select.value);
+      const entered = value.value.trim();
+      if (!reset && (!entered || field.node.dataset.numeric && !/^\d{1,9}(?:\.\d{1,2})?$/.test(entered.replaceAll(',', '')))) {
+        status.textContent = field.node.dataset.numeric ? '치수는 숫자로 입력해 주세요.' : '글자를 입력해 주세요.';
+        return;
+      }
+      if (reset || entered === field.original) delete cadEdits[select.value];
+      else cadEdits[select.value] = entered;
+      let saved = true;
+      try { localStorage.setItem(cadEditKey, JSON.stringify(cadEdits)); } catch { saved = false; }
+      applyCadEdits();
+      loadField();
+      if (select.value === code + ':도면 제목') el('pvPName').textContent = cadEdits[select.value] || field.original;
+      if (select.value === 'P:프로젝트') summary.querySelector('dd').textContent = cadEdits[select.value] || cadData.project || '인테리어';
+      status.textContent = saved ? '도면과 SVG 저장에 반영했습니다.' : '현재 도면과 SVG에 반영했습니다.';
+    };
+    select.onchange = loadField;
+    form.onsubmit = e => { e.preventDefault(); write(false); };
+    const save = txt('button', 'pv-btn primary', '적용');
+    const reset = txt('button', 'pv-btn', '이 항목 원래대로');
+    reset.type = 'button';
+    reset.onclick = () => write(true);
+    const buttons = h('div', 'pv-stools');
+    buttons.append(save, reset);
+    form.append(select, value, buttons, message, status);
+    editor.append(txt('summary', '', '치수·글자 편집'), form);
+    loadField();
+    summary.after(editor);
+  }
   function renderInfo() {
     const box = el('pvInfo');
     const hasSelection = !!(selected || cadSelection);
-    box.classList.toggle('show', hasSelection);
-    box.classList.toggle('pv-info-cad', !!cadSelection);
+    const showCad = cad.on && !!cadData && cadInfoOpen && !hasSelection;
+    const shown = hasSelection || showCad;
+    box.classList.toggle('show', shown);
+    box.classList.toggle('pv-info-cad', !!cadSelection || showCad);
     root.classList.toggle('pv-has-sel', hasSelection);
+    cadDetails.setAttribute('aria-expanded', String(showCad));
+    const body = el('pvCadInfoBody'), sub = el('pvPSub'), dl = el('pvPDl');
+    body.hidden = !showCad;
+    sub.hidden = dl.hidden = showCad;
+    el('pvInfoTitle').textContent = showCad ? '도면 정보' : '선택한 가구';
+    el('pvDesel').textContent = showCad ? '닫기' : '선택 해제';
+    box.setAttribute('aria-label', showCad ? '도면 정보' : '선택한 가구');
+    if (showCad) renderCadInfo(body);
     if (hasSelection) {
       const s = selected;
       el('pvPName').textContent = cadSelection ? cadSelection.number + '. ' + cadSelection.name : s.label;
       el('pvPSub').textContent = s ? [s.room.name, s.p.category].filter(Boolean).join(' · ') : '';
-      const dl = el('pvPDl'); dl.replaceChildren();
+      dl.replaceChildren();
       const row = (k, v, note, cls) => { const d = h('div', cls); d.append(txt('dt', '', k)); const dd = txt('dd', '', v); if (note) dd.append(txt('small', '', note)); d.append(dd); dl.append(d); };
       if (s) row('공간', s.room.name, '', 'pv-wide');
       if (s?.p.category) row('분류', s.p.category, '', 'pv-wide');
       if (cadSelection) row('수량', cadSelection.count + '개');
       row('크기', cadSelection ? cadSelection.size : sizeOf(s), '모델 기준 · 가로 × 깊이 × 높이');
     }
-    // phones: the dock and the layer button sit above the sheet
-    requestAnimationFrame(() => root.style.setProperty('--sheet', hasSelection && isPhone() ? box.offsetHeight + 8 + 'px' : '0px'));
   }
+  const infoPanel = el('pvInfo');
+  new ResizeObserver(() => {
+    const height = infoPanel.classList.contains('show') && isPhone() ? infoPanel.offsetHeight + 8 : 0;
+    root.style.setProperty('--sheet', height + 'px');
+  }).observe(infoPanel);
   function renderCrumb() {
     const c = el('pvCrumb'); c.replaceChildren();
     const part = (t, fn) => { const b = txt('button', '', t); b.onclick = fn; c.append(b); };
@@ -3148,7 +3330,10 @@ await (async function presentation() {
   const setLayer = on => { layerOn = on; setSw('pvSwLayer', on); el('pvLayerBtn').setAttribute('aria-pressed', on); el('pvLayerBtn').classList.toggle('on', on); placeLabels(); requestRender(); };
   el('pvSwLayer').onclick = () => setLayer(!layerOn); el('pvLayerBtn').onclick = () => setLayer(!layerOn);
   el('pvSwPick').onclick = () => { pickOn = !pickOn; setSw('pvSwPick', pickOn); if (!pickOn) clearSel(); };
-  el('pvDesel').onclick = () => clearSel();
+  el('pvDesel').onclick = () => {
+    if (cad.on && !selected && !cadSelection) cadDetails.click();
+    else clearSel();
+  };
   el('pvLayerBtn').classList.add('on');
 
   function resetSelection() {
