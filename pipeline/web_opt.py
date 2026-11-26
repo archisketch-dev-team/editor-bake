@@ -130,7 +130,7 @@ if USE_LOD and LODS is None:
             LODS[lod].update(model=LODS[target]['model'], fallback_to=target)
     if LODS.get('inst'):
         # instanced products (furn_inst.py / furn_lod.py): the same compression per level
-        for lod in LOD_LEVELS:
+        for lod in LOD_LEVELS + ('lod3',):        # lod3: the coarse far level of instanced products
             e = LODS['inst'].get(lod)
             if not e or e['model'].endswith('.opt.glb'):
                 continue

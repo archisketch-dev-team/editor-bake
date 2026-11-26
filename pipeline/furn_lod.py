@@ -27,6 +27,7 @@ MIN_SHARE of LOD0's triangles is not written: its slot names LOD0 ('same_as').
 """
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -61,6 +62,15 @@ DROP_PART_M = float(os.environ.get('EB_LOD2_DROP_PART_M', '0'))      # furn_far.
 # Instanced products' LOD2 error (furn_inst.py). Blender MCP check on a dining chair (2026-11-25): 5 cm kept 269 of 2,178
 # triangles but bent the backrest (85 % of the LOD0 silhouette); 1 cm keeps 422 with 99 % of it, no black texels in either.
 INST_LOD2_ERROR = float(os.environ.get('EB_INST_LOD2_ERROR', '0.006'))
+# Instanced products seen small (under ~60 px, web/index.html INST_FAR_PX) get a coarse 'far' level (lod3): the office's
+# 636 chairs and desks drew 15.9 M triangles at the overview because LOD1 / LOD2 kept 88 % / 55 % (2026-11-26, 23 fps).
+# The shape-first LOD1 / LOD2 stay for anything seen larger, so the coarse form never shows up close.
+INST_FAR_ERROR = float(os.environ.get('EB_INST_FAR_ERROR', '0.03'))
+INST_FAR_RATIO = float(os.environ.get('EB_INST_FAR_RATIO', '0.08'))
+INST_FAR_DROP_M = float(os.environ.get('EB_INST_FAR_DROP_M', '0.03'))
+# Topology is free at this level (meshoptimizer simplifySloppy): a face may read a little of the lightmap gutter or join
+# two parts, which does not show under 60 px.
+INST_FAR_MODE = 'sloppy'   # pipeline/sloppy.mjs: the regular tool locks open borders, so chairs kept 64-82 % at 3 cm
 # EB_LOD_ABSOLUTE=1 (default): the errors are metres in the scene. One primitive spans a whole flat
 # (material x lightmap tile), so a share of its extent (=0) allowed ~10 cm at 0.01 and the inner
 # layer of thin cloth (1-9 mm below the outer one) came through as black patches on rugs / blankets.
@@ -184,7 +194,7 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 9, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'source_level': SOURCE, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+SETTINGS = {'version': 9, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'inst_far': [INST_FAR_ERROR, INST_FAR_RATIO, INST_FAR_DROP_M, INST_FAR_MODE], 'source_level': SOURCE, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
             'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns],
             # web_opt.py reuses the LODs while these settings match: a furn_far.py change must rebuild LOD2
             'far_code': __import__('hashlib').sha1(Path(__file__).with_name('furn_far.py').read_bytes()).hexdigest()[:12],
@@ -289,6 +299,34 @@ for lod in ERRORS:
                  'target_triangles': targets[lod], **constraints[lod],
                  'mode': MODES[lod].lstrip('-'),
                  'triangles': s['triangles'], 'bytes': s['bytes'], 'share': round(s['triangles'] / base['triangles'], 3)}
+def sloppy_glb(src, dst, ratio, err, tmp):
+    """lod3 of the instanced products: every node of src simplified by pipeline/sloppy.mjs, attributes kept per vertex."""
+    j, b = read_glb(src)
+    nodes, blob = [], [struct.pack('<I', len(j['nodes']))]
+    for node in j['nodes']:
+        p = j['meshes'][node['mesh']]['primitives'][0]
+        attrs = {k: accessor(j, b, v)[0].astype(np.float32) for k, v in p['attributes'].items()}
+        idx = accessor(j, b, p['indices'])[0].reshape(-1).astype(np.uint32)
+        pos = np.ascontiguousarray(attrs['POSITION'], np.float32)
+        blob += [struct.pack('<IIff', len(pos), len(idx), ratio, err), pos.tobytes(), idx.tobytes()]
+        nodes.append((node['name'], attrs))
+    fin, fout = tmp / 'sloppy_in.bin', tmp / 'sloppy_out.bin'
+    fin.write_bytes(b''.join(blob))
+    r = subprocess.run(['node', str(Path(__file__).with_name('sloppy.mjs')), str(fin), str(fout)],
+                       capture_output=True, text=True, env={**os.environ, 'EB_LOD_TOOL': str(TOOL)})
+    if r.returncode:
+        raise SystemExit('sloppy.mjs failed (inst lod3)\n' + r.stderr[-1500:])
+    data, o, out = fout.read_bytes(), 0, []
+    for name, attrs in nodes:
+        n = struct.unpack_from('<I', data, o)[0]; o += 4
+        idx = np.frombuffer(data, np.uint32, n, o); o += 4 * n
+        used = np.unique(idx)
+        remap = np.zeros(len(attrs['POSITION']), np.uint32); remap[used] = np.arange(len(used), dtype=np.uint32)
+        out.append((name, {k: v[used] for k, v in attrs.items()}, remap[idx]))
+    import furn_inst
+    furn_inst.write_glb(dst, out)
+
+
 # ---- instanced products (furn_inst.py): one shared geometry per product, LOD1 / LOD2 of it the same way.
 # Positions are metres already (no node scale), so the errors go to the tool as they are.
 inst_src = WEB / 'furniture_inst.glb'
@@ -301,26 +339,36 @@ if inst_src.exists():
     with tempfile.TemporaryDirectory(dir=WEB) as tmp:
         stem = Path(tmp) / 'inst'
         prev = inst_src
-        for level, lod in enumerate(('lod1', 'lod2'), start=1):
-            target = max(1, int(ib * (RATIO if level == 1 else LOD2_RATIO)))
+        for level, lod in enumerate(('lod1', 'lod2', 'lod3'), start=1):
+            target = max(1, int(ib * {1: RATIO, 2: LOD2_RATIO, 3: INST_FAR_RATIO}[level]))
             ratio = min(1.0, target / max(summary(prev)['triangles'], 1))
-            err = ERRORS[lod] if lod == 'lod1' else min(ERRORS[lod], INST_LOD2_ERROR)
-            r = subprocess.run(['node', str(script), str(prev), str(stem), str(err), '--codec=none', MODES[lod],
-                                f'--target-ratio={ratio}', '--absolute-error'], capture_output=True, text=True, cwd=TOOL)
-            if r.returncode:
-                raise SystemExit(f'geometry_glb.js failed (inst {lod})\n' + r.stderr[-1500:])
+            err = {1: ERRORS['lod1'], 2: min(ERRORS['lod2'], INST_LOD2_ERROR), 3: INST_FAR_ERROR}[level]
+            drop_m = INST_FAR_DROP_M if lod == 'lod3' else DROP_PART_M
             out = WEB / f'furniture_inst_{lod}.glb'
-            os.replace(stem.with_name(f'inst.{round(err * 1e6)}ppm.glb'), out)
-            stem.with_name('inst.json').unlink(missing_ok=True)
+            if lod == 'lod3':
+                sloppy_glb(prev, out, ratio, err, Path(tmp))
+            else:
+                r = subprocess.run(['node', str(script), str(prev), str(stem), str(err), '--codec=none', MODES[lod],
+                                    f'--target-ratio={ratio}', '--absolute-error'], capture_output=True, text=True, cwd=TOOL)
+                if r.returncode:
+                    raise SystemExit(f'geometry_glb.js failed (inst {lod})\n' + r.stderr[-1500:])
+                os.replace(stem.with_name(f'inst.{round(err * 1e6)}ppm.glb'), out)
+                stem.with_name('inst.json').unlink(missing_ok=True)
+            # the next level simplifies this one before the merge below (merged far nodes are no valid tool input)
+            raw = Path(tmp) / f'inst_{lod}_raw.glb'
+            shutil.copyfile(out, raw)
             dropped, far_meshes = 0, {}
-            if lod == 'lod2' and DROP_PART_M > 0:
+            # LOD2 / far: small parts dropped (drop_m > 0) and the opaque materials merged into one draw per product
+            # (MERGE). The merge used to run only together with the part drop, so drop 0 left it out.
+            if lod != 'lod1' and (drop_m > 0 or MERGE):
                 ij, ib_ = read_glb(out)
                 nodes = []
                 for node in ij['nodes']:
                     p = ij['meshes'][node['mesh']]['primitives'][0]
                     attrs = {k: accessor(ij, ib_, v)[0].astype(np.float32) for k, v in p['attributes'].items()}
                     idx = accessor(ij, ib_, p['indices'])[0].reshape(-1).astype(np.uint32)
-                    small = furn_far.small_part_triangles(attrs['POSITION'].astype(np.float64), idx, DROP_PART_M)
+                    small = (furn_far.small_part_triangles(attrs['POSITION'].astype(np.float64), idx, drop_m)
+                             if drop_m > 0 else np.zeros(len(idx) // 3, bool))
                     dropped += int(small.sum())
                     keep = idx.reshape(-1, 3)[~small]
                     if len(keep):
@@ -355,12 +403,12 @@ if inst_src.exists():
                 furn_inst.write_glb(out, nodes)
             s_ = summary(out)
             inst[lod] = {'model': out.name, 'max_error_m': err, 'triangles': s_['triangles'], 'share': round(s_['triangles'] / max(ib, 1), 3),
-                         'mode': MODES[lod].lstrip('-'), 'target_triangles': target, 'dropped_small_part_triangles': dropped,
+                         'mode': 'sloppy' if lod == 'lod3' else MODES[lod].lstrip('-'), 'target_triangles': target, 'dropped_small_part_triangles': dropped,
                          'far': far_meshes}
-            prev = out
+            prev = raw
     info['inst'] = inst
 else:
-    for n in ('furniture_inst_lod1.glb', 'furniture_inst_lod2.glb'):
+    for n in ('furniture_inst_lod1.glb', 'furniture_inst_lod2.glb', 'furniture_inst_lod3.glb'):
         (WEB / n).unlink(missing_ok=True)
 info.update(rules=RULES, lightmap='all LODs use the LOD0 lightmap on TEXCOORD_1', settings=SETTINGS)
 (WEB / 'furniture_lods.json').write_text(json.dumps(info, indent=1))

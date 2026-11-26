@@ -1084,11 +1084,11 @@ function updateLods(k) {
 // (product, level, lightmap tile, room probe), refilled every cull pass: each placement is culled against the view
 // and picks its own LOD (same rules as the cells), so a far office draws ~1 call per product x material x tile.
 const INST = manifest.furniture_inst || null;
-const INST_FILES = INST ? (LODS && LODS.inst ? [0, 1, 2].map(l => LODS.inst['lod' + l]?.model || null) : [INST.model, null, null]) : null;
+const INST_FILES = INST ? (LODS && LODS.inst ? [0, 1, 2, 3].map(l => LODS.inst['lod' + l]?.model || null) : [INST.model, null, null, null]) : null;
 const instRoot = new THREE.Group(); instRoot.name = 'furniture_inst';
 scene.add(instRoot);
-const instGeo = [null, null, null];
-const instLoading = [false, false, false];
+const instGeo = [null, null, null, null];
+const instLoading = [false, false, false, false];
 const instMats = new Map();
 const instState = { groups: [], buckets: new Map(), drawn: 0, files: INST_FILES };
 window.__inst = instState;
@@ -1106,7 +1106,7 @@ if (INST) {
 }
 async function loadInstLevel(level) {
   if (!INST || instGeo[level] || instLoading[level] || !INST_FILES[level]) return;
-  const same = [0, 1, 2].find(l => l !== level && instGeo[l] && INST_FILES[l] === INST_FILES[level]);
+  const same = [0, 1, 2, 3].find(l => l !== level && instGeo[l] && INST_FILES[l] === INST_FILES[level]);
   if (same !== undefined) { instGeo[level] = instGeo[same]; requestRender(); return; }
   instLoading[level] = true;
   try {
@@ -1140,7 +1140,7 @@ function instBucket(gi, G, level, tile, probe) {
   if (b) return b;
   const cap = G.cap.get(tile), meshes = [];
   // LOD2: the product's opaque materials come merged (furn_lod.py 'far', base colour per vertex): one call
-  let far = level === 2 && LODS && LODS.inst && LODS.inst.lod2 && LODS.inst.lod2.far ? LODS.inst.lod2.far[G.g.name] : null;
+  let far = instFar(G, level);
   if (far && !instGeo[level].get(far.mesh)) far = null;
   const list = far ? [{ name: far.mesh, far: true }, ...G.g.meshes.filter(m => !far.members.includes(m.name))] : G.g.meshes;
   for (const mesh of list) {
@@ -1183,11 +1183,16 @@ const _instSphere = new THREE.Sphere();
 // LOD2) was 6.5 M of the 11 M overview triangles at ~6 px each and the overview ran at 18-28 fps (2026-11-26).
 // A chair (3 k triangles) is only dropped under 1 px, so light furniture never vanishes.
 const INST_PX_PER_KTRI = LOW ? 0.3 : 0.2, INST_MAX_PX = LOW ? 18 : 12;
+// Under this on-screen size (px) a placement draws the coarse far level (lod3, furn_lod.py): the office's 636 chairs and
+// desks kept 15.9 M triangles at the overview on LOD2 (2026-11-26). Above it the shape-first LOD0-2 rule applies as before.
+const INST_FAR_PX = LOW ? 80 : 60;
+const instFar = (G, level) => (level >= 2 && LODS && LODS.inst && LODS.inst['lod' + level] && LODS.inst['lod' + level].far
+  ? LODS.inst['lod' + level].far[G.g.name] : null);
 function instTris(G, level) {
   G.tris ||= [];
   if (G.tris[level] === undefined && instGeo[level]) {
     let n = 0;
-    const far = level === 2 && LODS && LODS.inst && LODS.inst.lod2 && LODS.inst.lod2.far ? LODS.inst.lod2.far[G.g.name] : null;
+    const far = instFar(G, level);
     const names = far && instGeo[level].get(far.mesh) ? [far.mesh, ...G.g.meshes.map(m => m.name).filter(nm => !far.members.includes(nm))]
                                                          : G.g.meshes.map(m => m.name);
     for (const nm of names) { const g = instGeo[level].get(nm); if (g && g.index) n += g.index.count / 3; }
@@ -1202,7 +1207,7 @@ function updateInst(k) {
   const rule = LOD_RULE || { lod1_below: 0.3, lod2_below: 0.1 }, hyst = 1 + (LODS ? LODS.rules.hysteresis : 0.1);
   const avail = l => !!(instGeo[l] && instGeo[l].size);
   for (const b of instState.buckets.values()) b.n = 0;
-  let need = 3, instUpgrades = 0;
+  let need = 4, instUpgrades = 0;
   instState.drawn = 0;
   instState.groups.forEach((G, gi) => {
     for (const it of G.items) {
@@ -1213,13 +1218,14 @@ function updateInst(k) {
       if (LOD_PIN !== null) want = LOD_PIN;
       else {
         const share = px / H;
-        const l1 = rule.lod1_below * (it.level === 0 ? 1 : hyst), l2 = rule.lod2_below * (it.level === 2 ? hyst : 1);
+        const l1 = rule.lod1_below * (it.level === 0 ? 1 : hyst), l2 = rule.lod2_below * (it.level >= 2 ? hyst : 1);
         want = share < l2 ? 2 : share < l1 ? 1 : 0;
+        if (want === 2 && INST_FILES[3] && px < INST_FAR_PX * (it.level === 3 ? hyst : 1)) want = 3;
       }
       if (want < it.level && instUpgrades++ >= (cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL)) { want = it.level; lodPending = true; }
       it.level = want;
       if (!avail(want) && INST_FILES[want]) need = Math.min(need, want);
-      const level = [want, want + 1, want + 2, want - 1, want - 2].find(l => l >= 0 && l <= 2 && avail(l));
+      const level = [want, want + 1, want + 2, want - 1, want - 2, want - 3].find(l => l >= 0 && l <= 3 && avail(l));
       if (level === undefined) continue;
       const b = instBucket(gi, G, level, it.tile, it.probe);
       const i = b.n++;
@@ -1234,9 +1240,9 @@ function updateInst(k) {
     im.geometry.attributes.lmso.needsUpdate = true;
     im.boundingSphere = null; im.boundingBox = null;   // raycasts (furniture picking) recompute them
   }
-  if (canLoadLods && need < 3) void loadInstLevel(need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
+  if (canLoadLods && need < 4) void loadInstLevel(need === 0 && !avail(1) && INST_FILES[1] ? 1 : need);
 }
-if (INST) await loadInstLevel(LODS && LODS.inst ? 2 : 0);     // coarsest first, finer levels on demand
+if (INST) await loadInstLevel(LODS && LODS.inst ? (INST_FILES[3] ? 3 : 2) : 0);     // coarsest first, finer levels on demand
 // high: the original (not decimated) meshes with their uploaded materials, loaded on demand.
 async function loadHigh() {
   if (!fh && manifest.furniture_high) {
