@@ -267,6 +267,10 @@ function scheduleUpgrade() {
     upgradeRunning = upgradeTextures();
   }, 300);
 }
+// Once a KTX2 texture is on the GPU its CPU copy is dead weight: X9nDHZ04 kept 189 MB of mip data in the JS heap
+// (five 4096 lightmap sheets of 22 MB), next to the editor in the same browser process when opened in the modal.
+// Nothing sets needsUpdate on these textures again, so the data is not needed for a second upload.
+const releaseCpu = t => { t.onUpdate = null; for (const m of t.mipmaps || []) m.data = null; };
 async function upgradeTextures(onProgress) {
   upgradeStarted = true;
   const users = new Map();
@@ -283,6 +287,7 @@ async function upgradeTextures(onProgress) {
     full.anisotropy = prev.anisotropy; full.channel = prev.channel;
     full.minFilter = full.mipmaps && full.mipmaps.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
     full.userData.path = prev.userData.path; full.userData.ktxRel = prev.userData.ktx;   // A/B swap by path
+    full.onUpdate = releaseCpu;
     for (const u of users.get(prev)) u.value = full;
     cache.set(prev.userData.cacheKey, full);
     prev.dispose();
@@ -2277,7 +2282,11 @@ await (async function presentation() {
   .pv-label.on::before { background:var(--brand); }
   /* bottom view switch */
   .pv-dock { bottom:20px; padding:5px; gap:4px; border-radius:14px; border-color:#e8e6e4; background:rgba(255,255,255,.93); backdrop-filter:blur(10px); }
-  .pv-chip { padding:0 14px; }
+  /* three buttons of one size (design ds1: min 98 x 42, icon 16, gap 7); the labels differed in length,
+     so the buttons were 100 / 120 / 152 px wide */
+  .pv-dock { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); left:calc(50% + 134px); }   /* centre of the stage, right of the 268 px panel */
+  .pv-chip { min-width:112px; height:42px; padding:0 12px; justify-content:center; gap:7px; font-size:13px; font-weight:650; }
+  .pv-chip svg { width:16px; height:16px; flex:none; }
   .pv-chip .sh { display:none; }
   .pv-chip.on { background:var(--weak); color:var(--brand); }
   .pv-chip:focus-visible, .pv-btn:focus-visible, .pv-row:focus-visible, .pv-label:focus-visible, .pv-sw:focus-visible { outline:3px solid rgba(46,46,232,.32); outline-offset:2px; }
@@ -2585,10 +2594,21 @@ await (async function presentation() {
     : FOV_3D);
   const lensHalfW = () => Math.atan(Math.tan(THREE.MathUtils.degToRad(roomFov()) / 2) * camera.aspect);
   // a column or a wall right beside the camera fills a side of the picture: test both screen edges
+  // Ray tests only against what is on screen. scene.children with recursion also walked the hidden LOD levels and
+  // far copies (X9nDHZ04: 362k of 775k triangles hidden): a room click spent 77 ms in 26 rays (2026-11-26).
+  // Visibility only changes when a frame renders, so the list is kept for the current frame.
+  let visList = null, visFrame = -1;
+  function visibleMeshes() {
+    if (visFrame !== frame || !visList) {
+      visList = []; visFrame = frame;
+      scene.traverseVisible(o => { if (o.isMesh) visList.push(o); });
+    }
+    return visList;
+  }
   function sideBlocked(eye, look) {
     return [-1, 1].filter(s => {
       ray.set(eye, look.clone().applyAxisAngle(UP, s * lensHalfW() * 0.8)); ray.far = 1.2;
-      return ray.intersectObjects(scene.children, true).some(h => h.object.visible && h.object.isMesh);
+      return ray.intersectObjects(visibleMeshes(), false).some(h => h.object.visible && h.object.isMesh);
     }).length;
   }
   function roomPose(r) {
@@ -2608,7 +2628,7 @@ await (async function presentation() {
       const a = k / 16 * Math.PI * 2, dir = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
       const start = new THREE.Vector3(c.x, eyeY, c.z).addScaledVector(dir, half + 0.15);
       ray.set(start, dir); ray.far = want + 1;
-      const hit = ray.intersectObjects(scene.children, true).find(h => h.object.visible && h.object.isMesh);
+      const hit = ray.intersectObjects(visibleMeshes(), false).find(h => h.object.visible && h.object.isMesh);
       const clear = (hit ? hit.distance : want + 1) + half + 0.15;
       const d = Math.min(want, clear - 0.45);
       const eye = new THREE.Vector3(c.x, eyeY, c.z).addScaledVector(dir, d);
@@ -2642,10 +2662,10 @@ await (async function presentation() {
       for (const f of [0.05, 0.1, 0.18]) {
         const eye = corner.clone().addScaledVector(look, L * f);
         ray.set(eye, below); ray.far = eyeY + 0.3;
-        const floor = ray.intersectObjects(scene.children, true).find(h => h.object.visible && h.object.isMesh);
+        const floor = ray.intersectObjects(visibleMeshes(), false).find(h => h.object.visible && h.object.isMesh);
         if (!floor || floor.point.y > 0.3) continue;
         ray.set(eye, look); ray.far = L * (1 - f);
-        const hit = ray.intersectObjects(scene.children, true).find(h => h.object.visible && h.object.isMesh);
+        const hit = ray.intersectObjects(visibleMeshes(), false).find(h => h.object.visible && h.object.isMesh);
         const score = (hit ? hit.distance : L * (1 - f)) / L * (1 - 0.3 * sideBlocked(eye, look));
         if (!best || score > best.score) best = { eye, score, look, L: L * (1 - f) };
       }
@@ -2863,7 +2883,7 @@ await (async function presentation() {
     cadImg.onload = () => { if (cad.on) cad.fit(active); };
     cadImg.src = 'plan.svg';
     el('pvCadDl').href = 'plan.svg';
-  }).catch(noPlan).finally(() => chip(['CAD 평면도 보기', 'CAD'], () => setView('cad'), { view: 'cad' }, I.cadI));
+  }).catch(noPlan);
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
   let pinch = null;
@@ -2890,6 +2910,8 @@ await (async function presentation() {
 
   chip('3D 보기', () => setView('3d'), { view: '3d' }, I.cube).classList.add('on');
   chip(['평면도 보기', '평면도'], () => setView('plan'), { view: 'plan' }, I.grid);
+  // added with the other two (it used to wait for plan.svg, so the bar grew a button late and shifted)
+  chip(['CAD 평면도', 'CAD'], () => setView('cad'), { view: 'cad' }, I.cadI);
 
   // ---- 공간 목록 · 집기 목록 · 선택한 가구 (pieces come from scene_info.json; older bakes have rooms only)
   // Furniture is merged into the baked cells, so a piece is picked by its box, not by its mesh. Selecting only zooms
@@ -3033,7 +3055,7 @@ await (async function presentation() {
     for (let k = 0; k < 16; k++) {
       const a = k / 16 * Math.PI * 2, dir = new THREE.Vector3(Math.cos(a) * Math.cos(elev), Math.sin(elev), Math.sin(a) * Math.cos(elev));
       ray.set(look.clone().addScaledVector(dir, rad + 0.05), dir); ray.far = want;   // start outside the piece's own mesh
-      const hit = ray.intersectObjects(scene.children, true).find(o => o.object.visible && o.object.isMesh);
+      const hit = ray.intersectObjects(visibleMeshes(), false).find(o => o.object.visible && o.object.isMesh);
       const d = Math.min(want, hit ? rad + 0.05 + hit.distance - 0.3 : want);
       const score = d / want + 0.5 * Math.max(0, new THREE.Vector3(dir.x, 0, dir.z).normalize().dot(pref));
       if (d > rad * 1.05 && (!best || score > best.score)) best = { dir, d, score };
@@ -3086,7 +3108,7 @@ await (async function presentation() {
     hits.sort((a, b) => a.d - b.d);
     for (const hit of hits.slice(0, 6)) {
       ray.far = hit.d;
-      if (ray.intersectObjects(scene.children, true).some(o => o.object.visible && o.object.isMesh && o.distance < hit.d - 0.1)) continue;
+      if (ray.intersectObjects(visibleMeshes(), false).some(o => o.object.visible && o.object.isMesh && o.distance < hit.d - 0.1)) continue;
       // overlapping boxes (a table inside a bigger zone): the smaller one
       const vol = s => { const z = s.box.getSize(new THREE.Vector3()); return z.x * z.y * z.z; };
       return hits.filter(o => o.d <= hit.d + 0.3).map(o => o.s).sort((a, b) => vol(a) - vol(b))[0];
