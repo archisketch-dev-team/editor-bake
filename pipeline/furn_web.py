@@ -384,6 +384,18 @@ def colour(socket):
     return [round(float(x), 4) for x in list(socket.default_value)[:3]]
 
 
+GROUP_COLOUR = ('Diffuse', 'Base Color', 'Albedo')
+
+
+class Const:
+    """Stand-in for an unlinked socket (a group without that input)."""
+    is_linked = False
+    links = ()
+
+    def __init__(self, value):
+        self.default_value = value
+
+
 def high_material(mat):
     """glTF-style parameters of a GLTF_NODE / Principled material for the web high mode."""
     info = {'name': mat.name if mat else None, 'color': None, 'color_factor': [.8, .8, .8], 'normal': None,
@@ -403,6 +415,13 @@ def high_material(mat):
         # render engine floor / wall / ceiling finishes (wallpaper, flooring, paint): separate DI / ME / RO / NM maps
         di, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'NM', 'AP', 'EM', 'Emission Strength'))
         rough_s, metal_s, rough_ch, metal_ch, rome = sh.inputs['RO'], sh.inputs['ME'], 0, 0, None
+    elif sh.type == 'GROUP' and sh.node_tree and any(k in sh.inputs for k in GROUP_COLOUR):
+        # product shader groups other than GLTF_NODE ('Fabric Group': Diffuse, Glossiness, Normal, Falloff
+        # on the Mcalister cushions, 2026-11-26): colour and normal only, the rest stays at plain fabric values
+        di = next(sh.inputs[k] for k in GROUP_COLOUR if k in sh.inputs)
+        nm = sh.inputs['Normal'] if 'Normal' in sh.inputs else Const((0.0, 0.0, 0.0))
+        ap, em, es = Const(1.0), Const((0.0, 0.0, 0.0, 1.0)), Const(0.0)
+        rough_s, metal_s, rough_ch, metal_ch, rome = Const(.8), Const(0.0), 0, 0, None
     elif sh.type == 'BSDF_PRINCIPLED':
         di, nm, ap = sh.inputs['Base Color'], sh.inputs['Normal'], sh.inputs['Alpha']
         rough_s, metal_s, rough_ch, metal_ch = sh.inputs['Roughness'], sh.inputs['Metallic'], 0, 0

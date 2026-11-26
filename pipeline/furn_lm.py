@@ -451,7 +451,7 @@ if MODEL_CACHE and MODEL_CACHE_DIR is None:
     raise SystemExit('FURN_LM error: LM_MODEL_CACHE=1 needs LM_MODEL_CACHE_DIR')
 # mc4: UV2 no longer taken from the name-keyed .npy cache on a model-cache miss (mc3 entries
 # could hold such a UV2), so every mc3 entry is a miss.
-MODEL_CACHE_VER = 'mc4'   # bump when the clean-up or unwrap rules change
+MODEL_CACHE_VER = 'mc6'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too)
 # UV2 checks at the model stage (moved from lm_repack.py): a reused UV that squeezes part of
 # the surface far below the model's own texel density (wardrobe doors: 1.2 m2 triangles on a
 # few texels) is re-unwrapped once here; the scene atlas never edits UV2 again.
@@ -514,6 +514,10 @@ def prepare_model(o, src, key):
         b = np.empty(len(o.data.loops) * 2, np.float32); ru.data.foreach_get('uv', b)
         uv1_sha = hashlib.sha1(np.round(b, 6).tobytes()).hexdigest()
     t0 = time.perf_counter()
+    # Faces hidden in edit mode still render, but every edit-mode step below (weld, unwrap, pack)
+    # skips them: sofa ad10cf6c had 69,927 of 99,565 faces hidden, they kept the render UV copy
+    # (+-2.8), the 0-1 clamp flattened them and the lightmap came out as stretched stripes.
+    reveal(o.data)
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.mesh.remove_doubles(threshold=1e-4)
@@ -608,6 +612,12 @@ def save_model_cache(key, piece, mw=None, meta=None):
     bpy.data.meshes.remove(m)
 
 
+def reveal(me):
+    """Unhide every vertex / edge / face (object mode): edit-mode operators skip hidden ones."""
+    for items in (me.vertices, me.edges, me.polygons):
+        items.foreach_set('hide', np.zeros(len(items), bool))
+
+
 def lightmap_uv(piece, stored=None, force=False):
     """UV2 for one furniture piece in 0-1. Returns (fill, method, check).
 
@@ -623,6 +633,7 @@ def lightmap_uv(piece, stored=None, force=False):
     when the collection grows.
     """
     me = piece.data
+    reveal(me)
     render_name = next((l for l in me.uv_layers if l.active_render), me.uv_layers[0] if me.uv_layers else None)
     render_name = render_name.name if render_name else None
     while len(me.uv_layers) >= 6:
@@ -674,7 +685,9 @@ def lightmap_uv(piece, stored=None, force=False):
             info = auto_chart.unwrap(piece, UV, side, margin_px=2)
             fill = _uv_fill(me, UV)
             check['auto_chart'] = {**info, 'fill': round(fill, 4), 'side_px': round(side)}
-            if fill > 0.05:
+            # fill > 1: charts overlap outside the square (a pack that did not run); clamping them
+            # would flatten the faces onto the border, so fall back to Smart UV instead
+            if 0.05 < fill <= 1.0:
                 buf = np.empty(len(me.loops) * 2, np.float32)
                 me.uv_layers[UV].data.foreach_get('uv', buf)
                 me.uv_layers[UV].data.foreach_set('uv', np.clip(buf, 0, 1))

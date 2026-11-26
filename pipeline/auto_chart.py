@@ -58,6 +58,16 @@ def grow_charts(bm):
     return chart, c
 
 
+def _inside_unit(obj, uv_name, tol=1e-3):
+    """True when every UV of layer uv_name lies in [0, 1] (edit mode: read through bmesh)."""
+    bm = bmesh.from_edit_mesh(obj.data)
+    layer = bm.loops.layers.uv.get(uv_name)
+    if layer is None:
+        return True
+    uv = np.array([lp[layer].uv[:] for f in bm.faces for lp in f.loops], np.float32)
+    return not uv.size or (uv.min() >= -tol and uv.max() <= 1 + tol)
+
+
 def unwrap(obj, uv_name, tex_px, margin_px=2):
     """New UV2 in layer uv_name (must exist and be active). Returns stats dict."""
     me = obj.data
@@ -97,6 +107,15 @@ def unwrap(obj, uv_name, tex_px, margin_px=2):
         bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
                                 margin_method='FRACTION', margin=margin_px / max(64, tex_px))
         packed = 'blender'
+    if packed == 'uvpm' and not _inside_unit(obj, uv_name):
+        # UVPackmaster returned FINISHED but left the charts unpacked (sofa ad10cf6c, 1081 charts,
+        # 2026-11-26: fill 13.3, UVs up to +-2.8). The caller clamped them into 0-1, which flattened
+        # most faces onto the square's border: the lightmap came out as stretched stripes.
+        print('AUTO_CHART uvpm left charts outside 0-1, blender pack', flush=True)
+        bpy.ops.uv.select_all(action='SELECT')
+        bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
+                                margin_method='FRACTION', margin=margin_px / max(64, tex_px))
+        packed = 'blender (uvpm unpacked)'
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.mesh.mark_seam(clear=True)
     bpy.ops.object.mode_set(mode='OBJECT')
