@@ -93,6 +93,7 @@ def fill(values, covered, size, iterations=64):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import color_eval  # noqa: E402  (base colour of node chains the web cannot read)
 import lm_clean  # noqa: E402  (coverage raster, despeckle, seam-safe blur)
 
 # Post-denoise clean-up passes (masked 3x3 mean, covered texels of the same island only).
@@ -409,9 +410,17 @@ def high_material(mat):
     else:
         return info
     s = source_image(di)
+    ev = None if s or not di.is_linked else color_eval.evaluate(di, mat.name, TEX_MAX)
     if s:
         info['color'], info['mapping'] = save_tex(s[0]), s[2]
         info['color_factor'] = [1, 1, 1]
+    elif ev and ev[0] == 'image':
+        # a colour chain on the texture (Hue/Sat, Mix, Color Ramp ...): the evaluated result is the texture
+        info['color'], info['mapping'] = save_tex(ev[1]), ev[2]
+        info['color_factor'] = [1, 1, 1]
+        bpy.data.images.remove(ev[1])
+    elif ev:
+        info['color_factor'] = ev[1]
     else:
         info['color_factor'] = colour(di)
     s = source_image(nm)

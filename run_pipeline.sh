@@ -235,7 +235,7 @@ web_prepare() {
   fi
   done_stage web_prepare "$K_WG"
 }
-K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
+K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py color_eval.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
   if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
