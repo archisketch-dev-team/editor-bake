@@ -138,11 +138,16 @@ PY
 fi
 t_scene=$(( $(date +%s) - t0 ))
 
+# Blender of the pipeline settings (the bake uses the same one). The product LOD step needs it to unwrap
+# TEXCOORD_1 for catalog models that have none; it reads EB_BLENDER from the environment, not from BASE_ENV.
+eb_blender=$(sed -n 's/^EB_BLENDER=//p' "$BASE_ENV" | tail -1)
+
 # Cache registered product assets separately from scene-specific lightmaps. A manual prod run stays read only.
 if [ "$WRITE" = 1 ]; then
   lod_args=()
   if [ "$ENV_NAME" = prod ]; then lod_args=(--allow-prod-write); fi   # only queued prod jobs get here
-  python3 "$EB/pipeline/product_lod_s3.py" "$ENV_NAME" "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json" "${lod_args[@]}"
+  EB_BLENDER="${EB_BLENDER:-${eb_blender:-${BLENDER_BIN:-}}}" \
+    python3 "$EB/pipeline/product_lod_s3.py" "$ENV_NAME" "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json" "${lod_args[@]}"
 fi
 
 # 3) bake -> LOD (one job at a time on this PC)
@@ -154,7 +159,6 @@ t_bake=$(( $(date +%s) - t1 ))
 peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs/$NAME.time")
 
 # rooms + main furniture for the viewer room tour. Optional: a failure only removes the tour.
-eb_blender=$(sed -n 's/^EB_BLENDER=//p' "$BASE_ENV" | tail -1)
 "${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_info.py" -- "$RUN/web" \
   > "$ROOT/runs/$NAME.scene_info.log" 2>&1 || echo "scene_info failed (viewer without room tour)" >&2
 # CAD-style plan (web/plan.svg: walls cut at 1 m, doors, furniture, room area / size, dimensions). Optional too.
