@@ -2686,26 +2686,26 @@ await (async function presentation() {
         <button class="pv-btn" id="pvAllBtn" aria-label="전체 공간 보기">${ds('expand', 'ic-expand')}${ds('close', 'ic-close')}<span class="lb">전체 공간 보기</span></button>
         <div class="pv-options">
           <button class="pv-btn" id="pvOptions" aria-expanded="false" aria-controls="pvSettings" aria-label="옵션">${ds('settings')}<span class="lb">옵션</span></button>
-          <div id="pvSettings" hidden role="dialog" aria-label="뷰어 옵션">
-            <header class="pv-ph"><span class="pv-pi">${ds('settings')}</span><div class="pv-pt"><h2>뷰어 옵션</h2><p><span class="d">화질과 장면 표현을 조절해요</span><span class="m">표시와 화질을 조절해요</span></p></div>
-              <button class="pv-pclose" id="pvSettingsX" type="button" aria-label="옵션 닫기">${ds('close')}</button></header>
-            <section class="pv-od"><h3 class="pv-kicker">표시 옵션</h3>
-              <div class="pv-orow"><span class="pv-oi">${ds('eye')}</span><span class="pv-ol">공간 라벨 표시</span><button class="pv-sw" id="pvSwLayerM" role="switch" aria-checked="true" aria-label="공간 라벨 표시"><i></i></button></div>
-              <div class="pv-orow" id="pvOptPickM"><span class="pv-oi">${ds('cube')}</span><span class="pv-ol">가구 선택</span><button class="pv-sw" id="pvSwPickM" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div></section>
-            <h3 class="pv-kicker"><span class="pv-ki">${ds('cube')}</span>렌더링 품질</h3>
-            <div class="pv-qcard"><div class="pv-qtop"><label for="pvQuality">화질 단계</label><span class="pv-badge" id="pvBadge">자동</span></div>
-              <div class="pv-selw"><select id="pvQuality"><option value="0">최고 품질</option><option value="auto" selected>높음 · 자동</option><option value="1">보통</option><option value="2">낮음</option></select>${ds('chevron')}</div>
-              <p id="pvWarning" role="status"></p></div>
-            <h3 class="pv-kicker"><span class="pv-ki">${ds('sun')}</span>조명 밝기</h3>
-            <div class="pv-lcard"><div class="pv-ltop"><span class="pv-ll"><span class="pv-sun">${ds('sun')}</span>장면 밝기</span><output class="pv-lv" id="pvBrightnessValue">75%</output></div>
-              <input id="pvBrightness" type="range" min="25" max="150" value="75" step="5" aria-label="조명 밝기"><div class="pv-rl"><span>어둡게</span><span>밝게</span></div></div>
-            <h3 class="pv-kicker">성능</h3>
-            <div class="pv-pcard"><span class="pv-pic">${ds('sun')}</span><div class="pv-pcopy"><b>빛 번짐</b><small>밝은 곳이 번져 보이는 효과예요</small></div><label class="pv-swl"><input type="checkbox" id="pvBloom" aria-label="빛 번짐"><span></span></label></div>
-            <div class="pv-pcard"><span class="pv-pic">${ds('move')}</span><div class="pv-pcopy"><b>이동 중 해상도 낮추기</b><small>이동할 때 화면을 더 부드럽게 표시해요</small></div><label class="pv-swl"><input type="checkbox" id="pvFast" checked aria-label="이동 중 해상도 낮추기"><span></span></label></div>
-            <footer class="pv-pfoot"><span class="pv-pnote">${ds('info')}큰 도면에서 느리면 화질을 낮춰보세요</span><button class="pv-reset" id="pvReset" type="button">기본값 복원</button></footer>
-          </div>
         </div>
       </div>
+    </div>
+    <div id="pvSettings" hidden role="dialog" aria-label="뷰어 옵션">
+      <header class="pv-ph"><span class="pv-pi">${ds('settings')}</span><div class="pv-pt"><h2>뷰어 옵션</h2><p><span class="d">화질과 장면 표현을 조절해요</span><span class="m">표시와 화질을 조절해요</span></p></div>
+        <button class="pv-pclose" id="pvSettingsX" type="button" aria-label="옵션 닫기">${ds('close')}</button></header>
+      <section class="pv-od"><h3 class="pv-kicker">표시 옵션</h3>
+        <div class="pv-orow"><span class="pv-oi">${ds('eye')}</span><span class="pv-ol">공간 라벨 표시</span><button class="pv-sw" id="pvSwLayerM" role="switch" aria-checked="true" aria-label="공간 라벨 표시"><i></i></button></div>
+        <div class="pv-orow" id="pvOptPickM"><span class="pv-oi">${ds('cube')}</span><span class="pv-ol">가구 선택</span><button class="pv-sw" id="pvSwPickM" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div></section>
+      <h3 class="pv-kicker"><span class="pv-ki">${ds('cube')}</span>렌더링 품질</h3>
+      <div class="pv-qcard"><div class="pv-qtop"><label for="pvQuality">화질 단계</label><span class="pv-badge" id="pvBadge">자동</span></div>
+        <div class="pv-selw"><select id="pvQuality"><option value="0">최고 품질</option><option value="auto" selected>높음 · 자동</option><option value="1">보통</option><option value="2">낮음</option></select>${ds('chevron')}</div>
+        <p id="pvWarning" role="status"></p></div>
+      <h3 class="pv-kicker"><span class="pv-ki">${ds('sun')}</span>조명 밝기</h3>
+      <div class="pv-lcard"><div class="pv-ltop"><span class="pv-ll"><span class="pv-sun">${ds('sun')}</span>장면 밝기</span><output class="pv-lv" id="pvBrightnessValue">75%</output></div>
+        <input id="pvBrightness" type="range" min="25" max="150" value="75" step="5" aria-label="조명 밝기"><div class="pv-rl"><span>어둡게</span><span>밝게</span></div></div>
+      <h3 class="pv-kicker">성능</h3>
+      <div class="pv-pcard"><span class="pv-pic">${ds('sun')}</span><div class="pv-pcopy"><b>빛 번짐</b><small>밝은 곳이 번져 보이는 효과예요</small></div><label class="pv-swl"><input type="checkbox" id="pvBloom" aria-label="빛 번짐"><span></span></label></div>
+      <div class="pv-pcard"><span class="pv-pic">${ds('move')}</span><div class="pv-pcopy"><b>이동 중 해상도 낮추기</b><small>이동할 때 화면을 더 부드럽게 표시해요</small></div><label class="pv-swl"><input type="checkbox" id="pvFast" checked aria-label="이동 중 해상도 낮추기"><span></span></label></div>
+      <footer class="pv-pfoot"><span class="pv-pnote">${ds('info')}큰 도면에서 느리면 화질을 낮춰보세요</span><button class="pv-reset" id="pvReset" type="button">기본값 복원</button></footer>
     </div>
     <div class="pv-oscrim" id="pvOScrim"></div>
     <div class="pv-labels" id="pvLabels"></div>
@@ -3128,7 +3128,7 @@ await (async function presentation() {
   el('pvOScrim').onclick = () => toggleSettings(false);
   options.onclick = () => toggleSettings(settings.hidden);
   document.addEventListener('pointerdown', e => {
-    if (!settings.hidden && !options.parentElement.contains(e.target)) toggleSettings(false);
+    if (!settings.hidden && !settings.contains(e.target) && !options.contains(e.target)) toggleSettings(false);
   });
   quality.disabled = !LODS;
   quality.value = LOD_PIN === null ? 'auto' : String(LOD_PIN);
