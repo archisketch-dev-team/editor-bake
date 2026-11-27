@@ -16,6 +16,15 @@ JOB = {'projectId': 'p1', 'floorplanId': 'f1', 'bakeId': 'b1', 'renderUuid': 'u'
 KEY = 'projects/p1/bake/b1/status.json'
 
 
+def test_parse_snapshot_without_render_shot():
+    snapshot = {**JOB, 'env': c.ENV, 'snapshotId': 'snapshot-1', 'enterpriseId': 'enterprise-1'}
+    snapshot.pop('renderUuid')
+    assert c.parse_job(json.dumps(snapshot)) == {k: v for k, v in snapshot.items() if k != 'env'}
+    assert c.parse_job(json.dumps({**JOB, 'env': c.ENV})) == JOB
+    with pytest.raises(ValueError, match='ambiguous'):
+        c.parse_job(json.dumps({**snapshot, 'renderUuid': JOB['renderUuid']}))
+
+
 class FakeS3:
     def __init__(self):
         self.objects, self.version, self.puts, self.before_put = {}, 0, [], None

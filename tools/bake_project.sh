@@ -41,7 +41,7 @@ NAME="${4:-$ENV_NAME-$PROJECT}"
 WRITE=0
 if [ -n "${BAKE_JOB_ID:-}" ]; then
   [[ -n "$UUID" && -n "${BAKE_EXPECTED_FLOORPLAN:-}" && "$BAKE_JOB_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || {
-    echo "queued bakes require bakeId, renderUuid and floorplanId" >&2; exit 64;
+    echo "queued bakes require bakeId, sourceId and floorplanId" >&2; exit 64;
   }
   WRITE=1
 elif [ "$ENV_NAME" = dev ]; then
@@ -57,7 +57,18 @@ RUN="$ROOT/runs/$NAME"
 mkdir -p "$ROOT/runs" "$ROOT/scenes"
 t0=$(date +%s)
 
-# 1) Load the saved render version. Queued jobs pin a UUID even when the recent list changes.
+# 1) Load the request-specific scene input, or the render version for older requests.
+SCENE_INPUT_PREFIX=
+if [ -n "${BAKE_JOB_ID:-}" ] && [ -n "${BAKE_SOURCE_ENTERPRISE:-}" ]; then
+  FLOORPLAN="$BAKE_EXPECTED_FLOORPLAN"
+  [[ "$FLOORPLAN" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "invalid floorplanId" >&2; exit 64; }
+  allowed=",${BAKE_ALLOWED_ENTERPRISES:-421B6D0E746C4E6D},"
+  [[ "${allowed//[[:space:]]/}" == *",$BAKE_SOURCE_ENTERPRISE,"* ]] || {
+    echo "scene bake is not enabled for this enterprise" >&2; exit 66;
+  }
+  [ -n "${BAKE_ENGINE_BLEND:-}" ] || { echo "missing scene export engine" >&2; exit 126; }
+  SCENE_INPUT_PREFIX="projects/$PROJECT/bake/inputs/$FLOORPLAN/$UUID/"
+else
 ids=$(python3 - "$API" "$PROJECT" "$UUID" <<'PY'
 import json, os, sys, urllib.request
 api, pid, uuid = sys.argv[1:4]
@@ -93,6 +104,7 @@ print(shot['uuid'], fid)
 PY
 )
 read -r UUID FLOORPLAN <<< "$ids"
+fi
 if [ -n "${BAKE_EXPECTED_FLOORPLAN:-}" ] && [ "$FLOORPLAN" != "$BAKE_EXPECTED_FLOORPLAN" ]; then
   echo "render shot belongs to a different floorplan" >&2; exit 65
 fi
@@ -114,6 +126,7 @@ if [ ! -f "$SCENE" ] || { [ "$WRITE" = 1 ] && [ ! -f "$PRODUCT_SOURCES" ]; }; th
       ENV=$RENDER_ENV DEPLOYMENT=$ENV_NAME DEBUG=true ENABLE_CULLING=false DATA_DIR="$data_dir" \
         API_HOST="$API" CDN_URL="$CDN" BUCKET_NAME="$BUCKET" \
         BAKE_PRODUCT_LOD_SOURCES="$source_file" SCENE_BAKE_OUTPUT="$data_dir/space.blend" \
+        SCENE_BAKE_INPUT_PREFIX="$SCENE_INPUT_PREFIX" \
         "${BLENDER_BIN:?set BLENDER_BIN for queued bakes}" --background --python-exit-code 1 \
         "$BAKE_ENGINE_BLEND" --python render/script/render_script.py -- \
         "--uuid=$UUID" "--projectId=$PROJECT" "--env=$ENV_NAME"

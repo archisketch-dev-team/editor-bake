@@ -32,7 +32,7 @@ if ENV not in ENVIRONMENTS:
 VHOST = os.environ.get('BAKE_VHOST') or ENVIRONMENTS[ENV][0]
 BUCKET = os.environ.get('BAKE_BUCKET') or ENVIRONMENTS[ENV][1]
 RUNNER = Path(__file__).with_name('bake_project.sh').resolve()
-JOB_FIELDS = ('projectId', 'floorplanId', 'bakeId', 'renderUuid')
+JOB_FIELDS = ('projectId', 'floorplanId', 'bakeId')
 MAX_JOB_SECONDS = 6600
 CLAIM_SECONDS = 7000
 MAX_DELIVERIES = 3   # quorum queue x-delivery-count: give up after the third failed delivery
@@ -46,10 +46,16 @@ def parse_job(body):
         raise ValueError(f'only {ENV} bake requests are accepted')
     for field in JOB_FIELDS:
         value = job.get(field)
-        pattern = r'[A-Za-z0-9-]{8,64}' if field == 'renderUuid' else r'[A-Za-z0-9_-]{1,64}'
-        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+        if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', value):
             raise ValueError(f'invalid {field}')
-    return {field: job[field] for field in JOB_FIELDS}
+    fields = ('snapshotId', 'enterpriseId') if job.get('snapshotId') is not None else ('renderUuid',)
+    for field in fields:
+        value = job.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9-]{8,64}', value):
+            raise ValueError(f'invalid {field}')
+    if job.get('snapshotId') is not None and job.get('renderUuid') is not None:
+        raise ValueError('ambiguous scene bake source')
+    return {field: job[field] for field in (*JOB_FIELDS, *fields)}
 
 
 def read_status(s3, key):
@@ -114,7 +120,10 @@ def run_bake(job, poll=None):
     env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + env.get('PATH', os.defpath)
     # Do not pass broker credentials to Blender or the asset tools.
     env.pop('BAKE_AMQP_URL', None)
-    args = [str(RUNNER), ENV, job['projectId'], job['renderUuid'], job['bakeId']]
+    env.pop('BAKE_SOURCE_ENTERPRISE', None)
+    if 'snapshotId' in job:
+        env['BAKE_SOURCE_ENTERPRISE'] = job['enterpriseId']
+    args = [str(RUNNER), ENV, job['projectId'], job.get('snapshotId') or job['renderUuid'], job['bakeId']]
     last = ['']
 
     def pump(stream):
