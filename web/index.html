@@ -2278,7 +2278,7 @@ await (async function presentation() {
   .pv-top { box-shadow:none; }
   .pv-actions .lb .sh { display:none; }
   .pv-btn svg { stroke-width:1.8; }
-  .pv-side { left:0; top:var(--top); bottom:0; width:268px; max-height:none; border-radius:0; border-width:0 1px 0 0; box-shadow:none; }
+  .pv-side { left:0; top:var(--top); bottom:0; width:252px; max-height:none; border-radius:0; border-width:0 1px 0 0; box-shadow:none; }
   .pv-sh { padding:16px 14px 10px 20px; font-size:14px; line-height:20px; }
   .pv-shr { display:flex; align-items:center; gap:4px; }
   .pv-sh small { margin:0; font-size:12px; font-weight:500; }
@@ -2298,7 +2298,7 @@ await (async function presentation() {
   .pv-opts { margin:4px 12px 0; padding:12px 8px; }
   .pv-opt { min-height:36px; color:#5b5861; }
   /* stage caption + labels */
-  .pv-stagehead { position:absolute; z-index:5; left:284px; right:16px; top:calc(var(--top) + 16px); display:flex; align-items:flex-start; justify-content:space-between; gap:8px; pointer-events:none; }
+  .pv-stagehead { position:absolute; z-index:5; left:268px; right:16px; top:calc(var(--top) + 16px); display:flex; align-items:flex-start; justify-content:space-between; gap:8px; pointer-events:none; }
   .pv-stagehead > * { pointer-events:auto; }
   .pv-cap { display:grid; gap:2px; min-width:0; padding:8px 14px; border-radius:12px; background:rgba(255,255,255,.85); border:1px solid rgba(255,255,255,.7); backdrop-filter:blur(8px); box-shadow:0 2px 10px rgba(28,25,37,.06); }
   .pv-cap strong { font-size:14px; line-height:20px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -2317,7 +2317,7 @@ await (async function presentation() {
   .pv-dock { bottom:20px; padding:5px; gap:4px; border-radius:14px; border-color:#e8e6e4; background:rgba(255,255,255,.93); backdrop-filter:blur(10px); }
   /* three buttons of one size (design ds1: min 98 x 42, icon 16, gap 7); the labels differed in length,
      so the buttons were 100 / 120 / 152 px wide */
-  .pv-dock { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); left:calc(50% + 134px); }   /* centre of the stage, right of the 268 px panel */
+  .pv-dock { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); left:calc(50% + 126px); }   /* centre of the stage, right of the 252 px panel */
   .pv-chip { min-width:112px; height:42px; padding:0 12px; justify-content:center; gap:7px; font-size:13px; font-weight:650; }
   .pv-chip svg { width:16px; height:16px; flex:none; }
   .pv-chip .sh { display:none; }
@@ -2393,6 +2393,218 @@ await (async function presentation() {
   }
 `;
   document.head.appendChild(css);
+  const css2 = document.createElement('style');
+  css2.textContent = `
+  /* ---- ds3: responsive redesign (desktop panels, options dialog, phone sheets, immersive view) ---- */
+  .pv { --ink:#202433; --sub:#7b8291; --line:#e7e9ef; --brand:#3431d9; --weak:#f0efff; --top:56px; --sh:0 14px 42px rgba(23,32,52,.18); }
+  .pv svg:not([class]) { flex:none; }
+  /* header */
+  .pv-top { height:56px; padding:0 22px 0 18px; gap:12px; background:rgba(255,255,255,.98); border-bottom:1px solid #eceef2; }
+  .pv-logo { width:132px; }
+  .pv .pv-actions { gap:8px; }
+  .pv .pv-actions .pv-btn { height:36px; padding:0 12px; gap:8px; border-radius:10px; border:1px solid #e4e6ed; background:#fff; color:#464d5c; font-size:12px; font-weight:700; }
+  .pv .pv-actions .pv-btn svg { width:15px; height:15px; color:#6d7482; }
+  .pv .pv-actions .pv-btn.soft { color:#3835cf; background:#f4f3ff; border-color:#dedcff; }
+  .pv .pv-actions .pv-btn.soft svg { color:#3835cf; }
+  .pv .pv-actions .pv-btn.primary { padding:0 15px; background:var(--brand); border-color:var(--brand); color:#fff; box-shadow:0 5px 12px rgba(52,49,217,.18); }
+  .pv .pv-actions .pv-btn.primary svg { color:#fff; }
+  .pv .pv-actions .pv-btn.icon { width:36px; padding:0; }
+  /* left panel: space cards, display options */
+  .pv-side { background:#fff; }
+  .pv-sh { padding:17px 14px 0; margin:0 0 12px; font-size:14px; font-weight:800; letter-spacing:-.03em; }
+  .pv-sh small { font-size:10px; font-weight:700; color:#747b89; background:#f3f4f7; padding:5px 8px; border-radius:99px; }
+  .pv-list { padding:0 14px; gap:8px; }
+  .pv-row { min-height:0; padding:10px; gap:10px; border:1px solid #e8eaf0; border-radius:12px; background:#fff; color:var(--ink); font-weight:700; }
+  .pv-row:hover { background:#fafafc; }
+  .pv-row.on { background:linear-gradient(110deg,#f1f0ff,#fff); border-color:#d9d7ff; box-shadow:inset 3px 0 0 var(--brand); color:var(--ink); }
+  .pv-ico { width:34px; height:34px; border:0; border-radius:10px; background:#f3f4f8; color:#757d8c; }
+  .pv-row.on .pv-ico { background:#e8e7ff; color:var(--brand); border:0; }
+  .pv-ico svg { width:18px; height:18px; stroke:none; fill:none; }
+  .pv-rn { font-size:12px; line-height:16px; font-weight:750; }
+  .pv-rm { margin-top:3px; font-size:10px; line-height:14px; color:#858c99; }
+  .pv-row.on .pv-rm { color:#858c99; }
+  .pv-row em { padding:4px 6px; border-radius:6px; background:#f0efff; color:#706bd1; font-size:9px; font-weight:600; }
+  .pv-sub { margin:0 0 4px 22px; }
+  .pv-opts { margin:15px 14px 0; padding:13px 0 0; border-top:1px solid #eceef2; }
+  .pv-otitle { display:flex; align-items:center; gap:7px; margin:0 2px 6px; font-size:11px; line-height:16px; font-weight:800; color:#626a79; }
+  .pv-otitle svg { width:15px; height:15px; color:#878e9b; }
+  .pv-opt { min-height:39px; padding:5px 2px; gap:9px; border-bottom:1px solid #f1f2f5; font-size:11px; font-weight:650; color:#3f4756; }
+  .pv-opt:last-of-type { border-bottom:0; }
+  .pv-oi { width:23px; height:23px; display:grid; place-items:center; flex:none; color:#777f8e; }
+  .pv-oi svg { width:16px; height:16px; }
+  .pv-ol { flex:1; min-width:0; }
+  .pv-sidenote { display:flex; gap:7px; align-items:flex-start; margin:13px 2px 0; color:#9298a4; font-size:9px; line-height:13px; }
+  .pv-sidenote svg { width:13px; height:13px; margin-top:1px; flex:none; }
+  .pv-sw { width:34px; height:20px; border-radius:999px; background:#cbd0da; }
+  .pv-sw i { left:2px; top:2px; width:16px; height:16px; box-shadow:0 1px 3px #17243a35; }
+  .pv-sw[aria-checked=true] i { transform:translateX(14px); }
+  /* top-right canvas tools */
+  .pv-stagehead { left:268px; right:18px; top:calc(var(--top) + 12px); }
+  .pv-cap { display:none; }
+  .pv-stools { margin-left:auto; gap:7px; }
+  .pv .pv-stools .pv-btn { height:34px; padding:0 11px; gap:7px; border-radius:9px; border:1px solid rgba(224,227,235,.94); background:rgba(255,255,255,.96); color:#424958;
+                           font-size:11px; font-weight:700; box-shadow:0 2px 7px rgba(25,33,52,.06); backdrop-filter:none; }
+  .pv .pv-stools .pv-btn svg { width:15px; height:15px; color:#697283; }
+  .pv .pv-stools #pvOptions[aria-expanded=true] { color:var(--brand); border-color:#d9d7ff; }
+  .pv .pv-stools #pvOptions[aria-expanded=true] svg { color:var(--brand); }
+  .pv-stools .ic-close { display:none; }
+  .pv-options { position:static; }
+  /* options dialog */
+  #pvSettings { position:fixed; right:16px; top:calc(var(--top) + 60px); left:auto; width:366px; max-height:calc(100dvh - var(--top) - 76px); overflow:auto; z-index:9;
+                padding:18px 18px 14px; border:1px solid rgba(255,255,255,.96); border-radius:18px; background:rgba(255,255,255,.985); color:var(--ink);
+                box-shadow:var(--sh), 0 2px 7px rgba(24,34,54,.05); backdrop-filter:blur(16px); }
+  #pvSettings[hidden] { display:none; }
+  #pvSettings svg { flex:none; }
+  .pv-ph { display:flex; align-items:flex-start; gap:10px; margin-bottom:14px; }
+  .pv-pi { width:38px; height:38px; border-radius:12px; background:var(--weak); color:var(--brand); display:grid; place-items:center; flex:none; }
+  .pv-pi svg { width:20px; height:20px; }
+  .pv-pt { flex:1; min-width:0; }
+  .pv-pt h2 { margin:0; font-size:16px; line-height:20px; font-weight:800; letter-spacing:-.035em; }
+  .pv-pt p { margin:4px 0 0; font-size:11px; line-height:15px; color:var(--sub); }
+  .pv-pt .m { display:none; }
+  .pv-pclose { width:29px; height:29px; border-radius:9px; border:1px solid var(--line); background:#fff; color:#7e8592; display:grid; place-items:center; cursor:pointer; flex:none; padding:0; }
+  .pv-pclose svg { width:14px; height:14px; }
+  .pv-kicker { display:flex; align-items:center; gap:7px; margin:13px 0 6px; font-size:11px; line-height:16px; font-weight:800; color:#5e6777; }
+  .pv-ph + .pv-kicker { margin-top:0; }
+  .pv-ki { display:inline-grid; place-items:center; color:#818998; } .pv-ki svg { width:15px; height:15px; }
+  .pv-od { display:none; }
+  .pv-orow { display:flex; align-items:center; gap:9px; min-height:36px; border-bottom:1px solid #f1f2f5; font-size:12px; font-weight:650; color:#3f4756; }
+  .pv-orow:last-child { border-bottom:0; }
+  .pv-qcard { padding:11px 12px; border:1px solid #e5e4fb; border-radius:12px; background:linear-gradient(145deg,#fbfbff,#f5f5ff); box-shadow:inset 3px 0 0 var(--brand); }
+  .pv-qtop { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .pv-qtop label { font-size:11px; font-weight:700; color:#5c6574; }
+  .pv-badge { padding:4px 7px; border-radius:99px; background:#e9e8ff; color:#4d49b5; font-size:9px; font-weight:750; white-space:nowrap; }
+  .pv-selw { position:relative; margin-top:7px; }
+  #pvQuality { appearance:none; -webkit-appearance:none; width:100%; height:38px; padding:0 34px 0 11px; border:1px solid #dfe2ec; border-radius:9px; background:#fff; color:#232a39; font:inherit; font-size:13px; font-weight:750; }
+  .pv-selw svg { position:absolute; right:10px; top:12px; width:13px; height:13px; color:#788091; pointer-events:none; }
+  #pvWarning { margin:7px 1px 0; font-size:10px; line-height:15px; color:#777f8f; }
+  .pv-lcard { padding:10px 11px 9px; border:1px solid var(--line); border-radius:11px; background:#fff; }
+  .pv-ltop { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; }
+  .pv-ll { display:flex; align-items:center; gap:8px; font-size:11px; font-weight:700; }
+  .pv-sun { width:26px; height:26px; border-radius:8px; background:#fff7e7; color:#b47d1b; display:grid; place-items:center; }
+  .pv-sun svg { width:15px; height:15px; }
+  .pv-lv { padding:4px 7px; border-radius:7px; background:var(--weak); color:#4d49b5; font-size:10px; font-weight:800; font-variant-numeric:tabular-nums; }
+  #pvBrightness { -webkit-appearance:none; appearance:none; width:100%; height:4px; margin:0; border-radius:99px; outline:none;
+                  background:linear-gradient(90deg,var(--brand) 0 var(--p,50%),#e5e7ed var(--p,50%) 100%); }
+  #pvBrightness::-webkit-slider-thumb { -webkit-appearance:none; width:14px; height:14px; border:3px solid #fff; border-radius:50%; background:var(--brand); box-shadow:0 1px 4px #25325045; }
+  #pvBrightness::-moz-range-thumb { width:8px; height:8px; border:3px solid #fff; border-radius:50%; background:var(--brand); box-shadow:0 1px 4px #25325045; }
+  #pvBrightness:focus-visible { outline:3px solid #aaa7ff; outline-offset:6px; }
+  .pv-rl { display:flex; justify-content:space-between; margin-top:6px; color:#969daa; font-size:9px; }
+  .pv-pcard { display:flex; align-items:center; gap:9px; margin-bottom:6px; padding:10px 11px; border:1px solid var(--line); border-radius:11px; background:#fff; }
+  .pv-pic { width:28px; height:28px; border-radius:8px; background:#f5f6fa; color:#788295; display:grid; place-items:center; flex:none; }
+  .pv-pic svg { width:15px; height:15px; }
+  .pv-pcopy { flex:1; min-width:0; }
+  .pv-pcopy b { display:block; font-size:11px; line-height:14px; font-weight:750; }
+  .pv-pcopy small { display:block; margin-top:3px; color:#858c99; font-size:9px; line-height:13px; }
+  .pv-swl { position:relative; width:34px; height:20px; flex:none; display:inline-flex; }
+  .pv-swl input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+  .pv-swl span { position:absolute; inset:0; border-radius:999px; background:#cbd0da; transition:background .18s; pointer-events:none; }
+  .pv-swl span::after { content:""; position:absolute; left:2px; top:2px; width:16px; height:16px; border-radius:50%; background:#fff; box-shadow:0 1px 3px #17243a35; transition:transform .18s; }
+  .pv-swl input:checked + span { background:var(--brand); }
+  .pv-swl input:checked + span::after { transform:translateX(14px); }
+  .pv-swl input:focus-visible + span { outline:3px solid #aaa7ff; outline-offset:2px; }
+  .pv-pfoot { display:flex; align-items:center; justify-content:space-between; gap:9px; margin-top:10px; }
+  .pv-pnote { display:flex; align-items:center; gap:5px; color:#9097a4; font-size:9px; line-height:12px; }
+  .pv-pnote svg { width:12px; height:12px; color:#7775bf; }
+  .pv-reset { padding:4px 0; border:0; background:transparent; color:#605cc0; font-size:10px; font-weight:750; white-space:nowrap; cursor:pointer; }
+  .pv-oscrim { display:none; position:fixed; inset:0; z-index:27; background:rgba(21,27,42,.22); }
+  .pv-oscrim.show { display:block; }
+  .pv-fixed { display:none; }
+  /* bottom view switch */
+  .pv-dock { bottom:17px; padding:5px; gap:3px; border-radius:13px; border:1px solid rgba(232,234,240,.95); background:rgba(255,255,255,.97); box-shadow:0 8px 24px rgba(32,40,58,.14); }
+  .pv-chip { min-width:112px; height:38px; padding:0 11px; border-radius:9px; gap:7px; color:#687181; font-size:11px; font-weight:700; }
+  .pv-chip svg { width:15px; height:15px; }
+  .pv-chip.on { background:#efeeff; color:var(--brand); }
+  /* selected furniture / CAD info + share: same tokens */
+  .pv-btn.primary { background:var(--brand); border-color:var(--brand); }
+  .pv-btn.soft { background:var(--weak); }
+  /* narrow desktop / tablet */
+  @media (min-width:761px) and (max-width:1100px) {
+    .pv-side { width:220px; }
+    .pv-stagehead { left:236px; }
+    .pv-dock { left:calc(50% + 110px); }
+    .pv .pv-actions { gap:4px; }
+    .pv .pv-actions .pv-btn { height:33px; padding:0 8px; gap:5px; font-size:10px; }
+    .pv-chip { min-width:82px; padding:0 8px; font-size:10px; }
+    #pvSettings { width:min(330px,42vw); right:12px; padding:15px; }
+  }
+  /* phone: header in two rows, bottom sheets, bottom view bar, immersive view */
+  @media (max-width:760px) {
+    .pv { --top:calc(101px + env(safe-area-inset-top)); }
+    .pv.immersive { --top:0px; }
+    .pv.immersive .pv-top, .pv.immersive .pv-fixed { display:none; }
+    .pv.immersive .pv-stagehead { top:calc(13px + env(safe-area-inset-top)); }
+    .pv-stools .ic-expand { display:block; }
+    .pv.immersive .pv-stools .ic-expand { display:none; }
+    .pv.immersive .pv-stools .ic-close { display:block; }
+    .pv-top { height:var(--top); padding:env(safe-area-inset-top) 0 0; gap:0; flex-wrap:wrap; align-content:flex-start; align-items:center; border-bottom:1px solid #eceef2; }
+    .pv-brand { order:0; flex:1 0 50%; height:54px; padding-left:13px; align-items:center; }
+    .pv-logo { width:112px; max-width:none; }
+    .pv .pv-actions { display:contents; }
+    #pvSpaces { display:none !important; }
+    .pv .pv-actions .pv-btn.primary { order:1; height:34px; margin-right:13px; padding:0 11px; gap:6px; border-radius:9px; font-size:11px; font-weight:750; }
+    .pv .pv-actions .pv-btn.icon { order:1; margin-right:8px; }
+    .pv .pv-actions .pv-btn.primary svg { width:14px; height:14px; }
+    .pv .pv-actions .pv-btn:not(.primary):not(.icon) { order:2; flex:0 0 33.3333%; height:47px; padding:0; border:0; border-top:1px solid #e9ebf0; border-radius:0; background:#fff; color:#505867; font-size:11px; font-weight:700; gap:7px; display:inline-flex !important; }
+    .pv .pv-actions .pv-btn.soft { background:#fff; border-color:transparent; color:#505867; border-top:1px solid #e9ebf0; }
+    .pv .pv-actions .pv-btn.soft svg { color:#737b8b; }
+    .pv .pv-actions .pv-btn:not(.primary):not(.icon) + .pv-btn:not(.primary):not(.icon) { border-left:1px solid #f0f1f4; }
+    .pv .pv-actions .pv-btn svg { width:16px; height:16px; }
+    .pv .pv-actions .lb .lg { display:inline; } .pv .pv-actions .lb .sh { display:none; }
+    .pv.embed .pv-actions .pv-btn:not(.primary):not(.icon) .lb { display:inline; }
+    .pv.embed .pv-actions .pv-btn:not(.primary):not(.icon) { width:auto; }
+    .pv-stagehead { left:12px; right:12px; top:calc(var(--top) + 13px); gap:8px; }
+    .pv-cap { display:flex; align-items:center; gap:7px; height:35px; max-width:calc(100% - 100px); padding:0 10px; border:1px solid #e7e9ef; border-radius:11px;
+              background:rgba(255,255,255,.96); box-shadow:0 3px 10px rgba(24,34,54,.08); backdrop-filter:none; cursor:pointer; pointer-events:auto; }
+    .pv-capt { display:block; min-width:0; }
+    .pv-cap strong { font-size:11px; font-weight:750; color:#3a4251; }
+    .pv-cap #pvCapS { display:none; }
+    .pv-cap .pv-capi { width:15px; height:15px; color:var(--brand); flex:none; }
+    .pv-cap .pv-capi + .pv-capt + .pv-capi { color:#697283; }
+    .pv .pv-stools .pv-btn { width:36px; height:36px; padding:0; border-radius:11px; box-shadow:0 3px 10px rgba(24,34,54,.08); }
+    .pv .pv-stools .pv-btn .lb { display:none; }
+    .pv .pv-stools .pv-btn svg { width:17px; height:17px; }
+    .pv .pv-stools #pvOptions { color:var(--brand); border-color:#dedcff; } .pv .pv-stools #pvOptions svg { color:var(--brand); }
+    .pv-fixed { display:flex; align-items:center; gap:7px; position:absolute; z-index:3; left:13px; bottom:calc(68px + 15px + env(safe-area-inset-bottom)); padding:7px 10px;
+                border:1px solid rgba(255,255,255,.85); border-radius:10px; background:rgba(255,255,255,.84); box-shadow:0 2px 8px rgba(31,42,62,.06); color:#5f6775; font-size:10px; font-weight:650; pointer-events:none; }
+    .pv-fixed i { width:6px; height:6px; border-radius:50%; background:#31a678; }
+    .pv-info.show ~ .pv-fixed { display:none; }
+    .pv-layer { display:none !important; }
+    .pv-dock { position:fixed; left:0; right:0; bottom:0; transform:none; width:auto; max-width:none; height:calc(68px + env(safe-area-inset-bottom)); gap:5px; padding:8px 11px calc(8px + env(safe-area-inset-bottom));
+               border:0; border-top:1px solid #e8eaf0; border-radius:0; background:#fff; box-shadow:0 -5px 20px rgba(25,34,52,.05); z-index:6; }
+    .pv.immersive .pv-dock { background:rgba(255,255,255,.92); backdrop-filter:blur(14px); }
+    .pv-chip { height:auto; min-width:0; padding:0; flex-direction:row; gap:6px; border:1px solid transparent; border-radius:10px; font-size:11px; font-weight:750; color:#737b89; }
+    .pv-chip svg { display:block; width:16px; height:16px; }
+    .pv-chip .lg { display:inline; } .pv-chip .sh { display:none; }
+    .pv-chip.on { background:#f0efff; border-color:#e3e1ff; color:var(--brand); }
+    .pv-side { left:9px; right:9px; top:auto; bottom:calc(68px + env(safe-area-inset-bottom)); width:auto; max-height:min(64dvh,560px); padding:8px 0 14px; border:1px solid rgba(255,255,255,.9);
+               border-radius:20px 20px 16px 16px; box-shadow:0 18px 48px rgba(18,27,45,.24); z-index:26; transform:translateY(calc(100% + 100px)); opacity:0; pointer-events:none; visibility:hidden;
+               transition:transform .22s ease, opacity .18s, visibility .22s; }
+    .pv-side.open { transform:none; opacity:1; pointer-events:auto; visibility:visible; }
+    .pv-side::before { content:""; align-self:center; width:36px; height:4px; margin-bottom:11px; border-radius:9px; background:#d9dce4; position:static; transform:none; flex:none; }
+    .pv-sh { padding:0 15px; font-size:15px; }
+    .pv-list { display:flex; flex-direction:column; padding:0 15px; }
+    .pv-list .pv-sub { margin-left:22px; }
+    .pv-opts, .pv-sfoot { display:none; }
+    .pv-dscrim { z-index:25; background:rgba(21,27,42,.22); }
+    .pv-info { bottom:calc(76px + env(safe-area-inset-bottom)); }
+    .pv-cadbar { bottom:calc(68px + 10px + env(safe-area-inset-bottom)); }
+    #pvSettings { left:9px; right:9px; top:auto; bottom:calc(68px + env(safe-area-inset-bottom)); width:auto; max-height:min(70dvh,600px); padding:8px 15px 14px;
+                  border-radius:20px 20px 16px 16px; box-shadow:0 18px 48px rgba(18,27,45,.24); z-index:28; }
+    #pvSettings::before { content:""; display:block; width:36px; height:4px; margin:0 auto 11px; border-radius:9px; background:#d9dce4; }
+    .pv-pi { display:none; } .pv-pt h2 { font-size:15px; } .pv-pt .d { display:none; } .pv-pt .m { display:inline; }
+    .pv-pclose { width:34px; height:34px; border-radius:11px; }
+    .pv-od { display:block; margin-bottom:2px; }
+    .pv-od .pv-kicker { margin-top:0; }
+  }
+  @media (max-width:380px) {
+    .pv-logo { width:100px; }
+    .pv-chip { font-size:10px; gap:4px; }
+    .pv .pv-actions .pv-btn:not(.primary):not(.icon) { font-size:10px; gap:5px; }
+  }
+  @media (prefers-reduced-motion:reduce) { .pv *, .pv *::before, .pv *::after { transition:none !important; } }
+`;
+  document.head.appendChild(css2);
   const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const I = {
     play: icon('<polygon points="6 4 20 12 6 20 6 4"/>'), pause: icon('<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'),
@@ -2411,10 +2623,32 @@ await (async function presentation() {
     grid: icon('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/>'),
     cadI: icon('<path d="M4 4h16v16H4zM8 4v16m8-16v16M4 9h16m-16 6h16"/><path d="M2 2h2m16 0h2M2 22h2m16 0h2"/>'),
   });
+  const ds = (id, cls) => `<svg${cls ? ' class="' + cls + '"' : ''} viewBox="0 0 24 24" aria-hidden="true"><use href="#ds-${id}"/></svg>`;
+  Object.assign(I, { play: ds('compass'), down: ds('download'), share: ds('share'), quote: ds('quote'), close: ds('close'),
+    fit: ds('expand'), layers: ds('layer'), cube: ds('3d'), grid: ds('plan'), cadI: ds('cad'), chev: ds('chevron') });
   const LOGO = `<svg class="pv-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 632 96" role="img" aria-label="Archisketch" preserveAspectRatio="xMinYMid meet">  <g transform="translate(0 96) scale(0.1 -0.1)" stroke="none"> <g fill="#2E2EE8"> <path d="M505 948 c-11 -6 -31 -20 -44 -32 -24 -22 -399 -568 -439 -640 -49 -89 -18 -207 68 -255 55 -31 149 -27 198 8 18 13 103 128 199 269 258 383 262 386 329 384 22 -1 37 4 40 13 9 24 -131 219 -175 243 -43 24 -141 30 -176 10z"/> <path d="M3470 800 c-41 -41 -10 -110 50 -110 37 0 70 31 70 65 0 34 -33 65 -70 65 -17 0 -39 -9 -50 -20z"/> <path d="M984 453 c-14 -47 -34 -70 -82 -96 -174 -94 -119 -357 75 -357 64 0 108 17 145 56 36 38 48 74 48 139 0 56 -8 72 -120 228 -35 49 -57 59 -66 30z"/> </g> <g fill="#000000"> <path d="M2947 814 c-4 -4 -7 -151 -7 -326 l0 -318 59 0 60 0 3 145 c3 139 4 146 28 170 38 38 81 42 116 12 l29 -25 3 -151 4 -151 60 0 60 0 -4 179 c-3 196 -6 206 -72 255 -39 30 -137 29 -188 -1 l-37 -22 -3 117 -3 117 -50 3 c-28 2 -54 0 -58 -4z"/> <path d="M4107 814 c-4 -4 -7 -151 -7 -326 l0 -318 60 0 60 0 0 68 c0 63 2 71 30 97 26 25 33 27 41 15 5 -8 32 -52 60 -97 l50 -83 65 0 c45 0 64 4 64 13 -1 6 -36 70 -80 142 l-79 130 75 75 c41 42 74 79 74 83 0 4 -31 7 -69 7 l-69 0 -78 -81 -79 -80 -5 178 -5 178 -50 3 c-28 2 -54 0 -58 -4z"/> <path d="M5910 495 l0 -326 58 3 57 3 5 142 c5 139 6 143 32 170 20 19 38 27 63 27 63 0 69 -15 75 -187 l5 -152 58 -3 57 -3 0 178 c0 200 -7 225 -72 260 -48 25 -134 23 -180 -4 l-37 -22 -3 117 -3 117 -57 3 -58 3 0 -326z"/> <path d="M1553 503 c-68 -164 -125 -306 -129 -315 -5 -16 1 -18 64 -18 l69 0 22 60 22 60 128 0 127 0 21 -58 20 -57 73 -3 c45 -2 71 1 68 7 -1 6 -59 148 -128 316 l-125 305 -55 0 -55 0 -122 -297z m218 9 l36 -97 -75 -3 c-41 -2 -76 -1 -78 1 -2 2 13 49 34 105 20 55 39 98 42 96 2 -3 21 -49 41 -102z"/> <path d="M5087 743 c-4 -3 -7 -33 -7 -65 l0 -58 -35 0 -35 0 0 -55 0 -55 34 0 34 0 4 -117 c7 -167 32 -215 121 -230 55 -9 103 5 137 38 42 42 39 63 -11 83 -39 16 -43 16 -60 0 -44 -40 -69 9 -69 137 l0 89 60 0 60 0 0 55 0 55 -60 0 -60 0 0 65 0 65 -53 0 c-30 0 -57 -3 -60 -7z"/> <path d="M2585 619 c-83 -20 -136 -77 -157 -167 -14 -64 -1 -143 32 -198 46 -73 169 -111 270 -84 53 14 130 87 130 123 0 20 -8 25 -47 35 -46 10 -49 9 -74 -18 -48 -52 -119 -52 -163 1 -21 24 -26 41 -26 83 0 63 23 99 74 116 44 14 79 5 114 -31 27 -27 29 -28 72 -15 24 7 45 17 47 22 6 21 -45 90 -83 111 -47 26 -132 36 -189 22z"/> <path d="M3785 621 c-94 -24 -136 -101 -101 -185 18 -43 59 -72 143 -100 52 -18 68 -27 68 -42 0 -15 -8 -20 -41 -22 -33 -2 -48 2 -74 24 -31 26 -34 27 -78 15 -26 -7 -49 -14 -51 -17 -11 -11 36 -78 71 -101 67 -45 200 -41 261 8 37 29 53 88 38 138 -15 53 -56 84 -141 110 -70 22 -96 45 -69 62 25 16 59 9 85 -16 28 -29 33 -29 85 -13 22 6 39 17 39 26 0 28 -40 80 -75 96 -42 20 -118 28 -160 17z"/> <path d="M4713 621 c-51 -13 -96 -44 -127 -88 -38 -54 -48 -168 -22 -237 54 -141 254 -183 366 -77 54 51 53 75 -5 91 -42 12 -46 11 -75 -14 -45 -37 -102 -36 -141 3 -16 16 -29 34 -29 40 0 7 50 11 150 11 174 0 170 -3 152 94 -14 72 -52 132 -102 157 -42 21 -123 31 -167 20z m111 -122 c48 -38 35 -49 -59 -49 -82 0 -85 1 -75 19 27 51 89 65 134 30z"/> <path d="M5556 619 c-100 -24 -156 -96 -164 -208 -4 -55 0 -77 17 -116 29 -65 46 -83 106 -111 109 -52 253 -14 301 77 21 42 13 56 -38 67 -40 8 -45 6 -81 -25 -64 -57 -142 -39 -173 42 -33 87 16 168 101 168 37 0 52 -5 78 -30 30 -29 34 -30 72 -19 28 8 41 18 43 33 4 25 -47 87 -89 108 -36 19 -124 26 -173 14z"/> <path d="M2107 613 c-4 -3 -7 -105 -7 -225 l0 -218 60 0 60 0 0 121 c0 89 4 130 16 154 20 43 73 69 120 60 l34 -6 0 62 0 61 -60 -4 c-44 -3 -66 -10 -84 -27 l-24 -22 -6 25 c-6 23 -11 26 -55 26 -26 0 -51 -3 -54 -7z"/> <path d="M3460 395 l0 -225 60 0 60 0 0 225 0 225 -60 0 -60 0 0 -225z"/> </g> </g> </svg> `;
   const root = document.createElement('div'); root.className = EMBED ? 'pv embed' : 'pv';
   root.innerHTML = `
-    <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden"><symbol id="room-icon-all" viewBox="0 0 48 48"><path d="m6 14 18-9 18 9v20l-18 9L6 34z"/><path d="m6 14 18 9 18-9M24 23v20M15 19v12l9 4m8-12v8h9"/><path d="M19 25v7m10-5v7"/></symbol>
+    <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden"><symbol id="ds-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+<symbol id="ds-bed" viewBox="0 0 24 24"><path d="M3 19v-8m0 4h18v4M3 15V8a2 2 0 0 1 2-2h5a3 3 0 0 1 3 3v3m0 0V9a3 3 0 0 1 3-3h3a2 2 0 0 1 2 2v7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ds-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.3-6 9.5-6 9.5 6 9.5 6-3.3 6-9.5 6-9.5-6-9.5-6Z" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="12" r="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+<symbol id="ds-cube" viewBox="0 0 24 24"><path d="m12 3 8.5 4.7v8.6L12 21l-8.5-4.7V7.7L12 3Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m3.8 7.5 8.2 4.7 8.2-4.7M12 12.2V21" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+<symbol id="ds-download" viewBox="0 0 24 24"><path d="M12 3v11m0 0 4-4m-4 4-4-4M4 17v3h16v-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ds-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="6" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="19" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m8.7 10.6 6.6-4.2m-6.6 7 6.6 4.1" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+<symbol id="ds-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m15.5 8.5-2.2 4.8-4.8 2.2 2.2-4.8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+<symbol id="ds-quote" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M7 9h10M7 13h7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="ds-expand" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ds-settings" viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9M13 4v6M7 14v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="15" cy="7" r="2" fill="#fff" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="17" r="2" fill="#fff" stroke="currentColor" stroke-width="1.7"/></symbol>
+<symbol id="ds-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="ds-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ds-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+<symbol id="ds-move" viewBox="0 0 24 24"><path d="M4 12h13m-6-6 6 6-6 6M4 5v14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ds-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 11v5m0-8h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="ds-3d" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m4.3 7.7 7.7 4.5 7.7-4.5M12 12.2V21" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+<symbol id="ds-plan" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 10h8V4m0 16v-6h8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+<symbol id="ds-cad" viewBox="0 0 24 24"><path d="M4 19V5h16v14H4Zm4-4 8-8m-6 0h6v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ds-layer" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+<symbol id="room-icon-all" viewBox="0 0 48 48"><path d="m6 14 18-9 18 9v20l-18 9L6 34z"/><path d="m6 14 18 9 18-9M24 23v20M15 19v12l9 4m8-12v8h9"/><path d="M19 25v7m10-5v7"/></symbol>
   <symbol id="room-icon-office" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><path d="M13 16h21v10H13zM13 26v6m21-6v6M23.5 27v7m-4 0h8"/><path d="M10 35h28"/></symbol>
   <symbol id="room-icon-room" viewBox="0 0 48 48"><path d="M8 8h32v32H8z"/><path d="M8 27h19v13M27 27V8M32 40V27h8"/><path d="M32 28a7 7 0 0 1 7 7"/></symbol>
   <symbol id="room-icon-meeting" viewBox="0 0 48 48"><path d="M7 9h34v30H7z"/><rect x="15" y="17" width="18" height="13" rx="3"/><path d="M11 17h3m-3 7h3m20-7h3m-3 7h3m-20 9v3m10-3v3"/><circle cx="20" cy="23" r="1"/><circle cx="28" cy="23" r="1"/></symbol>
@@ -2438,28 +2672,42 @@ await (async function presentation() {
       <div class="pv-sh"><span>공간 선택</span><span class="pv-shr"><small id="pvSideCount"></small><button class="pv-btn pv-mob icon" id="pvSideX" aria-label="공간 선택 닫기">${I.close}</button></span></div>
       <div class="pv-list" id="pvList"></div>
       <div class="pv-opts" id="pvOpts">
-        <div class="pv-opt" id="pvOptLayer"><span>공간 라벨 표시</span><button class="pv-sw" id="pvSwLayer" role="switch" aria-checked="true" aria-label="공간 라벨 표시"><i></i></button></div>
-        <div class="pv-opt" id="pvOptPick"><span>가구 선택</span><button class="pv-sw" id="pvSwPick" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div>
+        <h3 class="pv-otitle">${ds('layer')}표시 옵션</h3>
+        <div class="pv-opt" id="pvOptLayer"><span class="pv-oi">${ds('eye')}</span><span class="pv-ol">공간 라벨 표시</span><button class="pv-sw" id="pvSwLayer" role="switch" aria-checked="true" aria-label="공간 라벨 표시"><i></i></button></div>
+        <div class="pv-opt" id="pvOptPick"><span class="pv-oi">${ds('cube')}</span><span class="pv-ol">가구 선택</span><button class="pv-sw" id="pvSwPick" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div>
+        <p class="pv-sidenote">${ds('info')}<span>가구·벽체는 고정된 모델이며, 선택 시 정보 확인용으로만 사용합니다.</span></p>
       </div>
       <div class="pv-sfoot"><button class="pv-btn js-tour" id="pvTour2">${I.play}<span class="lb">둘러보기</span></button>
         <button class="pv-btn js-share" id="pvShare2">${I.share}<span class="lb">공유</span></button></div>
     </aside>
     <div class="pv-stagehead" id="pvStageHead">
-      <div class="pv-cap" id="pvCap"><strong id="pvCapT">전체 공간</strong><span id="pvCapS"></span></div>
+      <div class="pv-cap" id="pvCap" role="button" tabindex="0" aria-label="공간 선택 열기">${ds('bed', 'pv-capi')}<span class="pv-capt"><strong id="pvCapT">전체 공간</strong><span id="pvCapS"></span></span>${ds('chevron', 'pv-capi')}</div>
       <div class="pv-stools">
-        <button class="pv-btn" id="pvAllBtn">전체 공간 보기</button>
+        <button class="pv-btn" id="pvAllBtn" aria-label="전체 공간 보기">${ds('expand', 'ic-expand')}${ds('close', 'ic-close')}<span class="lb">전체 공간 보기</span></button>
         <div class="pv-options">
-          <button class="pv-btn" id="pvOptions" aria-expanded="false" aria-controls="pvSettings">옵션</button>
-          <div id="pvSettings" hidden>
-            <label>품질 <select id="pvQuality"><option value="0">최상 · LOD0 (느려질 수 있음)</option><option value="auto" selected>상 · 자동</option><option value="1">중 · LOD1</option><option value="2">하 · LOD2</option></select></label>
-            <p id="pvWarning" hidden role="status">최상은 먼 가구도 원본으로 그려요. 큰 도면은 느려질 수 있어요.</p>
-            <label><input type="checkbox" id="pvBloom"> 빛 번짐</label>
-            <label>조명 밝기 <output id="pvBrightnessValue">75%</output><input id="pvBrightness" type="range" min="25" max="150" value="75" step="5"></label>
-            <label><input type="checkbox" id="pvFast" checked> 이동 중 해상도 낮추기</label>
+          <button class="pv-btn" id="pvOptions" aria-expanded="false" aria-controls="pvSettings" aria-label="옵션">${ds('settings')}<span class="lb">옵션</span></button>
+          <div id="pvSettings" hidden role="dialog" aria-label="뷰어 옵션">
+            <header class="pv-ph"><span class="pv-pi">${ds('settings')}</span><div class="pv-pt"><h2>뷰어 옵션</h2><p><span class="d">화질과 장면 표현을 조절해요</span><span class="m">표시와 화질을 조절해요</span></p></div>
+              <button class="pv-pclose" id="pvSettingsX" type="button" aria-label="옵션 닫기">${ds('close')}</button></header>
+            <section class="pv-od"><h3 class="pv-kicker">표시 옵션</h3>
+              <div class="pv-orow"><span class="pv-oi">${ds('eye')}</span><span class="pv-ol">공간 라벨 표시</span><button class="pv-sw" id="pvSwLayerM" role="switch" aria-checked="true" aria-label="공간 라벨 표시"><i></i></button></div>
+              <div class="pv-orow" id="pvOptPickM"><span class="pv-oi">${ds('cube')}</span><span class="pv-ol">가구 선택</span><button class="pv-sw" id="pvSwPickM" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div></section>
+            <h3 class="pv-kicker"><span class="pv-ki">${ds('cube')}</span>렌더링 품질</h3>
+            <div class="pv-qcard"><div class="pv-qtop"><label for="pvQuality">화질 단계</label><span class="pv-badge" id="pvBadge">자동</span></div>
+              <div class="pv-selw"><select id="pvQuality"><option value="0">최고 품질</option><option value="auto" selected>높음 · 자동</option><option value="1">보통</option><option value="2">낮음</option></select>${ds('chevron')}</div>
+              <p id="pvWarning" role="status"></p></div>
+            <h3 class="pv-kicker"><span class="pv-ki">${ds('sun')}</span>조명 밝기</h3>
+            <div class="pv-lcard"><div class="pv-ltop"><span class="pv-ll"><span class="pv-sun">${ds('sun')}</span>장면 밝기</span><output class="pv-lv" id="pvBrightnessValue">75%</output></div>
+              <input id="pvBrightness" type="range" min="25" max="150" value="75" step="5" aria-label="조명 밝기"><div class="pv-rl"><span>어둡게</span><span>밝게</span></div></div>
+            <h3 class="pv-kicker">성능</h3>
+            <div class="pv-pcard"><span class="pv-pic">${ds('sun')}</span><div class="pv-pcopy"><b>빛 번짐</b><small>밝은 곳이 번져 보이는 효과예요</small></div><label class="pv-swl"><input type="checkbox" id="pvBloom" aria-label="빛 번짐"><span></span></label></div>
+            <div class="pv-pcard"><span class="pv-pic">${ds('move')}</span><div class="pv-pcopy"><b>이동 중 해상도 낮추기</b><small>이동할 때 화면을 더 부드럽게 표시해요</small></div><label class="pv-swl"><input type="checkbox" id="pvFast" checked aria-label="이동 중 해상도 낮추기"><span></span></label></div>
+            <footer class="pv-pfoot"><span class="pv-pnote">${ds('info')}큰 도면에서 느리면 화질을 낮춰보세요</span><button class="pv-reset" id="pvReset" type="button">기본값 복원</button></footer>
           </div>
         </div>
       </div>
     </div>
+    <div class="pv-oscrim" id="pvOScrim"></div>
     <div class="pv-labels" id="pvLabels"></div>
     <svg class="pv-sel" id="pvSel"><path d=""/></svg><div class="pv-tag" id="pvTag"></div>
     <div class="pv-cad" id="pvCad" aria-label="도면"><div id="pvCadSheet"><img id="pvCadImg" alt="도면" draggable="false"><svg id="pvCadHits" aria-label="가구 번호"></svg></div></div>
@@ -2478,6 +2726,7 @@ await (async function presentation() {
       <div id="pvCadInfoBody" hidden></div>
       <p class="pv-note">가구와 그림자는 고정되어 있어요. 선택하면 확대해서 정보만 보여줘요.</p>
     </aside>
+    <div class="pv-fixed">${'<i></i>'}고정된 3D 모델</div>
     <div class="pv-tourbar" id="pvTourBar" aria-hidden="true"></div>
     <div class="pv-hint" id="pvHint">${matchMedia('(pointer:coarse)').matches ? '드래그로 회전 · 두 손가락으로 확대' : '드래그로 회전 · 휠로 확대'}</div>
     <div class="pv-scrim" id="pvQuoteScrim"><div class="pv-modal pv-quote" role="dialog" aria-label="견적서">
@@ -2873,29 +3122,52 @@ await (async function presentation() {
   const toggleSettings = open => {
     settings.hidden = !open;
     options.setAttribute('aria-expanded', String(open));
+    el('pvOScrim').classList.toggle('show', open && matchMedia('(max-width:760px)').matches);
   };
+  el('pvSettingsX').onclick = () => toggleSettings(false);
+  el('pvOScrim').onclick = () => toggleSettings(false);
   options.onclick = () => toggleSettings(settings.hidden);
   document.addEventListener('pointerdown', e => {
     if (!settings.hidden && !options.parentElement.contains(e.target)) toggleSettings(false);
   });
   quality.disabled = !LODS;
   quality.value = LOD_PIN === null ? 'auto' : String(LOD_PIN);
-  const warn = () => { el('pvWarning').hidden = quality.value !== '0'; };
+  const QUALITY_TEXT = {
+    '0': ['선명도 우선', '먼 곳의 가구까지 선명하게 표시해요. 큰 도면에서는 화면 반응이 느려질 수 있어요.'],
+    auto: ['자동', '보는 거리에 맞춰 알아서 화질을 정해요.'],
+    '1': ['균형', '멀리 있는 가구는 단순하게 표시해 더 가볍게 보여요.'],
+    '2': ['속도 우선', '모든 가구를 단순하게 표시해 가장 가볍게 보여요.'],
+  };
+  const warn = () => {
+    const [badge, note] = QUALITY_TEXT[quality.value];
+    el('pvBadge').textContent = badge;
+    el('pvWarning').textContent = note;
+  };
   warn();
   quality.onchange = () => {
     LOD_PIN = quality.value === 'auto' ? null : Number(quality.value);
     warn();
     requestRender();
   };
+  const bloomDefault = bloom.enabled;
   el('pvBloom').checked = bloom.enabled;
   el('pvBloom').onchange = e => {
     $('useBloom').checked = bloom.enabled = e.target.checked;
     requestRender();
   };
+  const fillRange = r => r.style.setProperty('--p', ((r.value - r.min) / (r.max - r.min) * 100) + '%');
   el('pvBrightness').oninput = e => {
     viewPass.uniforms.uBrightness.value = Number(e.target.value) / 100;
     el('pvBrightnessValue').value = e.target.value + '%';
+    fillRange(e.target);
     requestRender();
+  };
+  fillRange(el('pvBrightness'));
+  el('pvReset').onclick = () => {
+    quality.value = 'auto'; quality.onchange();
+    const b = el('pvBloom'); b.checked = bloomDefault; b.onchange({ target:b });
+    const r = el('pvBrightness'); r.value = 75; r.oninput({ target:r });
+    const f = el('pvFast'); f.checked = true; f.onchange({ target:f });
   };
   el('pvFast').onchange = e => {
     motionRes = e.target.checked ? (LOW ? 0.75 : 0.6) : 1;
@@ -2921,7 +3193,7 @@ await (async function presentation() {
   let cadEdits = {};
   const cadFields = new Map();
   function applyCadEdits() {
-    for (const [key, { node, original }] of cadFields) node.textContent = cadEdits[key] ?? original;
+    for (const [key, { nodes, original }] of cadFields) for (const node of nodes) node.textContent = cadEdits[key] ?? original;
     if (cadImageUrl) URL.revokeObjectURL(cadImageUrl);
     cadImageUrl = Object.keys(cadEdits).length ? URL.createObjectURL(new Blob(
       [new XMLSerializer().serializeToString(cadDocument)], { type:'image/svg+xml' })) : null;
@@ -2950,7 +3222,7 @@ await (async function presentation() {
     const inset = [(y - vy) / vh, (vx + vw - x - w) / vw, (vy + vh - y - h) / vh, (x - vx) / vw];
     sheet.style.clipPath = viewBox === cad.vb ? '' : 'inset(' + inset.map(n => Math.max(0, n) * 100 + '%').join(' ') + ')';
     const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132, bottom = W0 < 760 ? 170 : 96;   // clear of the bars
-    const L = W0 >= 760 && rooms.length ? 284 : 0;
+    const L = W0 >= 760 && rooms.length ? 268 : 0;
     const panel = el('pvInfo');
     const R = W0 >= 1060 && panel.classList.contains('show') ? panel.offsetWidth + 24 : 0;
     const W = W0 - L - R;
@@ -3005,7 +3277,8 @@ await (async function presentation() {
         const saved = JSON.parse(localStorage.getItem(cadEditKey) || '{}');
         for (const node of doc.querySelectorAll('[data-edit]')) {
           const key = node.dataset.edit;
-          cadFields.set(key, { node, original:node.textContent });
+          if (cadFields.has(key)) cadFields.get(key).nodes.push(node);
+          else cadFields.set(key, { node, nodes:[node], original:node.textContent });
           if (typeof saved?.[key] === 'string') cadEdits[key] = saved[key];
         }
       } catch (error) { console.warn('CAD 정보 읽기 실패', error); }
@@ -3121,6 +3394,7 @@ await (async function presentation() {
   el('pvSpaces').onclick = openDrawer; el('pvSideX').onclick = closeDrawer; el('pvDScrim').onclick = closeDrawer;
   if (!rooms.length) { side.style.display = 'none'; el('pvSpaces').style.display = 'none'; el('pvLayerBtn').style.display = 'none'; }
   el('pvOptPick').style.display = pieces.length ? '' : 'none';
+  el('pvOptPickM').style.display = pieces.length ? '' : 'none';
   el('pvSideCount').textContent = rooms.length ? `${rooms.length}개 공간` : '';
 
   // room type -> icon: scene_info.json has no room type, so it comes from the room name and its main piece's class
@@ -3137,7 +3411,7 @@ await (async function presentation() {
   const ROOM_KIND = { meeting: '회의 테이블', office: '데스크·작업 구역', bedroom: '휴식 공간', living: '거실 공간',
                       study: '서재 공간', room: '일반 공간' };
   function rowBtn(r, text, count, on, fn, meta) {
-    const b = h('button', 'pv-row' + (on ? ' on' : ''), `<span class="pv-ico"><svg aria-hidden="true"><use href="#room-icon-${roomIcon(r)}"/></svg></span>`);
+    const b = h('button', 'pv-row' + (on ? ' on' : ''), `<span class="pv-ico">${ds(!r ? 'cube' : roomIcon(r) === 'bedroom' ? 'bed' : 'home')}</span>`);
     const cp = h('span', 'pv-copy'); cp.append(txt('span', 'pv-rn', text)); if (meta) cp.append(txt('span', 'pv-rm', meta));
     b.append(cp);
     if (count) b.append(txt('em', '', count));
@@ -3187,7 +3461,7 @@ await (async function presentation() {
     const rows = elevation
       ? [['도면 번호', 'E-0' + (code === 'A' ? 1 : 2)], ['모델 폭', mm(elevation.width)],
          ['모델 높이', mm(elevation.height)], ['바닥 기준', '±0 mm']]
-      : [['도면 번호', 'P-01'], ['모델 크기', size([plan.width, plan.depth])],
+      : [['도면 번호', 'D-01'], ['모델 크기', size([plan.width, plan.depth])],
          ['바닥 면적', plan.area.toLocaleString('ko-KR', { maximumFractionDigits:2 }) + ' ㎡'], ['평면 절단', mm(plan.cut)]];
     rows.push(['축척 · 단위', cadData.scale + ' · ' + cadData.unit]);
     rows.unshift(['프로젝트', cadEdits['P:프로젝트'] || cadData.project || '인테리어']);
@@ -3321,15 +3595,29 @@ await (async function presentation() {
     el('pvCapT').textContent = selected ? selected.label : active ? active.name : '전체 공간';
     el('pvCapS').textContent = selected ? [selected.room.name, selected.p.category].filter(Boolean).join(' · ')
       : active ? `집기 ${pieces.filter(q => q.room === active).length}개` : `${rooms.length}개 공간 · 집기 ${pieces.length}개`;
-    el('pvAllBtn').style.display = rooms.length ? '' : 'none';
+    el('pvAllBtn').style.display = rooms.length || isPhone() ? '' : 'none';
   }
-  el('pvAllBtn').onclick = () => { if (touring) setTour(false); show(null); };
+  // phone: the expand button folds the header away (immersive view); the space sheet still has 전체 공간
+  const setImmersive = on => {
+    root.classList.toggle('immersive', on);
+    el('pvAllBtn').setAttribute('aria-label', on ? '전체 화면 닫기' : '전체 화면으로 보기');
+    placeLabels(); requestRender();
+  };
+  el('pvAllBtn').onclick = () => {
+    if (isPhone()) return setImmersive(!root.classList.contains('immersive'));
+    if (touring) setTour(false); show(null);
+  };
+  if (isPhone()) el('pvAllBtn').setAttribute('aria-label', '전체 화면으로 보기');
+  el('pvCap').onclick = () => { if (isPhone() && rooms.length) openDrawer(); };
+  el('pvCap').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el('pvCap').click(); } };
   function refreshUi() { renderSide(); renderInfo(); renderCrumb(); placeLabels(); }
   // switches: 공간 레이어 (room names on the picture), 가구 선택 (click a piece to select)
-  const setSw = (id, on) => el(id).setAttribute('aria-checked', on ? 'true' : 'false');
+  const setSw = (id, on) => { for (const k of [id, id + 'M']) el(k)?.setAttribute('aria-checked', on ? 'true' : 'false'); };
   const setLayer = on => { layerOn = on; setSw('pvSwLayer', on); el('pvLayerBtn').setAttribute('aria-pressed', on); el('pvLayerBtn').classList.toggle('on', on); placeLabels(); requestRender(); };
   el('pvSwLayer').onclick = () => setLayer(!layerOn); el('pvLayerBtn').onclick = () => setLayer(!layerOn);
   el('pvSwPick').onclick = () => { pickOn = !pickOn; setSw('pvSwPick', pickOn); if (!pickOn) clearSel(); };
+  el('pvSwLayerM').onclick = () => el('pvSwLayer').click();
+  el('pvSwPickM').onclick = () => el('pvSwPick').click();
   el('pvDesel').onclick = () => {
     if (cad.on && !selected && !cadSelection) cadDetails.click();
     else clearSel();
@@ -3586,6 +3874,7 @@ await (async function presentation() {
   addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       if (!settings.hidden) { toggleSettings(false); options.focus(); }
+      else if (root.classList.contains('immersive')) setImmersive(false);
       else if (el('pvScrim').classList.contains('show')) closeShare();
       else if (el('pvQuoteScrim').classList.contains('show')) closeQuote();
       else if (el('pvSide').classList.contains('open')) closeDrawer();

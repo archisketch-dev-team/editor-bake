@@ -551,10 +551,12 @@ for top in (items.children if items else []):
     name = prop(top, 'productName') or prop(top, 'categoryLabelKo')
     cls = str(prop(top, 'semanticClass')).lower()
     if cls in ('door', 'window'):
+        known = len(openings)
         record_opening(cls, name, M, *gather(meshes))
         sym = opening_symbol(cls, top, meshes, M)
         if sym is not None:
             sym['name'] = name
+            sym['id'] = openings[-1]['id'] if len(openings) > known else ''
             symbols.append(sym)
             continue
     place(cls, name, prop(top, 'id'), M, ('item', top.name),
@@ -664,11 +666,32 @@ if elevation_parts:
                            'base': round(base - z0 * MM)} for key, left, right, base, top, _ in sorted(measures, key=lambda m: m[1])],
             }
             elevations.append((code, title, axis, view, sorted(placements), measures))
-sheet_bottom = y1 + pad + unit * 5
-elevation_height = sum(v['d'] + unit * 27 for _, _, _, v, _, _ in elevations)
-sheet_width = max([plan_w] + [v['w'] + 2 * pad + info_w for _, _, _, v, _, _ in elevations])
-vb = (x0 - pad, y0 - pad, sheet_width, sheet_bottom - y0 + pad + elevation_height)
-
+# ---- A3 landscape sheets (420 : 297): the plan, then one per elevation, stacked with a gap. All sheets share one
+# size (the largest content decides; the ratio stays 420 : 297). 1 unit = 1 mm.
+RATIO = 420 / 297
+EDGE_OUT, EDGE_IN = unit * 1.5, unit * 2.6           # outer (bold) and inner border, inset from the sheet edge
+FRAME = EDGE_IN + unit * 2                           # sheet edge to the drawing area
+TC_W = info_w                                        # title column on the right
+SHEET_GAP = unit * 6
+TODAY = __import__('datetime').date.today().isoformat()
+SCHED_W = unit * 28 if openings else 0               # door / window schedule, right of the furniture list
+sched_h = (pad - lfs * 1.6 + unit * (6.2 + len(openings) * 2.1)) if openings else 0
+plan_cw = W + 2 * pad + legend_w + ((unit * 2 + SCHED_W) if openings else 0)
+plan_ch = max(H + 2 * pad + unit * 9, sched_h)
+KF = min(unit * 34 / W, unit * 20 / H)               # key plan scale
+KBOX_W, KBOX_H = W * KF + unit * 6, H * KF + unit * 9
+BAND_H = max(KBOX_H + unit, unit * 8)                # caption + key plan strip under an elevation
+ev_sizes = [(max(v['w'] + 2 * pad, unit * 34 + KBOX_W), v['d'] + 2 * pad + BAND_H) for _, _, _, v, _, _ in elevations]
+need_w = max([plan_cw] + [w_ for w_, _ in ev_sizes])
+need_h = max([plan_ch] + [h_ for _, h_ in ev_sizes])
+sheet_w = max(need_w + 2 * FRAME + TC_W, (need_h + 2 * FRAME) * RATIO, (unit * 60 + 2 * EDGE_IN) * RATIO)
+sheet_h = sheet_w / RATIO
+area_w, area_h = sheet_w - TC_W - 2 * FRAME, sheet_h - 2 * FRAME
+sheet_x = x0 - pad - FRAME - (area_w - plan_cw) / 2
+sheet_y0 = y0 - pad - FRAME - (area_h - plan_ch) / 2
+n_sheets = 1 + len(elevations)
+sheet_pos = [(sheet_x, sheet_y0 + i * (sheet_h + SHEET_GAP)) for i in range(n_sheets)]
+vb = (sheet_x, sheet_y0, sheet_w, n_sheets * sheet_h + (n_sheets - 1) * SHEET_GAP)
 
 
 def text_w(text, size):
@@ -682,13 +705,14 @@ def short(text, n):
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
        f'data-mm-per-meter="{MM * 10:.8f}" '
-       f'data-plan-box="{vb[0]:.1f} {vb[1]:.1f} {plan_w:.1f} {sheet_bottom-vb[1]:.1f}" '
+       f'data-plan-box="{sheet_x:.1f} {sheet_y0:.1f} {sheet_w:.1f} {sheet_h:.1f}" '
        f'width="{vb[2] / 100:.2f}mm" height="{vb[3] / 100:.2f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
        '<title>인테리어 도면</title>',
        '<metadata id="cad-data">' + html.escape(json.dumps(cad_data, ensure_ascii=False)) + '</metadata>',
        f'<desc>1 unit = 1 mm. Walls cut at {CUT_M:g} m. {html.escape(TITLE)}</desc>',
-       f'<rect x="{vb[0]:.0f}" y="{vb[1]:.0f}" width="{vb[2]:.0f}" height="{vb[3]:.0f}" fill="#fff"/>']
+       f'<rect x="{vb[0]:.0f}" y="{vb[1]:.0f}" width="{vb[2]:.0f}" height="{vb[3]:.0f}" fill="#dfe3ea"/>']
+out += [f'<rect x="{px_:.1f}" y="{py_:.1f}" width="{sheet_w:.1f}" height="{sheet_h:.1f}" fill="#fff"/>' for px_, py_ in sheet_pos]
 # rooms: light fill + outline
 out.append(f'<g id="rooms" fill="#f6f7f9" stroke="#c9ccd2" stroke-width="{sw:.1f}">')
 out += [f'<path d="{path(r["poly"])}"/>' for r in rooms]
@@ -731,6 +755,14 @@ for sym in symbols:
     else:
         out.append(f'<g>{t}<path fill="#fff" d="{path(sym["frame"])}"/>'
                    + ''.join(f'<path d="{path(l, False)}"/>' for l in sym['lines']) + '</g>')
+out.append('</g>')
+# door / window numbers (D01, W01 ...) as in the opening schedule and the elevations
+out.append(f'<g id="opening-tags" fill="#2c57b5" stroke="#fff" stroke-width="{sw * 3:.1f}" paint-order="stroke" '
+           f'font-size="{fs * .5:.0f}" font-weight="700" text-anchor="middle" dominant-baseline="central">')
+for sym in symbols:
+    if sym.get('id'):
+        fx, fy = np.mean(sym['frame'], axis=0)
+        out.append(f'<text x="{fx:.0f}" y="{fy:.0f}">{sym["id"]}</text>')
 out.append('</g>')
 # walls: cut outlines filled black (even-odd keeps holes), loose cut lines stroked
 out.append(f'<g id="walls" fill="#1b1d22" fill-rule="evenodd" stroke="#1b1d22" stroke-width="{sw * 1.6:.1f}" stroke-linejoin="miter">')
@@ -972,7 +1004,8 @@ sb_y = y1 + pad + unit
 out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<rect x="{x0:.0f}" y="{sb_y:.0f}" width="1000" height="{unit * .5:.0f}"/>'
            f'<text x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
-           f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m</text></g>')
+           f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m · '
+           f'바닥 면적 {cad_data["plan"]["area"]:g} ㎡ · 공간 {len(rooms)}개 · 문 · 창 {len(openings)}개</text></g>')
 # furniture list (legend): number, name, count, size of the product
 if order:
     lx0 = x1 + pad + unit
@@ -1018,45 +1051,146 @@ if elevation_blocks:
                    f'<path fill="none" stroke="#7a8290" stroke-width="{sw*.7:.1f}" '
                    f'd="{" ".join(path(l,False) for l in block["lines"])}"/></g>')
     out.append('</defs>')
-def title_block(x, y, code, title, lines, axis=None):
-    height = unit * 23
-    out.append(f'<g fill="#162339" font-size="{fs*.74:.0f}">'
-               f'<rect x="{x:.1f}" y="{y:.1f}" width="{info_w-unit:.1f}" height="{height:.1f}" fill="#f7f9fc" stroke="#738194" stroke-width="{sw}"/>'
-               f'<text x="{x+unit:.1f}" y="{y+2.1*unit:.1f}" font-weight="700">{code} · {title}</text>')
-    for i, (label, value, edit) in enumerate(lines):
-        pos = y + (4.4 + i * 2.15) * unit
-        attr = f' data-edit="{edit}"' if edit else ''
-        out.append(f'<text x="{x+unit:.1f}" y="{pos:.1f}" fill="#4a596a">{label}</text>'
-                   f'<text{attr} x="{x+unit*8:.1f}" y="{pos:.1f}">{html.escape(value)}</text>')
-    if axis is not None:
-        factor = min((info_w - 4*unit) / W, unit*8 / H)
-        sx, sy = x + 1.5*unit, y + unit*13
-        out.append(f'<text x="{sx:.1f}" y="{sy-unit:.1f}">입면 위치도</text>'
-                   f'<g transform="translate({sx:.1f} {sy:.1f}) scale({factor:.6f}) translate({-x0:.1f} {-y0:.1f})" '
-                   f'stroke="#4a596a" stroke-width="{sw/factor:.1f}" fill="#e7edf5">')
-        out.extend(f'<path d="{path(r["poly"])}"/>' for r in rooms)
-        out.append('</g>')
-        cx, cy = sx + W * factor / 2, sy + H * factor / 2
-        arrow = f'M{cx-unit:.1f},{cy:.1f} h{2*unit:.1f} l{-unit*.55:.1f},{-unit*.4:.1f}' if axis else (
-            f'M{cx:.1f},{cy+unit:.1f} v{-2*unit:.1f} l{-unit*.4:.1f},{unit*.55:.1f}')
-        out.append(f'<path d="{arrow}" stroke="#253c68" stroke-width="{sw*2:.1f}" fill="none"/>')
+INK = '#162339'
+
+
+def fit(text, size, width):
+    return min(size, width / max(text_w(text, 1), 1e-9))
+
+
+def sheet_frame(sx, sy, dnum, name, name_attr, key, sheet_no):
+    """Double border (bold outside) and the title column of one sheet: project, note, revision, disciplines,
+    drawing name, drawing number, sheet number, three signature cells and the date."""
+    o = out.append
+    o(f'<rect x="{sx+EDGE_OUT:.1f}" y="{sy+EDGE_OUT:.1f}" width="{sheet_w-2*EDGE_OUT:.1f}" height="{sheet_h-2*EDGE_OUT:.1f}" '
+      f'fill="none" stroke="{INK}" stroke-width="{sw*4:.1f}"/>'
+      f'<rect x="{sx+EDGE_IN:.1f}" y="{sy+EDGE_IN:.1f}" width="{sheet_w-2*EDGE_IN:.1f}" height="{sheet_h-2*EDGE_IN:.1f}" '
+      f'fill="none" stroke="{INK}" stroke-width="{sw*1.3:.1f}"/>')
+    cx, cy, ch = sx + sheet_w - EDGE_IN - TC_W, sy + EDGE_IN, sheet_h - 2 * EDGE_IN
+    rows, acc = {}, 0.0
+    for name_, frac in (('project', .13), ('note', .12), ('rev', .17), ('disc', .17), ('name', .09), ('dnum', .10),
+                        ('sheet', .06), ('sign', .11), ('date', .05)):
+        rows[name_] = (cy + acc * ch, frac * ch)
+        acc += frac
+    line = f'stroke="{INK}" stroke-width="{sw*1.1:.1f}"'
+    thin = f'stroke="#8a95a5" stroke-width="{sw*.8:.1f}"'
+    o(f'<g fill="{INK}" font-size="{fs*.4:.0f}">')
+    o(f'<path d="M{cx:.1f},{cy:.1f} V{cy+ch:.1f}" {line}/>')
+    for name_, (ry, rh) in rows.items():
+        if name_ != 'project':
+            o(f'<path d="M{cx:.1f},{ry:.1f} H{cx+TC_W:.1f}" {line}/>')
+
+    def label(text, name_):
+        o(f'<text x="{cx+unit*.7:.1f}" y="{rows[name_][0]+unit*1.3:.1f}" fill="#4a596a">{text}</text>')
+
+    def value(text, name_, y_off, size, attr='', anchor='middle', bold=False):
+        x_ = cx + TC_W / 2 if anchor == 'middle' else cx + unit * .8
+        weight = ' font-weight="700"' if bold else ''
+        o(f'<text{attr} x="{x_:.1f}" y="{rows[name_][0]+y_off:.1f}" text-anchor="{anchor}" '
+          f'font-size="{fit(text, size, TC_W-unit*2):.1f}"{weight} '
+          f'dominant-baseline="central">{html.escape(text)}</text>')
+
+    label('NAME OF PROJECT', 'project')
+    value(TITLE or '인테리어', 'project', rows['project'][1] * .58, fs * 1.1, ' data-edit="P:프로젝트"', bold=True)
+    label('NOTE', 'note')
+    value('-', 'note', unit * 3.6, fs * .6, f' data-edit="{key}:비고"', 'start')
+    label('REVISION', 'rev')
+    ry, rh = rows['rev']
+    step = (rh - unit * 2.2) / 6
+    for i in range(6):
+        yy = ry + unit * 2.2 + step * (i + 1)
+        o(f'<path d="M{cx:.1f},{yy:.1f} H{cx+TC_W:.1f}" {thin}/>')
+    value('-', 'rev', unit * 2.2 + step * .5, min(fs * .55, step * .7), f' data-edit="{key}:리비전"', 'start')
+    ry, rh = rows['disc']
+    step = rh / 5
+    for i, text in enumerate(('토목 CIVIL ENGINEERING', '건축 ARCHITECTURAL', '구조 STRUCTURAL', '기계 MECHANICAL', '전기 ELECTRICAL')):
+        o(f'<text x="{cx+unit*.7:.1f}" y="{ry+step*(i+.62):.1f}" font-size="{min(fs*.4, step*.5):.1f}" fill="#4a596a">{text}</text>')
+        if i < 4:
+            o(f'<path d="M{cx:.1f},{ry+step*(i+1):.1f} H{cx+TC_W:.1f}" {thin}/>')
+    label('NAME OF DRAWING', 'name')
+    value(name, 'name', rows['name'][1] * .62, fs * .9, name_attr, bold=True)
+    label('DRAWING NO.', 'dnum')
+    value(dnum, 'dnum', rows['dnum'][1] * .6, fs * 1.9, bold=True)
+    label('SHEET NO.', 'sheet')
+    value(sheet_no, 'sheet', rows['sheet'][1] * .62, fs * .75)
+    ry, rh = rows['sign']
+    cell = TC_W / 3
+    for i, who in enumerate(('작성', '검토', '승인')):
+        if i:
+            o(f'<path d="M{cx+i*cell:.1f},{ry:.1f} V{ry+rh:.1f}" {line}/>')
+        o(f'<text x="{cx+i*cell+unit*.6:.1f}" y="{ry+unit*1.3:.1f}" fill="#4a596a">{who}</text>'
+          f'<text data-edit="{key}:서명:{who}" x="{cx+i*cell+cell/2:.1f}" y="{ry+rh*.66:.1f}" text-anchor="middle" '
+          f'font-size="{fs*.6:.1f}" dominant-baseline="central">-</text>')
+    ry, rh = rows['date']
+    o(f'<text x="{cx+unit*.7:.1f}" y="{ry+rh*.55:.1f}" fill="#4a596a" dominant-baseline="central">작성일 DATE</text>'
+      f'<text x="{cx+TC_W-unit*.8:.1f}" y="{ry+rh*.55:.1f}" text-anchor="end" font-size="{fs*.62:.1f}" '
+      f'dominant-baseline="central">{TODAY}</text>')
+    o('</g>')
+
+
+def caption(x, y, name, scale):
+    """Drawing name under a view: circle marker, bold name and the scale (as in the sample sheets)."""
+    r = unit * 1.7
+    out.append(f'<g fill="{INK}"><circle cx="{x+r:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="none" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
+               f'<path d="M{x:.1f},{y:.1f} H{x+2*r+unit*1.2:.1f}" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
+               f'<text x="{x+2*r+unit*2:.1f}" y="{y-unit*.2:.1f}" font-size="{fs*1.15:.0f}" font-weight="700">{name}</text>'
+               f'<text x="{x+2*r+unit*2:.1f}" y="{y+unit*1.7:.1f}" font-size="{fs*.55:.0f}">SCALE : {scale}</text></g>')
+
+
+def key_plan(bx, by, axis, code):
+    """KEYPLAN box: small plan with the viewing direction arrow (A looks up the page, B to the right)."""
+    ix, iy = bx + unit * 3, by + unit * 3
+    out.append(f'<g><rect x="{bx:.1f}" y="{by:.1f}" width="{KBOX_W:.1f}" height="{KBOX_H:.1f}" fill="#fff" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
+               f'<g transform="translate({ix:.1f} {iy:.1f}) scale({KF:.6f}) translate({-x0:.1f} {-y0:.1f})">'
+               f'<path fill="#e7edf5" stroke="#8a95a5" stroke-width="{sw/KF:.1f}" d="{" ".join(path(r["poly"]) for r in rooms)}"/>'
+               f'<path fill="#4a596a" fill-rule="nonzero" d="{" ".join(path(l) for l in walls + loops)}"/></g>')
+    mx, my, la = ix + W * KF / 2, iy + H * KF / 2, unit * 3.5
+    head = unit * .9
+    if axis == 0:
+        d = f'M{mx:.1f},{my+la:.1f} V{my-la:.1f} M{mx-head*.6:.1f},{my-la+head:.1f} L{mx:.1f},{my-la:.1f} L{mx+head*.6:.1f},{my-la+head:.1f}'
+        tx, ty, anchor = mx + unit * .5, my - la - unit * .2, 'start'
+    else:
+        d = f'M{mx-la:.1f},{my:.1f} H{mx+la:.1f} M{mx+la-head:.1f},{my-head*.6:.1f} L{mx+la:.1f},{my:.1f} L{mx+la-head:.1f},{my+head*.6:.1f}'
+        tx, ty, anchor = mx + la + unit * .4, my - unit * .5, 'start'
+    out.append(f'<path d="{d}" fill="none" stroke="#253c68" stroke-width="{sw*2.5:.1f}"/>'
+               f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" font-size="{fs:.0f}" font-weight="700" fill="#253c68">{code}</text>'
+               f'<text x="{bx+KBOX_W-unit:.1f}" y="{by+KBOX_H-unit*1.6:.1f}" text-anchor="end" font-size="{fs*.9:.0f}" '
+               f'font-weight="700" fill="{INK}">KEYPLAN</text></g>')
+
+
+# door / window schedule (right of the furniture list, inside the plan sheet)
+if openings:
+    tx, ty = x1 + pad + legend_w + unit * 2, y0 - lfs * 1.6
+    w_ = SCHED_W
+    cols = (unit * .8, unit * 5.2, unit * 12.5, unit * 22)
+    out.append(f'<g id="opening-schedule" fill="{INK}" font-size="{fs*.62:.0f}"><text x="{tx:.1f}" y="{ty:.1f}" font-weight="700" '
+               f'font-size="{fs*.74:.0f}">문 · 창 일람표</text>')
+    for c, label_ in zip(cols, ('번호', '종류', '폭 × 높이', '하단')):
+        out.append(f'<text x="{tx+c:.1f}" y="{ty+unit*2.6:.1f}" fill="#4a596a">{label_}</text>')
+    for i, item in enumerate(openings):
+        yy = ty + unit * (5.2 + i * 2.1)
+        out.append(f'<path d="M{tx:.1f},{yy-unit*1.3:.1f} H{tx+w_:.1f}" stroke="#c4ccd8" stroke-width="{sw*.6:.1f}"/>'
+                   f'<text x="{tx+cols[0]:.1f}" y="{yy:.1f}">{item["id"]}</text>'
+                   f'<text x="{tx+cols[1]:.1f}" y="{yy:.1f}">{"문" if item["kind"] == "door" else "창"}</text>'
+                   f'<text x="{tx+cols[2]:.1f}" y="{yy:.1f}">{fmt(item["width"])} × {fmt(item["height"])}</text>'
+                   f'<text x="{tx+cols[3]:.1f}" y="{yy:.1f}">{fmt(item["base"])}</text>')
     out.append('</g>')
+caption(x0, y1 + pad + unit * 5.3, 'FLOOR PLAN', '1/100')
+sheet_frame(sheet_x, sheet_y0, 'D - 01', '평면도', '', 'P', f'1 / {n_sheets}')
 
-
-title_block(x1 + pad + legend_w, y0 - pad, 'P-01', '평면도', [
-    ('프로젝트', short(TITLE or '인테리어', 24), 'P:프로젝트'), ('축척', '1:100 · mm', None),
-    ('바닥 면적', f'{cad_data["plan"]["area"]:g} ㎡', None),
-    ('공간', f'{len(rooms)}개', None), ('문 · 창', f'{len(openings)}개', None)])
-
-for code, title, axis, view, placements, measures in elevations:
+for idx, (code, title, axis, view, placements, measures) in enumerate(elevations, 1):
+    sx_, sy_ = sheet_pos[idx]
+    cw, chh = ev_sizes[idx - 1]
+    cx0 = sx_ + FRAME + (area_w - cw) / 2
+    cy0 = sy_ + FRAME + (area_h - chh) / 2
     vx, vy = view['xmin'], view['ymin']
-    top = sheet_bottom + unit * 10
-    left, right, bottom = x0, x0 + view['w'], top + view['d']
+    left = cx0 + (cw - view['w']) / 2
+    top = cy0 + pad
+    right, bottom = left + view['w'], top + view['d']
     bounds = (left, top, right, bottom)
     dx, dy = left - vx, top - vy
-    out.append(f'<text data-view-name="{title}" data-code="{code}" data-edit="{code}:도면 제목" '
-               f'data-box="{left-pad:.1f} {sheet_bottom:.1f} {view["w"]+2*pad+info_w:.1f} {view["d"]+unit*27:.1f}" '
-               f'x="{left:.1f}" y="{sheet_bottom+2*unit:.1f}" fill="#172942" font-weight="700" font-size="{fs:.0f}">{title}</text>')
+    name_attr = (f' data-view-name="{title}" data-code="{code}" data-edit="{code}:도면 제목" '
+                 f'data-box="{sx_:.1f} {sy_:.1f} {sheet_w:.1f} {sheet_h:.1f}"')
     out.append(f'<g transform="translate({dx:.2f} {dy:.2f})" stroke-linejoin="round">'
                f'<path fill="none" stroke="#838e9e" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
                f'<path fill="none" stroke="#b1bac7" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/>')
@@ -1090,7 +1224,8 @@ for code, title, axis, view, placements, measures in elevations:
             ('top', [], (left, right), 5, '전체 폭'),
             ('bottom', furniture_edges, (left, right), 2.5, '가구 위치'),
             ('left', levels, (top, bottom), 2.5, '높이 구간'),
-            ('left', [], (top, bottom), 5, '전체 높이')):
+            ('left', [], (top, bottom), 5, '전체 높이'),
+            ('right', [], (top, bottom), 4.5, '전체 높이 오른쪽')):
         low, high = ends
         cuts = [low, *merged([t for t in edges if low+unit < t < high-unit], gap=unit), high]
         if edges and len(cuts) < 3:
@@ -1099,10 +1234,9 @@ for code, title, axis, view, placements, measures in elevations:
     floor_y = dy - z0 * MM
     out.append(f'<path d="M{left:.1f},{floor_y:.1f} H{right+unit*1.3:.1f}" stroke-dasharray="{unit*.28:.1f} {unit*.18:.1f}"/>'
                f'<text x="{right+unit*1.5:.1f}" y="{floor_y:.1f}" stroke="none" font-size="{fs*.58:.1f}">±0</text></g>')
-    title_block(right + pad, sheet_bottom + unit, f'E-0{axis + 1}', f'입면 {code}', [
-        ('축척', '1:100 · mm', None), ('모델 폭', f'{fmt(view["w"])} mm', None),
-        ('모델 높이', f'{fmt(view["d"])} mm', None), ('바닥 기준', '±0 mm', None)], axis)
-    sheet_bottom += view['d'] + unit * 27
+    caption(cx0 + unit * .5, cy0 + chh - unit * 3, f'ELEVATION {code}', '1/100')
+    key_plan(cx0 + cw - KBOX_W, cy0 + chh - KBOX_H, axis, code)
+    sheet_frame(sx_, sy_, f'E - {idx:02d}', title, name_attr, code, f'{idx + 1} / {n_sheets}')
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
 (WEB / 'plan.svg').write_text('\n'.join(out), encoding='utf-8')
