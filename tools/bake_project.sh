@@ -164,6 +164,11 @@ if [ "$WRITE" = 1 ]; then
     python3 "$EB/pipeline/product_lod_s3.py" "$ENV_NAME" "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json" "${lod_args[@]}"
 fi
 
+# Prepared models (clean-up + UV2_Model, pipeline/furn_lm.py) are shared through S3, so a worker with an
+# empty disk loads a model prepared by an earlier bake. Only runs that publish may add entries.
+export LM_MODEL_CACHE_S3="${BAKE_MODEL_CACHE_S3:-$BUCKET/projects/_bake-assets/model-cache}"
+export LM_MODEL_CACHE_S3_WRITE="$WRITE"
+
 # 3) bake -> LOD (one job at a time on this PC)
 { cat "$BASE_ENV"; echo "EB_INPUT_BLEND=$SCENE"; echo "EB_RUN_ROOT=$RUN"; } > "$ROOT/runs/$NAME.env"
 t1=$(date +%s)

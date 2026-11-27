@@ -525,12 +525,48 @@ def prepare_model(o, src, key):
     return _uv_fill(m, UV), how, check
 
 
+# Shared copy of the model cache in S3 ("<bucket>/<prefix>", set by tools/bake_project.sh): a queue
+# worker starts with an empty disk, so without it every bake prepares every model again.
+MODEL_CACHE_S3 = os.environ.get('LM_MODEL_CACHE_S3', '')
+_shared = {}
+
+
+def shared_cache(op, key):
+    """'hit' / 'miss' / 'ok' from pipeline/model_cache_s3.py; None when there is no shared cache."""
+    if not MODEL_CACHE_S3 or _shared.get('off'):
+        return None
+    import shutil
+    import subprocess
+    proc = _shared.get('proc')
+    try:
+        if proc is None:
+            bucket, _, prefix = MODEL_CACHE_S3.partition('/')
+            proc = _shared['proc'] = subprocess.Popen(
+                [shutil.which('python3') or 'python3', str(Path(__file__).with_name('model_cache_s3.py')),
+                 bucket, prefix, str(MODEL_CACHE_DIR), os.environ.get('LM_MODEL_CACHE_S3_WRITE', '0')],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        proc.stdin.write(f'{op} {key}\n'); proc.stdin.flush()
+        answer = proc.stdout.readline().strip()
+    except OSError as error:
+        answer = f'err {error}'
+    if not answer or answer.startswith('err'):
+        print(f'FURN_LM shared model cache {op} {key}: {answer or "helper exited"}', flush=True)
+        if not answer:
+            _shared['off'] = True
+    counts = report.setdefault('shared_model_cache', {})
+    label = f'{op}_{answer.split(" ")[0] or "exit"}'
+    counts[label] = counts.get(label, 0) + 1
+    return answer
+
+
 def load_model_cache(key, fresh):
     """Cached cleaned mesh for this model, with the fresh mesh's materials, or None.
     Checked against its meta (faces / loops / UV2 layer) so a mesh and its UV2 never
     get out of step."""
     p = MODEL_CACHE_DIR / f'{key}.blend'
     mp = MODEL_CACHE_DIR / f'{key}.json'
+    if not (p.exists() and mp.exists()) and shared_cache('get', key) != 'hit':
+        return None
     if not p.exists() or not mp.exists():
         return None
     meta = json.loads(mp.read_text())
@@ -584,6 +620,8 @@ def save_model_cache(key, piece, mw=None, meta=None):
     tj.write_text(json.dumps(meta or {'faces': len(m.polygons), 'loops': len(m.loops)}, default=str))
     tj.replace(MODEL_CACHE_DIR / f'{key}.json')
     bpy.data.meshes.remove(m)
+    if os.environ.get('LM_MODEL_CACHE_S3_WRITE') == '1':
+        shared_cache('put', key)
 
 
 def reveal(me):
