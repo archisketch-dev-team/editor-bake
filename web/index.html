@@ -2614,8 +2614,25 @@ await (async function presentation() {
     .pv .pv-actions .pv-btn:not(.primary):not(.icon) { font-size:10px; gap:5px; }
   }
   @media (prefers-reduced-motion:reduce) { .pv *, .pv *::before, .pv *::after { transition:none !important; } }
+  /* ?mode=dashboard (enterprise dashboard floorplan tab): only the stage, the 3D / plan / CAD dock, the CAD
+     sheet bar, and share + image save floating at the top right */
+  .pv-dash .pv-top { background:transparent !important; border:0 !important; box-shadow:none !important; pointer-events:none;
+                     justify-content:flex-end; flex-wrap:nowrap !important; }
+  .pv-dash .pv-top .pv-btn { pointer-events:auto; }
+  .pv-dash .pv-brand, .pv-dash .pv-crumb, .pv-dash #pvSpaces, .pv-dash #pvTour, .pv-dash #pvQuote, .pv-dash #pvClose,
+  .pv-dash .pv-side, .pv-dash .pv-dscrim, .pv-dash .pv-stagehead { display:none !important; }
+  .pv-dash #pvShare { display:inline-flex !important; }
+  @media (min-width:761px) { .pv-dash .pv-dock { left:50% !important; } }
+  .pv-dash .pv-fixed { display:none !important; }
+  @media (max-width:760px) {
+    .pv-dash .pv-top { padding:calc(10px + env(safe-area-inset-top)) 10px 0 !important; gap:6px !important; height:auto !important; }
+    .pv-dash .pv-top .pv-actions { width:auto !important; flex:none !important; gap:6px !important; border:0 !important; }
+    .pv-dash .pv-top .pv-btn { flex:none !important; width:auto !important; height:36px !important; padding:0 12px !important;
+                               border:1px solid #e6e8ee !important; border-radius:10px !important; background:#fff !important; }
+  }
 `;
   document.head.appendChild(css2);
+  document.documentElement.classList.toggle('pv-dash', qs.get('mode') === 'dashboard');
   const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const I = {
     play: icon('<polygon points="6 4 20 12 6 20 6 4"/>'), pause: icon('<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'),
