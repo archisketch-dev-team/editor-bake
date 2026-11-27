@@ -100,10 +100,10 @@ if not fid:
     fid = fps[0].get('id') if fps else None
 if not fid:
     sys.exit('no floorplan id')
-print(shot['uuid'], fid)
+print(shot['uuid'], fid, shot.get('enterpriseId') or '-')
 PY
 )
-read -r UUID FLOORPLAN <<< "$ids"
+read -r UUID FLOORPLAN SHOT_ENTERPRISE <<< "$ids"
 fi
 if [ -n "${BAKE_EXPECTED_FLOORPLAN:-}" ] && [ "$FLOORPLAN" != "$BAKE_EXPECTED_FLOORPLAN" ]; then
   echo "render shot belongs to a different floorplan" >&2; exit 65
@@ -185,6 +185,13 @@ peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs
 # CAD-style plan (web/plan.svg: walls cut at 1 m, doors, furniture, room area / size, dimensions). Optional too.
 "${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_plan.py" -- "$RUN/web" "$PROJECT" \
   > "$ROOT/runs/$NAME.scene_plan.log" 2>&1 || echo "scene_plan failed (viewer without 도면)" >&2
+
+# Company logo for the CAD sheet's title block: the enterprise's logoImage (public API) goes into manifest.json.
+# Only the enterprise of the request counts; without one there is no logo (never a default enterprise). Optional.
+LOGO_ENTERPRISE="${BAKE_SOURCE_ENTERPRISE:-${SHOT_ENTERPRISE:-}}"
+[ "$LOGO_ENTERPRISE" != - ] || LOGO_ENTERPRISE=
+python3 "$EB/pipeline/enterprise_logo.py" "$API" "$CDN" "$LOGO_ENTERPRISE" "$RUN/web" \
+  || echo "enterprise logo failed (CAD sheet without logo)" >&2
 
 if [ "${BAKE_PUBLISH:-1}" = 0 ]; then
   printf '%s\t%s\t%s\t%s\tscene %ss\tbake %ss\tpeak %sGB\tlocal %s\n' "$(date -Is)" "$ENV_NAME" "$PROJECT" "$UUID" \

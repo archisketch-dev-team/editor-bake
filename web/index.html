@@ -2176,6 +2176,17 @@ await (async function presentation() {
   #pvCadHits circle { pointer-events:all;cursor:pointer;stroke:transparent;vector-effect:non-scaling-stroke;stroke-width:8px; }
   #pvCadHits circle[aria-pressed=true] { fill:#3030dc33;stroke:#3030dc;stroke-width:2px; }
   #pvCadHits circle:focus { stroke:#3030dc; }
+  #pvCadHits .ed { pointer-events:all;cursor:text;fill:transparent;stroke:transparent;vector-effect:non-scaling-stroke;stroke-width:1.5px; }
+  #pvCadHits .ed:hover { fill:rgba(55,65,225,.1); }
+  #pvCadHits .ed.sel { fill:rgba(55,65,225,.14);stroke:#3030dc; }
+  #pvCadHits .logo-slot { pointer-events:all;cursor:pointer;fill:transparent;stroke:#7b86a0;stroke-dasharray:6 4;vector-effect:non-scaling-stroke;stroke-width:1px; }
+  #pvCadHits .logo-slot.has { stroke:transparent; }
+  #pvCadHits .logo-slot.has:hover { stroke:#3030dc; }
+  #pvCadHits .logo-hint { fill:#7b86a0;pointer-events:none; }
+  #pvCadHits .logo-slot.has + .logo-hint { display:none; }
+  #pvCadHits .cad-dim { pointer-events:none; }
+  #pvCadInfoBody [hidden] { display:none !important; }
+  #pvCadInfoBody .pv-logo-prev { display:block;max-width:100%;max-height:56px;margin:6px 0;border:1px dashed var(--line);padding:4px;background:#fff; }
   .pv-info-cad .pv-note { display:none; }
   #pvCadInfoBody { font-size:13px; line-height:1.5; }
   #pvCadInfoBody dl { margin:0 0 12px; }
@@ -3188,17 +3199,83 @@ await (async function presentation() {
   const viewMenu = el('pvCadView'), viewBoxes = new Map();
   const cadDetails = el('pvCadDetails');
   const cadFile = 'plan.svg', cadEditKey = 'scene-bake:cad:' + new URL(cadFile, location.href).pathname;
-  let cadData = null, cadDocument = null, cadImageUrl = null;
+  let cadData = null, cadDocument = null, cadImageUrl = null, dimLayer = null;
   let cadInfoOpen = innerWidth >= 1060;
   let cadEdits = {};
   const cadFields = new Map();
+  const cadLogoKey = cadEditKey + ':logo';
+  const XLINK = 'http://www.w3.org/1999/xlink', SVGNS = 'http://www.w3.org/2000/svg';
+  // The title block logo: the enterprise's own (manifest.enterprise_logo, fetched into a data URI) unless the user replaced
+  // it (custom: png / jpeg / svg) or deleted it (none). Whatever shows is put into the SVG as an <image> data URI.
+  let cadLogo = null, cadLogoDefault = null, cadLogoCustom = null, cadLogoOff = false;
+  const pickLogo = () => { cadLogo = cadLogoOff ? null : cadLogoCustom || cadLogoDefault; };
+  let textHits = null, logoRects = null, cadFocus = null, cadMark = null;   // cadFocus: item to open in the editor; cadMark: item outlined on the sheet
+  // a text node may carry a <tspan> (furniture name + count): only its own first text is edited
+  const ownText = node => (node.firstChild?.nodeType === 3 ? node.firstChild.data : node.textContent);
+  const setOwnText = (node, value) => {
+    if (node.firstChild?.nodeType === 3) node.firstChild.data = value + (/\s$/.test(node.firstChild.data) && node.children.length ? ' ' : '');
+    else node.textContent = value;
+  };
   function applyCadEdits() {
-    for (const [key, { nodes, original }] of cadFields) for (const node of nodes) node.textContent = cadEdits[key] ?? original;
+    for (const [key, { nodes, original }] of cadFields) for (const node of nodes) setOwnText(node, cadEdits[key] ?? original);
+    for (const slot of cadDocument ? cadDocument.querySelectorAll('[data-logo-slot]') : []) {
+      slot.replaceChildren();
+      if (!cadLogo) continue;
+      const [x, y, w, hh] = slot.dataset.logoSlot.split(' ');
+      const image = cadDocument.createElementNS(SVGNS, 'image');
+      for (const [k, v] of [['x', x], ['y', y], ['width', w], ['height', hh], ['preserveAspectRatio', 'xMidYMid meet']]) image.setAttribute(k, v);
+      image.setAttributeNS(XLINK, 'xlink:href', cadLogo);
+      slot.append(image);
+    }
     if (cadImageUrl) URL.revokeObjectURL(cadImageUrl);
-    cadImageUrl = Object.keys(cadEdits).length ? URL.createObjectURL(new Blob(
+    cadImageUrl = Object.keys(cadEdits).length || cadLogo ? URL.createObjectURL(new Blob(
       [new XMLSerializer().serializeToString(cadDocument)], { type:'image/svg+xml' })) : null;
     cadImg.src = el('pvCadDl').href = cadImageUrl || cadFile;
+    buildTextHits();
   }
+  // Click areas over every editable text: measured on a hidden copy of the sheet (the sheet itself is only an <img>)
+  function buildTextHits() {
+    if (!textHits || !cadDocument) return;
+    textHits.replaceChildren(); logoRects.replaceChildren();
+    const holder = document.createElement('div');
+    holder.style.cssText = 'position:fixed;left:-9999px;top:0;width:1000px;height:1000px;visibility:hidden;pointer-events:none';
+    const svg = document.importNode(cadDocument.documentElement, true);
+    svg.setAttribute('width', '1000'); svg.setAttribute('height', '1000');
+    svg.querySelectorAll('image, metadata, defs').forEach(n => n.remove());
+    holder.append(svg); document.body.append(holder);
+    try {
+      const inverse = svg.getScreenCTM().inverse();
+      for (const node of svg.querySelectorAll('text[data-edit]')) {
+        const bb = node.getBBox(), m = inverse.multiply(node.getScreenCTM());
+        if (!bb.width && !bb.height) continue;
+        const xs = [], ys = [];
+        for (const [px, py] of [[bb.x, bb.y], [bb.x + bb.width, bb.y], [bb.x, bb.y + bb.height], [bb.x + bb.width, bb.y + bb.height]]) {
+          xs.push(m.a * px + m.c * py + m.e); ys.push(m.b * px + m.d * py + m.f);
+        }
+        const pad = cad.unit * .25, x = Math.min(...xs) - pad, y = Math.min(...ys) - pad;
+        const rect = svgNode('rect');
+        for (const [k, v] of [['x', x], ['y', y], ['width', Math.max(...xs) - x + pad], ['height', Math.max(...ys) - y + pad]]) rect.setAttribute(k, v);
+        rect.setAttribute('class', 'ed' + (node.dataset.edit === cadMark ? ' sel' : ''));
+        rect.dataset.editKey = node.dataset.edit;
+        textHits.append(rect);
+      }
+    } finally { holder.remove(); }
+    for (const slot of cadDocument.querySelectorAll('[data-logo-slot]')) {
+      const [x, y, w, hh] = slot.dataset.logoSlot.split(' ').map(Number);
+      const rect = svgNode('rect');
+      for (const [k, v] of [['x', x], ['y', y], ['width', w], ['height', hh]]) rect.setAttribute(k, v);
+      rect.setAttribute('class', 'logo-slot' + (cadLogo ? ' has' : ''));
+      rect.dataset.logo = '1';
+      const hint = svgNode('text');
+      hint.setAttribute('class', 'logo-hint');
+      hint.setAttribute('x', x + w / 2); hint.setAttribute('y', y + hh / 2);
+      hint.setAttribute('text-anchor', 'middle'); hint.setAttribute('dominant-baseline', 'central');
+      hint.setAttribute('font-size', Math.min(hh * .45, cad.unit * 1.3));
+      hint.textContent = '+ 로고';
+      logoRects.append(rect, hint);
+    }
+  }
+  const svgNode = name => document.createElementNS(SVGNS, name);
   cadDetails.onclick = () => {
     if (selected || cadSelection) {
       cadInfoOpen = true;
@@ -3275,17 +3352,24 @@ await (async function presentation() {
       try {
         cadData = JSON.parse(metadata.textContent);
         const saved = JSON.parse(localStorage.getItem(cadEditKey) || '{}');
+        tagTexts(doc);
         for (const node of doc.querySelectorAll('[data-edit]')) {
           const key = node.dataset.edit;
           if (cadFields.has(key)) cadFields.get(key).nodes.push(node);
-          else cadFields.set(key, { node, nodes:[node], original:node.textContent });
+          else cadFields.set(key, { node, nodes:[node], original:ownText(node) });
           if (typeof saved?.[key] === 'string') cadEdits[key] = saved[key];
         }
+        const logo = localStorage.getItem(cadLogoKey);
+        if (logo === 'none') cadLogoOff = true;
+        else if (/^data:image\/(png|jpeg|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(logo || '')) cadLogoCustom = logo;
+        pickLogo();
       } catch (error) { console.warn('CAD 정보 읽기 실패', error); }
       cadDetails.hidden = !cadData;
       if (cad.on) renderInfo();
     }
     cad.mmPerMeter = Number(doc.documentElement.getAttribute('data-mm-per-meter')) || 1000;
+    cad.unit = Number(doc.documentElement.getAttribute('data-unit')) || cad.vb[3] / 100;
+    cad.sw = Number(doc.documentElement.getAttribute('data-sw')) || cad.unit * .08;
     const planBox = doc.documentElement.getAttribute('data-plan-box');
     if (planBox && doc.querySelector('[data-view-name]')) {
       viewBoxes.set(planLabel, planBox.split(' ').map(Number));
@@ -3299,15 +3383,19 @@ await (async function presentation() {
     }
     hits.setAttribute('viewBox', cad.vb.join(' '));
     const rows = new Map([...doc.querySelectorAll('[data-row]')].map(g => [g.dataset.row, g]));
-    const svgNode = name => document.createElementNS('http://www.w3.org/2000/svg', name);
     const highlight = svgNode('rect');
     highlight.setAttribute('fill', 'rgba(55,65,225,.15)');
     hits.append(highlight);
+    textHits = svgNode('g'); logoRects = svgNode('g'); dimLayer = svgNode('g');
+    dimLayer.setAttribute('class', 'cad-dim');
+    hits.append(textHits, logoRects);
     selectNumber = badge => {
       const { number, placement } = badge.dataset;
       const row = rows.get(number);
       if (!row) return;
+      if (badge.getAttribute('aria-pressed') === 'true') return clearSel();      // tapping the same number again lets go
       resetSelection();
+      drawDims(badge);
       const match = placement && pieces.find(piece => String(piece.p.id) === placement);
       const sameName = placement ? [] : pieces.filter(piece => piece.p.name === row.dataset.name);
       cadSelection = { number, name: row.dataset.name, count: row.dataset.count, size: row.dataset.size };
@@ -3334,6 +3422,18 @@ await (async function presentation() {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNumber(badge); }
       };
       hits.append(badge);
+      for (const attr of ['obb', 'ext', 'dim']) if (src.dataset[attr]) badge.dataset[attr] = src.dataset[attr];
+    }
+    hits.append(dimLayer);
+    // the enterprise's own logo (written into manifest.json at bake time): the default of the title block
+    const brand = manifest.enterprise_logo;
+    if (typeof brand === 'string' && /^https:\/\/[\w.-]+\.archisketch\.com\//.test(brand)) {
+      fetch(brand).then(r => (r.ok ? r.blob() : null)).then(async blob => {
+        if (!blob) return;
+        cadLogoDefault = await readLogo(new File([blob], blob.type === 'image/svg+xml' ? 'logo.svg' : 'logo', { type:blob.type }));
+        pickLogo(); applyCadEdits();
+        if (cad.on && !selected && !cadSelection && cadInfoOpen) renderInfo();
+      }).catch(error => console.warn('회사 로고를 읽지 못했습니다', error));
     }
     cadImg.onload = () => {
       cadImg.onload = null;
@@ -3341,10 +3441,103 @@ await (async function presentation() {
     };
     applyCadEdits();
   }).catch(noPlan);
+  // Every <text> that scene_plan.py did not tag itself still becomes editable: key = sheet : group : number.
+  const TEXT_GROUP = { 'opening-tags':'문·창 번호', 'furniture-labels':'가구 번호·이름', 'furniture-list':'가구 목록',
+                       'opening-schedule':'일람표', legend:'범례', labels:'공간 글자' };
+  function tagTexts(doc) {
+    const sheets = [['P', (doc.documentElement.getAttribute('data-plan-box') || '').split(' ').map(Number)]];
+    for (const n of doc.querySelectorAll('[data-view-name]')) sheets.push([n.dataset.code, n.dataset.box.split(' ').map(Number)]);
+    const count = {};
+    for (const node of doc.querySelectorAll('text:not([data-edit])')) {
+      if (node.closest('defs')) continue;
+      const x = +node.getAttribute('x'), y = +node.getAttribute('y');
+      const code = (sheets.find(([, b]) => x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) || sheets[0])[0];
+      const group = TEXT_GROUP[node.closest('[id]')?.id] || '글자';
+      node.dataset.edit = `${code}:${group}:${count[code + group] = (count[code + group] || 0) + 1}`;
+    }
+  }
+  // Dimensions of the tapped furniture, drawn like the sheet's own: extension lines, 45° ticks, the number in mm.
+  // The plan gives the product's own rectangle (data-obb: 4 corners, width edge first), an elevation its extent (data-ext).
+  function drawDims(badge) {
+    dimLayer.replaceChildren();
+    const { unit } = cad, color = '#d6293e';
+    const mk = (name, attrs) => { const n = svgNode(name); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); dimLayer.append(n); return n; };
+    const jobs = [];
+    if (badge.dataset.obb) {
+      const c = badge.dataset.obb.split(' ').map(t => t.split(',').map(Number));
+      const mid = [0, 1].map(i => c.reduce((a, q) => a + q[i], 0) / 4);
+      const edge = (a, b, prefer) => {
+        const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+        let n = [dy / len, -dx / len];
+        if (((a[0] + b[0]) / 2 - mid[0]) * n[0] + ((a[1] + b[1]) / 2 - mid[1]) * n[1] < 0) n = [-n[0], -n[1]];
+        return { a, b, n, score: n[0] * prefer[0] + n[1] * prefer[1] + .01 * (n[0] * prefer[1] + n[1] * prefer[0]) };
+      };
+      const best = list => list.reduce((x, y) => (y.score > x.score ? y : x));
+      const size = (badge.dataset.dim || '').split(' ').map(Number);       // as in the furniture list, else measured
+      jobs.push({ ...best([edge(c[0], c[1], [0, 1]), edge(c[3], c[2], [0, 1])]), value:size[0] }, { ...best([edge(c[1], c[2], [1, 0]), edge(c[0], c[3], [1, 0])]), value:size[1] });
+    } else if (badge.dataset.ext) {
+      const [x0, x1, yt, yb] = badge.dataset.ext.split(' ').map(Number);
+      jobs.push({ a: [x0, yb], b: [x1, yb], n: [0, 1] }, { a: [x1, yb], b: [x1, yt], n: [1, 0] });
+    }
+    const line = { stroke:color, 'stroke-width':cad.sw * 1.5, fill:'none' };
+    for (const { a, b, n, value } of jobs) {
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]), u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+      const P = (p, d) => [p[0] + n[0] * d, p[1] + n[1] * d];
+      const at = p => p[0].toFixed(1) + ',' + p[1].toFixed(1);
+      const off = unit * 1.8, tick = unit * .5, tk = [u[0] + n[0], u[1] + n[1]].map(v => v * tick * .75);
+      for (const p of [a, b]) {
+        mk('path', { ...line, d:`M${at(P(p, unit * .4))} L${at(P(p, off + unit * .7))}` });
+        const q = P(p, off);
+        mk('path', { ...line, 'stroke-width':cad.sw * 2.4, d:`M${q[0] - tk[0]},${q[1] - tk[1]} L${q[0] + tk[0]},${q[1] + tk[1]}` });
+      }
+      mk('path', { ...line, d:`M${at(P(a, off))} L${at(P(b, off))}` });
+      const m = P([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], off + unit * .85);
+      let angle = Math.atan2(u[1], u[0]) * 180 / Math.PI;
+      if (angle > 90 || angle <= -90) angle += 180;
+      const label = mk('text', { x:m[0], y:m[1], transform:`rotate(${angle} ${m[0]} ${m[1]})`, 'text-anchor':'middle',
+        'dominant-baseline':'central', 'font-size':unit * .95, 'font-weight':600, fill:color, stroke:'#fff',
+        'stroke-width':cad.sw * 5, 'paint-order':'stroke', 'stroke-linejoin':'round' });
+      label.textContent = fmt(value || len);
+    }
+  }
+  // tap a text (or the logo box) on the sheet: its item is chosen in the edit panel
+  function editField(key) {
+    cadFocus = key;
+    cadInfoOpen = true;
+    resetSelection();
+    refreshUi();
+  }
+  const markFocus = () => textHits?.querySelectorAll('.ed').forEach(r => r.classList.toggle('sel', r.dataset.editKey === cadMark));
+  // The logo is only ever shown through <img> / an <image> with a data URI: an SVG logo is never put into the page itself.
+  async function readLogo(file) {
+    const svg = file.type === 'image/svg+xml' || /\.svg$/i.test(file.name);
+    if (!svg && !/^image\/(png|jpeg)$/.test(file.type)) throw new Error('SVG, PNG, JPG 파일만 넣을 수 있어요.');
+    if (file.size > 4e6) throw new Error('파일이 너무 커요. 4MB 이하로 골라 주세요.');
+    const probe = new Image();
+    if (svg) {
+      const bytes = new TextEncoder().encode(await file.text());
+      if (bytes.length > 3e5) throw new Error('SVG가 너무 커요. 300KB 이하로 골라 주세요.');
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      probe.src = 'data:image/svg+xml;base64,' + btoa(binary);
+      await probe.decode().catch(() => { throw new Error('이 SVG는 이미지로 열 수 없어요.'); });
+      return probe.src;
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      probe.src = url;
+      await probe.decode().catch(() => { throw new Error('이 이미지는 열 수 없어요.'); });
+      const k = Math.min(1, 640 / Math.max(probe.naturalWidth, probe.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(probe.naturalWidth * k)); canvas.height = Math.max(1, Math.round(probe.naturalHeight * k));
+      canvas.getContext('2d').drawImage(probe, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', .92);
+    } finally { URL.revokeObjectURL(url); }
+  }
   // pan / zoom the drawing (mouse, wheel, one finger pans, two fingers zoom)
   const touches = new Map();
   let pinch = null, tap = null;
-  cadBox.addEventListener('pointerdown', e => { tap = !touches.size && e.target.dataset.number ? { badge:e.target, x:e.clientX, y:e.clientY } : null; cadBox.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); });
+  cadBox.addEventListener('pointerdown', e => { tap = !touches.size ? { target:e.target, x:e.clientX, y:e.clientY } : null; cadBox.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); });
   cadBox.addEventListener('pointermove', e => {
     if (tap && Math.hypot(e.clientX-tap.x, e.clientY-tap.y)>5) tap=null;
     const prev = touches.get(e.pointerId); if (!prev) return;
@@ -3355,7 +3548,15 @@ await (async function presentation() {
     if (pinch) zoomAt(cx, cy, d / pinch.d, cx - pinch.cx, cy - pinch.cy);
     pinch = { d, cx, cy };
   });
-  const lift = e => { if (tap && e.type === 'pointerup') selectNumber(tap.badge); tap=null; touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
+  const lift = e => {
+    if (tap && e.type === 'pointerup') {
+      const { target } = tap, { number, editKey, logo } = target.dataset ?? {};
+      if (number) selectNumber(target);
+      else if (editKey) editField(editKey);
+      else if (logo) editField('logo');
+      else if (cadSelection) clearSel();                // a blank spot lets go of the number and its dimensions
+    }
+    tap=null; touches.delete(e.pointerId); if (touches.size < 2) pinch = null; };
   cadBox.addEventListener('pointerup', lift); cadBox.addEventListener('pointercancel', lift);
   function zoomAt(px, py, f, dx = 0, dy = 0) {
     const r = cadBox.getBoundingClientRect(), x = px - r.left, y = py - r.top;
@@ -3501,7 +3702,49 @@ await (async function presentation() {
         row.dataset.row + '. ' + row.dataset.name + ' · ' + row.dataset.size + ' · ' + row.dataset.count + '개'));
     }
     const fields = [...cadFields].filter(([key]) => key.startsWith(code + ':') || viewMenu.value === '전체 도면');
-    if (!fields.length) return;
+    const logoBox = h('details'), logoBody = h('div'), logoFile = h('input'), logoStatus = txt('small', '', ''), logoRemove = txt('button', 'pv-btn', '로고 삭제');
+    const logoPreview = h('img', 'pv-logo-prev');
+    logoBody.style.display = 'grid'; logoBody.style.gap = '8px'; logoBody.style.marginTop = '8px';
+    logoFile.type = 'file'; logoFile.accept = 'image/svg+xml,image/png,image/jpeg,.svg,.png,.jpg,.jpeg';
+    logoFile.setAttribute('aria-label', '로고 파일 고르기');
+    logoStatus.setAttribute('role', 'status');
+    logoPreview.alt = '로고 미리보기';
+    logoRemove.type = 'button';
+    const logoReset = txt('button', 'pv-btn', '기본 로고로 되돌리기');
+    logoReset.type = 'button';
+    const showLogo = () => {
+      logoPreview.hidden = logoRemove.hidden = !cadLogo; if (cadLogo) logoPreview.src = cadLogo;
+      logoReset.hidden = !cadLogoOff && !cadLogoCustom;
+    };
+    const storeLogo = () => {
+      try {
+        if (cadLogoOff) localStorage.setItem(cadLogoKey, 'none');
+        else if (cadLogoCustom) localStorage.setItem(cadLogoKey, cadLogoCustom);
+        else localStorage.removeItem(cadLogoKey);
+        return true;
+      } catch { return false; }
+    };
+    logoFile.onchange = async () => {
+      const file = logoFile.files[0];
+      if (!file) return;
+      try {
+        cadLogoCustom = await readLogo(file); cadLogoOff = false; pickLogo();
+        logoStatus.textContent = storeLogo() ? '표제란 로고 칸에 넣고 SVG 저장에 반영했습니다.' : '현재 도면과 SVG에만 반영했습니다. (저장 공간 부족)';
+        applyCadEdits(); showLogo();
+      } catch (error) { logoStatus.textContent = error.message; }
+      logoFile.value = '';
+    };
+    logoRemove.onclick = () => { cadLogoOff = true; cadLogoCustom = null; pickLogo(); storeLogo(); applyCadEdits(); showLogo(); logoStatus.textContent = '로고를 지웠습니다.'; };
+    logoReset.onclick = () => {
+      cadLogoOff = false; cadLogoCustom = null; pickLogo(); storeLogo(); applyCadEdits(); showLogo();
+      logoStatus.textContent = cadLogoDefault ? '회사 기본 로고로 되돌렸습니다.' : '기본 로고가 없어 빈 칸으로 되돌렸습니다.';
+    };
+    logoBody.append(txt('small', '', '기본은 회사 로고예요. SVG, PNG, JPG 파일로 바꾸면 표제란 로고 칸에 크기를 맞춰 넣어요.'), logoFile, logoPreview, logoRemove, logoReset, logoStatus);
+    logoBox.append(txt('summary', '', '로고'), logoBody);
+    showLogo();
+    const focusing = cadFocus; cadFocus = null;
+    if (focusing === 'logo') { logoBox.open = true; setTimeout(() => logoBox.scrollIntoView({ block:'nearest' }), 0); }
+    if (!fields.length) { summary.after(logoBox); markFocus(); return; }
     const editor = h('details'), form = h('form'), select = h('select'), value = h('input');
     const message = txt('small', '', '도면에 적힌 값만 바뀝니다. 모델 치수는 유지됩니다.');
     const status = txt('small', '', '');
@@ -3511,15 +3754,18 @@ await (async function presentation() {
     value.required = true;
     value.maxLength = 40;
     const sideName = { top:'위', bottom:'아래', left:'왼쪽', right:'오른쪽' };
+    const sheetName = { P:'D-01', A:'E-01', B:'E-02' };
     for (const [key, field] of fields) {
-      const label = key.split(':').map(k => sideName[k] || k).join(' · ');
-      select.add(new Option(label + ' (' + field.original + ')', key));
+      const parts = key.split(':');
+      const label = (viewMenu.value === '전체 도면' ? [sheetName[parts[0]] || parts[0]] : []).concat(parts.slice(1)).map(k => sideName[k] || k).join(' · ');
+      select.add(new Option(label.endsWith(field.original) ? label : label + ' (' + field.original + ')', key));
     }
     const loadField = () => {
       const { node, original } = cadFields.get(select.value);
       value.inputMode = node.dataset.numeric ? 'decimal' : 'text';
       value.value = cadEdits[select.value] ?? original;
       status.textContent = '';
+      cadMark = select.value; markFocus();
     };
     const write = reset => {
       const field = cadFields.get(select.value);
@@ -3534,7 +3780,7 @@ await (async function presentation() {
       try { localStorage.setItem(cadEditKey, JSON.stringify(cadEdits)); } catch { saved = false; }
       applyCadEdits();
       loadField();
-      if (select.value === code + ':도면 제목') el('pvPName').textContent = cadEdits[select.value] || field.original;
+      if (elevation && select.value === code + ':도면 제목') el('pvPName').textContent = cadEdits[select.value] || field.original;
       if (select.value === 'P:프로젝트') summary.querySelector('dd').textContent = cadEdits[select.value] || cadData.project || '인테리어';
       status.textContent = saved ? '도면과 SVG 저장에 반영했습니다.' : '현재 도면과 SVG에 반영했습니다.';
     };
@@ -3548,8 +3794,13 @@ await (async function presentation() {
     buttons.append(save, reset);
     form.append(select, value, buttons, message, status);
     editor.append(txt('summary', '', '치수·글자 편집'), form);
+    if (focusing && cadFields.has(focusing) && [...select.options].some(o => o.value === focusing)) {
+      select.value = focusing; editor.open = true;
+    }
     loadField();
     summary.after(editor);
+    editor.after(logoBox);
+    if (focusing && focusing !== 'logo' && editor.open) setTimeout(() => { value.focus(); value.select(); }, 0);
   }
   function renderInfo() {
     const box = el('pvInfo');
@@ -3629,6 +3880,7 @@ await (async function presentation() {
     cadSelection = null;
     hits.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
     hits.querySelector('rect')?.removeAttribute('width');
+    dimLayer?.replaceChildren();
   }
   function clearSel() { resetSelection(); refreshUi(); }
   function selectPiece(s, fly = true, fromCad = false) {

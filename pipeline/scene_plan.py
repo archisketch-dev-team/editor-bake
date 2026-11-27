@@ -704,7 +704,7 @@ def short(text, n):
 
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
-       f'data-mm-per-meter="{MM * 10:.8f}" '
+       f'data-mm-per-meter="{MM * 10:.8f}" data-unit="{unit:.2f}" data-sw="{sw:.2f}" data-fs="{fs:.2f}" '
        f'data-plan-box="{sheet_x:.1f} {sheet_y0:.1f} {sheet_w:.1f} {sheet_h:.1f}" '
        f'width="{vb[2] / 100:.2f}mm" height="{vb[3] / 100:.2f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
@@ -884,7 +884,12 @@ for sh in sorted(furn, key=lambda sh: -sh['top']):
     taken.append(box)
     by = cy - (nfs * 0.75 if with_name else 0)
     placement = html.escape(str(sh['placement']), quote=True)
-    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{placement}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
+    blk = sh['block']                                  # the product's own rectangle (width x depth), turned as placed
+    obb = xf_apply(sh['xf'], [(blk['xmin'], blk['ymin']), (blk['xmin'] + blk['w'], blk['ymin']),
+                              (blk['xmin'] + blk['w'], blk['ymin'] + blk['d']), (blk['xmin'], blk['ymin'] + blk['d'])])
+    obb_attr = ' '.join(f'{px_:.0f},{py_:.0f}' for px_, py_ in obb)
+    kind_ = kinds[(sh['name'].strip() or '가구', blk['id'])]   # the same width and depth as the furniture list
+    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{placement}" data-obb="{obb_attr}" data-dim="{kind_['w']:.0f} {kind_['d']:.0f}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
                f'<text x="{cx:.0f}" y="{by:.0f}" font-size="{rb * 1.1:.0f}" fill="#fff" '
                f'dominant-baseline="central">{sh["num"]}</text>')
     if with_name:
@@ -1003,14 +1008,14 @@ out.append('</g>')
 sb_y = y1 + pad + unit
 out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<rect x="{x0:.0f}" y="{sb_y:.0f}" width="1000" height="{unit * .5:.0f}"/>'
-           f'<text x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
-           f'<text x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m · '
+           f'<text data-edit="P:범례:축척 막대" x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
+           f'<text data-edit="P:범례:도면 설명" x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m · '
            f'바닥 면적 {cad_data["plan"]["area"]:g} ㎡ · 공간 {len(rooms)}개 · 문 · 창 {len(openings)}개</text></g>')
 # furniture list (legend): number, name, count, size of the product
 if order:
     lx0 = x1 + pad + unit
     out.append(f'<g id="furniture-list" font-size="{lfs:.0f}" fill="#1b1d22">'
-               f'<text x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록 · 수량 · 폭 × 깊이 × 높이</text>')
+               f'<text data-edit="P:가구 목록:제목" x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록 · 수량 · 폭 × 깊이 × 높이</text>')
     for i, n in enumerate(order):
         k = kinds[n]
         x = lx0 + (i // per_col) * col_w
@@ -1081,7 +1086,7 @@ def sheet_frame(sx, sy, dnum, name, name_attr, key, sheet_no):
             o(f'<path d="M{cx:.1f},{ry:.1f} H{cx+TC_W:.1f}" {line}/>')
 
     def label(text, name_):
-        o(f'<text x="{cx+unit*.7:.1f}" y="{rows[name_][0]+unit*1.3:.1f}" fill="#4a596a">{text}</text>')
+        o(f'<text data-edit="{key}:표제 항목:{text}" x="{cx+unit*.7:.1f}" y="{rows[name_][0]+unit*1.3:.1f}" fill="#4a596a">{text}</text>')
 
     def value(text, name_, y_off, size, attr='', anchor='middle', bold=False):
         x_ = cx + TC_W / 2 if anchor == 'middle' else cx + unit * .8
@@ -1091,6 +1096,11 @@ def sheet_frame(sx, sy, dnum, name, name_attr, key, sheet_no):
           f'dominant-baseline="central">{html.escape(text)}</text>')
 
     label('NAME OF PROJECT', 'project')
+    # logo slot: the viewer puts the user's logo here (an <image> with a data URI), fitted into the box
+    lx_, ly_ = cx + unit * 1.2, rows['project'][0] + unit * 2.4
+    lh_ = rows['project'][1] * .58 - fs * .8 - unit * 2.4
+    if lh_ > unit * 2:
+        o(f'<g data-logo-slot="{lx_:.1f} {ly_:.1f} {TC_W - unit * 2.4:.1f} {lh_:.1f}"/>')
     value(TITLE or '인테리어', 'project', rows['project'][1] * .58, fs * 1.1, ' data-edit="P:프로젝트"', bold=True)
     label('NOTE', 'note')
     value('-', 'note', unit * 3.6, fs * .6, f' data-edit="{key}:비고"', 'start')
@@ -1104,37 +1114,37 @@ def sheet_frame(sx, sy, dnum, name, name_attr, key, sheet_no):
     ry, rh = rows['disc']
     step = rh / 5
     for i, text in enumerate(('토목 CIVIL ENGINEERING', '건축 ARCHITECTURAL', '구조 STRUCTURAL', '기계 MECHANICAL', '전기 ELECTRICAL')):
-        o(f'<text x="{cx+unit*.7:.1f}" y="{ry+step*(i+.62):.1f}" font-size="{min(fs*.4, step*.5):.1f}" fill="#4a596a">{text}</text>')
+        o(f'<text data-edit="{key}:분야:{text}" x="{cx+unit*.7:.1f}" y="{ry+step*(i+.62):.1f}" font-size="{min(fs*.4, step*.5):.1f}" fill="#4a596a">{text}</text>')
         if i < 4:
             o(f'<path d="M{cx:.1f},{ry+step*(i+1):.1f} H{cx+TC_W:.1f}" {thin}/>')
     label('NAME OF DRAWING', 'name')
     value(name, 'name', rows['name'][1] * .62, fs * .9, name_attr, bold=True)
     label('DRAWING NO.', 'dnum')
-    value(dnum, 'dnum', rows['dnum'][1] * .6, fs * 1.9, bold=True)
+    value(dnum, 'dnum', rows['dnum'][1] * .6, fs * 1.9, f' data-edit="{key}:도면 번호"', bold=True)
     label('SHEET NO.', 'sheet')
-    value(sheet_no, 'sheet', rows['sheet'][1] * .62, fs * .75)
+    value(sheet_no, 'sheet', rows['sheet'][1] * .62, fs * .75, f' data-edit="{key}:시트 번호"')
     ry, rh = rows['sign']
     cell = TC_W / 3
     for i, who in enumerate(('작성', '검토', '승인')):
         if i:
             o(f'<path d="M{cx+i*cell:.1f},{ry:.1f} V{ry+rh:.1f}" {line}/>')
-        o(f'<text x="{cx+i*cell+unit*.6:.1f}" y="{ry+unit*1.3:.1f}" fill="#4a596a">{who}</text>'
+        o(f'<text data-edit="{key}:서명 항목:{who}" x="{cx+i*cell+unit*.6:.1f}" y="{ry+unit*1.3:.1f}" fill="#4a596a">{who}</text>'
           f'<text data-edit="{key}:서명:{who}" x="{cx+i*cell+cell/2:.1f}" y="{ry+rh*.66:.1f}" text-anchor="middle" '
           f'font-size="{fs*.6:.1f}" dominant-baseline="central">-</text>')
     ry, rh = rows['date']
-    o(f'<text x="{cx+unit*.7:.1f}" y="{ry+rh*.55:.1f}" fill="#4a596a" dominant-baseline="central">작성일 DATE</text>'
-      f'<text x="{cx+TC_W-unit*.8:.1f}" y="{ry+rh*.55:.1f}" text-anchor="end" font-size="{fs*.62:.1f}" '
+    o(f'<text data-edit="{key}:표제 항목:작성일 DATE" x="{cx+unit*.7:.1f}" y="{ry+rh*.55:.1f}" fill="#4a596a" dominant-baseline="central">작성일 DATE</text>'
+      f'<text data-edit="{key}:작성일" x="{cx+TC_W-unit*.8:.1f}" y="{ry+rh*.55:.1f}" text-anchor="end" font-size="{fs*.62:.1f}" '
       f'dominant-baseline="central">{TODAY}</text>')
     o('</g>')
 
 
-def caption(x, y, name, scale):
+def caption(x, y, name, scale, key):
     """Drawing name under a view: circle marker, bold name and the scale (as in the sample sheets)."""
     r = unit * 1.7
     out.append(f'<g fill="{INK}"><circle cx="{x+r:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="none" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
                f'<path d="M{x:.1f},{y:.1f} H{x+2*r+unit*1.2:.1f}" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
-               f'<text x="{x+2*r+unit*2:.1f}" y="{y-unit*.2:.1f}" font-size="{fs*1.15:.0f}" font-weight="700">{name}</text>'
-               f'<text x="{x+2*r+unit*2:.1f}" y="{y+unit*1.7:.1f}" font-size="{fs*.55:.0f}">SCALE : {scale}</text></g>')
+               f'<text data-edit="{key}:도면 이름" x="{x+2*r+unit*2:.1f}" y="{y-unit*.2:.1f}" font-size="{fs*1.15:.0f}" font-weight="700">{name}</text>'
+               f'<text data-edit="{key}:축척 표기" x="{x+2*r+unit*2:.1f}" y="{y+unit*1.7:.1f}" font-size="{fs*.55:.0f}">SCALE : {scale}</text></g>')
 
 
 def key_plan(bx, by, axis, code):
@@ -1153,8 +1163,8 @@ def key_plan(bx, by, axis, code):
         d = f'M{mx-la:.1f},{my:.1f} H{mx+la:.1f} M{mx+la-head:.1f},{my-head*.6:.1f} L{mx+la:.1f},{my:.1f} L{mx+la-head:.1f},{my+head*.6:.1f}'
         tx, ty, anchor = mx + la + unit * .4, my - unit * .5, 'start'
     out.append(f'<path d="{d}" fill="none" stroke="#253c68" stroke-width="{sw*2.5:.1f}"/>'
-               f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" font-size="{fs:.0f}" font-weight="700" fill="#253c68">{code}</text>'
-               f'<text x="{bx+KBOX_W-unit:.1f}" y="{by+KBOX_H-unit*1.6:.1f}" text-anchor="end" font-size="{fs*.9:.0f}" '
+               f'<text data-edit="{code}:키플랜:방향 글자" x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" font-size="{fs:.0f}" font-weight="700" fill="#253c68">{code}</text>'
+               f'<text data-edit="{code}:키플랜:제목" x="{bx+KBOX_W-unit:.1f}" y="{by+KBOX_H-unit*1.6:.1f}" text-anchor="end" font-size="{fs*.9:.0f}" '
                f'font-weight="700" fill="{INK}">KEYPLAN</text></g>')
 
 
@@ -1163,10 +1173,10 @@ if openings:
     tx, ty = x1 + pad + legend_w + unit * 2, y0 - lfs * 1.6
     w_ = SCHED_W
     cols = (unit * .8, unit * 5.2, unit * 12.5, unit * 22)
-    out.append(f'<g id="opening-schedule" fill="{INK}" font-size="{fs*.62:.0f}"><text x="{tx:.1f}" y="{ty:.1f}" font-weight="700" '
+    out.append(f'<g id="opening-schedule" fill="{INK}" font-size="{fs*.62:.0f}"><text data-edit="P:일람표:제목" x="{tx:.1f}" y="{ty:.1f}" font-weight="700" '
                f'font-size="{fs*.74:.0f}">문 · 창 일람표</text>')
     for c, label_ in zip(cols, ('번호', '종류', '폭 × 높이', '하단')):
-        out.append(f'<text x="{tx+c:.1f}" y="{ty+unit*2.6:.1f}" fill="#4a596a">{label_}</text>')
+        out.append(f'<text data-edit="P:일람표:머리글:{label_}" x="{tx+c:.1f}" y="{ty+unit*2.6:.1f}" fill="#4a596a">{label_}</text>')
     for i, item in enumerate(openings):
         yy = ty + unit * (5.2 + i * 2.1)
         out.append(f'<path d="M{tx:.1f},{yy-unit*1.3:.1f} H{tx+w_:.1f}" stroke="#c4ccd8" stroke-width="{sw*.6:.1f}"/>'
@@ -1175,8 +1185,8 @@ if openings:
                    f'<text x="{tx+cols[2]:.1f}" y="{yy:.1f}">{fmt(item["width"])} × {fmt(item["height"])}</text>'
                    f'<text x="{tx+cols[3]:.1f}" y="{yy:.1f}">{fmt(item["base"])}</text>')
     out.append('</g>')
-caption(x0, y1 + pad + unit * 5.3, 'FLOOR PLAN', '1/100')
-sheet_frame(sheet_x, sheet_y0, 'D - 01', '평면도', '', 'P', f'1 / {n_sheets}')
+caption(x0, y1 + pad + unit * 5.3, 'FLOOR PLAN', '1/100', 'P')
+sheet_frame(sheet_x, sheet_y0, 'D - 01', '평면도', ' data-edit="P:도면 제목"', 'P', f'1 / {n_sheets}')
 
 for idx, (code, title, axis, view, placements, measures) in enumerate(elevations, 1):
     sx_, sy_ = sheet_pos[idx]
@@ -1209,7 +1219,8 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
             continue
         tags.append((cx, cy))
         if key.isdigit():
-            item_attr = f' data-piece="{key}" data-placement="{html.escape(str(placement), quote=True)}"'
+            item_attr = (f' data-piece="{key}" data-placement="{html.escape(str(placement), quote=True)}"'
+                         f' data-ext="{dx + lo:.0f} {dx + hi:.0f} {dy - peak:.0f} {dy - base:.0f}"')
             out.append(f'<circle{item_attr} cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="#e7eef8" stroke="#3e506a" stroke-width="{sw*.6:.1f}"/>')
         else:
             out.append(f'<rect x="{cx-radius*1.45:.1f}" y="{cy-radius*.85:.1f}" width="{radius*2.9:.1f}" height="{radius*1.7:.1f}" fill="#eef3f9"/>')
@@ -1234,7 +1245,7 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
     floor_y = dy - z0 * MM
     out.append(f'<path d="M{left:.1f},{floor_y:.1f} H{right+unit*1.3:.1f}" stroke-dasharray="{unit*.28:.1f} {unit*.18:.1f}"/>'
                f'<text x="{right+unit*1.5:.1f}" y="{floor_y:.1f}" stroke="none" font-size="{fs*.58:.1f}">±0</text></g>')
-    caption(cx0 + unit * .5, cy0 + chh - unit * 3, f'ELEVATION {code}', '1/100')
+    caption(cx0 + unit * .5, cy0 + chh - unit * 3, f'ELEVATION {code}', '1/100', code)
     key_plan(cx0 + cw - KBOX_W, cy0 + chh - KBOX_H, axis, code)
     sheet_frame(sx_, sy_, f'E - {idx:02d}', title, name_attr, code, f'{idx + 1} / {n_sheets}')
 out.append('</svg>')
