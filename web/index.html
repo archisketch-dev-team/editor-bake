@@ -2041,6 +2041,7 @@ function renderFrame() {
 await (async function presentation() {
   const DEBUG_KEY = 'sceneBakeDebug';
   const EMBED = qs.get('embed') === '1';
+  const DASH = qs.get('mode') === 'dashboard';
   let debug = qs.get('debug') === '1' || localStorage.getItem(DEBUG_KEY) === '1';
   const setDebug = on => {
     debug = on; document.documentElement.classList.toggle('eb-debug', on); errBox.style.opacity = on ? '1' : '0';
@@ -2614,21 +2615,81 @@ await (async function presentation() {
     .pv .pv-actions .pv-btn:not(.primary):not(.icon) { font-size:10px; gap:5px; }
   }
   @media (prefers-reduced-motion:reduce) { .pv *, .pv *::before, .pv *::after { transition:none !important; } }
-  /* ?mode=dashboard (enterprise dashboard floorplan tab): only the stage, the 3D / plan / CAD dock, the CAD
-     sheet bar, and share + image save floating at the top right */
-  .pv-dash .pv-top { background:transparent !important; border:0 !important; box-shadow:none !important; pointer-events:none;
-                     justify-content:flex-end; flex-wrap:nowrap !important; }
-  .pv-dash .pv-top .pv-btn { pointer-events:auto; }
-  .pv-dash .pv-brand, .pv-dash .pv-crumb, .pv-dash #pvSpaces, .pv-dash #pvTour, .pv-dash #pvQuote, .pv-dash #pvClose,
-  .pv-dash .pv-side, .pv-dash .pv-dscrim, .pv-dash .pv-stagehead { display:none !important; }
-  .pv-dash #pvShare { display:inline-flex !important; }
-  @media (min-width:761px) { .pv-dash .pv-dock { left:50% !important; } }
-  .pv-dash .pv-fixed { display:none !important; }
+  /* ?mode=dashboard (enterprise dashboard floorplan tab, design archisketch-viewer-redesign): only the stage, a project
+     card (top left), four quiet buttons (top right: whole space / image save / share / options, the existing buttons moved
+     here by script), a state pill, the 3D / plan / CAD switch, and the CAD tool bar. Everything lives under .pv-dash. */
+  .pv-dash, .pv-dash body { background:#f0f1f5; }
+  .pv-dash .pv { --dv:#5b3be8; --dvs:#f0edff; --dsh:0 12px 36px rgba(24,27,45,.09), 0 2px 8px rgba(24,27,45,.04); --dtop:76px; }
+  .pv-dash .pv-top { height:var(--dtop) !important; padding:0 !important; background:transparent !important; border:0 !important; box-shadow:none !important; pointer-events:none; }
+  .pv-dash .pv-top > *, .pv-dash .pv-actions { display:none !important; }
+  .pv-dash .pv-side, .pv-dash .pv-dscrim, .pv-dash .pv-stagehead, .pv-dash .pv-fixed { display:none !important; }
+  .pv-dash .pv-cad { background:radial-gradient(#e3e4ea .75px, transparent 1.1px) 0 0/22px 22px, radial-gradient(ellipse at 52% 42%, #f8f8fa, #f0f1f5 70%); }
+  .pv-dash .pv-hint { top:auto !important; bottom:84px !important; }
+  /* project card */
+  .pv-dcard, .pv-dchip, .pv-dscale, .pv-dbar { display:none; }
+  .pv-dash .pv-dcard { position:absolute; z-index:7; top:18px; left:20px; display:flex; align-items:center; gap:11px; min-height:44px; max-width:min(340px, 34vw); padding:6px 16px 6px 7px;
+                       border:1px solid rgba(226,227,234,.94); border-radius:13px; background:rgba(255,255,255,.92); box-shadow:0 4px 16px rgba(28,31,51,.055); backdrop-filter:blur(12px); pointer-events:none; }
+  .pv-dcard .pv-dci { flex:none; width:31px; height:31px; border-radius:9px; background:#f5f5f8; color:#565866; display:grid; place-items:center; }
+  .pv-dcard .pv-dci svg { width:16px; height:16px; }
+  .pv-dcard .pv-dcc { display:grid; gap:2px; min-width:0; }
+  .pv-dcard b { font-size:13px; font-weight:700; letter-spacing:-.02em; line-height:16px; color:#20212a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pv-dcard span.s { color:#7c7f8c; font-size:10px; line-height:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* four quiet buttons */
+  .pv-dash .pv-dbar { position:absolute; z-index:7; top:20px; right:20px; display:flex; gap:8px; margin:0; }
+  .pv-dash .pv-dbar .pv-options { position:static; display:flex; }
+  .pv-dash .pv .pv-dbar .pv-btn { display:inline-flex !important; align-items:center; justify-content:center; gap:8px; height:36px; width:auto; padding:0 12px; border:1px solid #e5e6ec; border-radius:10px;
+        background:rgba(255,255,255,.92); color:#505260; font-size:11px; font-weight:600; line-height:1; white-space:nowrap; box-shadow:0 3px 12px rgba(28,31,51,.04); backdrop-filter:blur(12px); }
+  .pv-dash .pv .pv-dbar .pv-btn svg { width:15px; height:15px; color:currentColor; }
+  .pv-dash .pv .pv-dbar .pv-btn .lb { display:inline; } .pv-dash .pv-dbar .pv-btn .lb .sh { display:none; } .pv-dash .pv-dbar .pv-btn .lb .lg { display:inline; }
+  .pv-dash .pv .pv-dbar .pv-btn:hover, .pv-dash .pv .pv-dbar #pvOptions[aria-expanded=true] { background:#f5f3ff; border-color:#e8e2ff; color:var(--dv); }
+  .pv-dash .pv .pv-dbar #pvShare { border-color:#e5ddff; color:var(--dv); background:#fbfaff; }
+  .pv-dash .pv .pv-dbar #pvShare:hover { background:var(--dvs); border-color:#d8ceff; }
+  .pv-dash .pv-dbar .ic-close { display:none; }
+  .pv-dash #pvSettings { top:64px; right:20px; max-height:calc(100dvh - 84px); }
+  /* state pill + scale text */
+  .pv-dash .pv-dchip { position:absolute; z-index:5; top:24px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:7px; max-width:calc(100vw - 40px); padding:7px 12px;
+        border:1px solid rgba(231,232,237,.88); border-radius:999px; color:#727582; background:rgba(255,255,255,.87); box-shadow:0 3px 12px rgba(32,34,48,.045);
+        font-size:11px; font-weight:600; line-height:14px; white-space:nowrap; backdrop-filter:blur(8px); pointer-events:none; }
+  .pv-dchip i { flex:none; width:6px; height:6px; border-radius:99px; background:#35b789; }
+  .pv-dchip span { overflow:hidden; text-overflow:ellipsis; }
+  .pv-dash .pv-dscale { position:absolute; z-index:5; left:24px; bottom:26px; color:#888a96; font-size:10px; pointer-events:none; }
+  .pv-dash .pv-dscale.show { display:block; }
+  @media (max-width:1180px) { .pv-dash .pv-dchip { top:72px; } }
+  /* bottom view switch */
+  .pv-dash .pv .pv-dock { left:50%; bottom:20px; display:flex; gap:4px; padding:5px; border:1px solid rgba(228,229,236,.95); border-radius:14px; background:rgba(255,255,255,.95);
+        box-shadow:var(--dsh); backdrop-filter:blur(14px); }
+  .pv-dash .pv .pv-chip { height:38px; min-width:0; padding:0 17px; flex-direction:row; gap:8px; border:1px solid transparent; border-radius:10px; background:transparent; color:#777987; font-size:11px; font-weight:650; }
+  .pv-dash .pv .pv-chip svg { display:block; width:15px; height:15px; }
+  .pv-dash .pv .pv-chip .sh { display:none; } .pv-dash .pv .pv-chip .lg { display:inline; }
+  .pv-dash .pv .pv-chip:hover { background:#f7f6ff; color:var(--dv); }
+  .pv-dash .pv .pv-chip.on { background:var(--dvs); color:var(--dv); box-shadow:inset 0 0 0 1px #e4ddff; }
+  /* CAD tool bar (sheet select, fit, info, SVG save) */
+  .pv-dash .pv .pv-cadbar { right:20px; bottom:18px; gap:6px; padding:5px; border:1px solid rgba(228,229,236,.95); border-radius:13px; background:rgba(255,255,255,.96); box-shadow:var(--dsh); }
+  .pv-dash .pv .pv-cadbar .pv-btn { height:34px; padding:0 10px; gap:6px; border:1px solid #e9eaf0; border-radius:9px; background:#fff; color:#555763; font-size:10px; font-weight:620; }
+  .pv-dash .pv .pv-cadbar .pv-btn:hover { background:#f5f3ff; border-color:#e8e2ff; color:var(--dv); }
+  .pv-dash .pv .pv-cadbar .pv-btn svg { width:14px; height:14px; }
+  .pv-dash .pv .pv-cadbar .pv-btn.primary { border-color:var(--dv); background:var(--dv); color:#fff; font-weight:700; box-shadow:0 4px 10px rgba(91,59,232,.22); }
+  .pv-dash .pv .pv-cadbar .pv-btn.primary:hover { background:#482bd3; border-color:#482bd3; color:#fff; }
+  .pv-dash #pvCadView { height:34px; max-width:150px; padding:0 8px; border:1px solid #e9eaf0; border-radius:9px; background:#fff; color:#555763; font-size:10px; font-weight:620; cursor:pointer; }
   @media (max-width:760px) {
-    .pv-dash .pv-top { padding:calc(10px + env(safe-area-inset-top)) 10px 0 !important; gap:6px !important; height:auto !important; }
-    .pv-dash .pv-top .pv-actions { width:auto !important; flex:none !important; gap:6px !important; border:0 !important; }
-    .pv-dash .pv-top .pv-btn { flex:none !important; width:auto !important; height:36px !important; padding:0 12px !important;
-                               border:1px solid #e6e8ee !important; border-radius:10px !important; background:#fff !important; }
+    .pv-dash .pv { --dtop:108px; }
+    .pv-dash .pv-dcard { top:calc(12px + env(safe-area-inset-top)); left:12px; right:12px; max-width:none; min-height:44px; }
+    .pv-dash .pv-dbar { top:calc(64px + env(safe-area-inset-top)); right:12px; gap:5px; }
+    .pv-dash .pv .pv-dbar .pv-btn { width:36px; padding:0; }
+    .pv-dash .pv .pv-dbar .pv-btn .lb { display:none; }
+    .pv-dash .pv .pv-dbar .pv-btn svg { width:17px; height:17px; }
+    .pv-dash .pv-dchip { top:calc(110px + env(safe-area-inset-top)); }
+    .pv-dash .pv-dscale { display:none !important; }
+    .pv-dash #pvSettings { top:auto; right:9px; left:9px; max-height:min(70dvh,600px); }
+    .pv-dash .pv .pv-dock { position:fixed; right:auto; width:auto; height:auto; max-width:calc(100vw - 24px); bottom:calc(14px + env(safe-area-inset-bottom)); transform:translateX(-50%);
+          padding:4px; gap:1px; border:1px solid rgba(228,229,236,.95); border-radius:14px; background:rgba(255,255,255,.95); box-shadow:var(--dsh); }
+    .pv-dash .pv .pv-chip { height:38px; padding:0 9px; gap:5px; font-size:10px; }
+    .pv-dash .pv .pv-chip svg { width:13px; height:13px; }
+    .pv-dash .pv .pv-cadbar, .pv-dash .pv .pv-cadbar:has(#pvCadDetails:not([hidden])) { left:12px; right:12px; bottom:calc(14px + 46px + 10px + env(safe-area-inset-bottom)); margin-bottom:var(--sheet); justify-content:flex-end; gap:4px; }
+    .pv-dash .pv .pv-cadbar .pv-btn { padding:0 8px; font-size:10px; }
+    .pv-dash #pvCadView { min-width:0; flex:1 1 0; max-width:130px; }
+    .pv-dash .pv-info { bottom:calc(76px + env(safe-area-inset-bottom)); }
+    .pv-dash .pv-hint { bottom:calc(76px + env(safe-area-inset-bottom)) !important; }
   }
 `;
   document.head.appendChild(css2);
@@ -2745,6 +2806,10 @@ await (async function presentation() {
       <button class="pv-btn" id="pvCadDetails" aria-expanded="false" aria-controls="pvInfo" hidden>도면 정보</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
     <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
+    <div class="pv-dcard" id="pvDCard"><span class="pv-dci">${ds('plan')}</span><span class="pv-dcc"><b id="pvDName">Untitled</b><span class="s" id="pvDSub">도면</span></span></div>
+    <div class="pv-stools pv-dbar" id="pvDBar"></div>
+    <div class="pv-dchip" id="pvDChip"><i></i><span id="pvDChipT">전체 공간 · 3D</span></div>
+    <div class="pv-dscale" id="pvDScale"></div>
     <div class="pv-card pv-dock" id="pvDock"></div>
     <aside class="pv-card pv-info" id="pvInfo" aria-label="선택한 가구">
       <div class="pv-handle"></div>
@@ -3249,6 +3314,7 @@ await (async function presentation() {
       [new XMLSerializer().serializeToString(cadDocument)], { type:'image/svg+xml' })) : null;
     cadImg.src = el('pvCadDl').href = cadImageUrl || cadFile;
     buildTextHits();
+    dashSync();
   }
   // Click areas over every editable text: measured on a hidden copy of the sheet (the sheet itself is only an <img>)
   function buildTextHits() {
@@ -3316,7 +3382,7 @@ await (async function presentation() {
     const inset = [(y - vy) / vh, (vx + vw - x - w) / vw, (vy + vh - y - h) / vh, (x - vx) / vw];
     sheet.style.clipPath = viewBox === cad.vb ? '' : 'inset(' + inset.map(n => Math.max(0, n) * 100 + '%').join(' ') + ')';
     const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132, bottom = W0 < 760 ? 170 : 96;   // clear of the bars
-    const L = W0 >= 760 && rooms.length ? 268 : 0;
+    const L = W0 >= 760 && rooms.length && !DASH ? 268 : 0;
     const panel = el('pvInfo');
     const R = W0 >= 1060 && panel.classList.contains('show') ? panel.offsetWidth + 24 : 0;
     const W = W0 - L - R;
@@ -3350,6 +3416,7 @@ await (async function presentation() {
       }
     }
     if (!toCad) setPlan(view === 'plan');
+    dashSync();
   }
   // The CAD button is always there (design). A bake made before plan.svg existed shows how to get one instead.
   const noPlan = () => {
@@ -3382,6 +3449,7 @@ await (async function presentation() {
         pickLogo();
       } catch (error) { console.warn('CAD 정보 읽기 실패', error); }
       cadDetails.hidden = !cadData;
+      dashSync();
       if (cad.on) renderInfo();
     }
     cad.mmPerMeter = Number(doc.documentElement.getAttribute('data-mm-per-meter')) || 1000;
@@ -3395,7 +3463,7 @@ await (async function presentation() {
       viewBoxes.set('전체 도면', cad.vb);
       for (const label of viewBoxes.keys()) viewMenu.add(new Option(label, label));
       viewMenu.hidden = false;
-      viewMenu.onchange = () => { clearSel(); cad.fit(null); };
+      viewMenu.onchange = () => { clearSel(); cad.fit(null); dashSync(); };
       el('pvCadFit').lastChild.textContent = '맞춤';
     }
     hits.setAttribute('viewBox', cad.vb.join(' '));
@@ -3863,7 +3931,8 @@ await (async function presentation() {
     el('pvCapT').textContent = selected ? selected.label : active ? active.name : '전체 공간';
     el('pvCapS').textContent = selected ? [selected.room.name, selected.p.category].filter(Boolean).join(' · ')
       : active ? `집기 ${pieces.filter(q => q.room === active).length}개` : `${rooms.length}개 공간 · 집기 ${pieces.length}개`;
-    el('pvAllBtn').style.display = rooms.length || isPhone() ? '' : 'none';
+    el('pvAllBtn').style.display = rooms.length || (isPhone() && !DASH) ? '' : 'none';
+    dashSync();
   }
   // phone: the expand button folds the header away (immersive view); the space sheet still has 전체 공간
   const setImmersive = on => {
@@ -3872,10 +3941,10 @@ await (async function presentation() {
     placeLabels(); requestRender();
   };
   el('pvAllBtn').onclick = () => {
-    if (isPhone()) return setImmersive(!root.classList.contains('immersive'));
+    if (isPhone() && !DASH) return setImmersive(!root.classList.contains('immersive'));
     if (touring) setTour(false); show(null);
   };
-  if (isPhone()) el('pvAllBtn').setAttribute('aria-label', '전체 화면으로 보기');
+  if (isPhone() && !DASH) el('pvAllBtn').setAttribute('aria-label', '전체 화면으로 보기');
   el('pvCap').onclick = () => { if (isPhone() && rooms.length) openDrawer(); };
   el('pvCap').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el('pvCap').click(); } };
   function refreshUi() { renderSide(); renderInfo(); renderCrumb(); placeLabels(); }
@@ -4135,6 +4204,33 @@ await (async function presentation() {
     Object.assign(document.createElement('a'), { href: url, download: name }).click();
   };
   el('pvShotTop').onclick = saveImage;
+  // ?mode=dashboard: the existing buttons (whole space, image save, share, options) move into one top-right bar; the state
+  // pill and the project card are text only. Nothing here runs without mode=dashboard.
+  function dashSync() {
+    if (!DASH) return;
+    try {
+      const view = root.querySelector('.pv-chip.on')?.dataset.view || '3d';
+      const area = cadData?.rooms?.length ? cadData.rooms.reduce((n, r) => n + (Number(r.area) || 0), 0) : Number(cadData?.plan?.area) || 0;
+      const count = rooms.length || cadData?.rooms?.length || 0;
+      const named = v => (v && v !== pid ? v : '');
+      el('pvDName').textContent = named(cadEdits['P:프로젝트']) || named(cadData?.project) || 'Untitled';
+      el('pvDSub').textContent = ['도면', count ? count + '개 공간' : '', area ? '총 ' + area.toLocaleString('ko-KR', { maximumFractionDigits:1 }) + '㎡' : ''].filter(Boolean).join(' · ');
+      const space = selected ? selected.label : active ? active.name : '전체 공간';
+      el('pvDChipT').textContent = view === 'cad'
+        ? ['CAD 도면', viewMenu.hidden ? '' : viewMenu.value, active ? active.name : ''].filter(Boolean).join(' · ')
+        : space + ' · ' + (view === 'plan' ? '평면도' : '3D');
+      const sc = el('pvDScale'); sc.textContent = cadData?.scale ? '축척 ' + cadData.scale : '';
+      sc.classList.toggle('show', view === 'cad' && !!cadData?.scale);
+    } catch { /* a state used before it exists: the next call fills it */ }
+  }
+  if (DASH) {
+    const bar = el('pvDBar');
+    const share = el('pvShare');
+    share.setAttribute('aria-label', '공유하기');
+    share.querySelector('.lb').textContent = '공유하기';
+    bar.append(el('pvAllBtn'), el('pvShotTop'), share, options.parentElement);
+    dashSync();
+  }
   if (el('pvNative')) el('pvNative').onclick = () => navigator.share({ title: document.title, url: shareLink }).catch(() => {});
   el('pvCopy').onclick = async () => {
     try { await navigator.clipboard.writeText(shareLink); } catch { el('pvUrl').select(); document.execCommand('copy'); }
