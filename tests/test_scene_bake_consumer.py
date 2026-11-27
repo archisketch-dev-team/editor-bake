@@ -1,0 +1,208 @@
+"""Scene bake consumer without S3 or RabbitMQ: a fake bucket with ETag conditions and an injected clock."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from botocore.exceptions import ClientError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import scene_bake_consumer as c  # noqa: E402
+
+JOB = {'projectId': 'p1', 'floorplanId': 'f1', 'bakeId': 'b1', 'renderUuid': 'u' * 8}
+KEY = 'projects/p1/bake/b1/status.json'
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects, self.version, self.puts, self.before_put = {}, 0, [], None
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+        body, etag = self.objects[Key]
+        return {'Body': _Body(body), 'ETag': etag}
+
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **_):
+        if self.before_put:
+            hook, self.before_put = self.before_put, None
+            hook()
+        current = self.objects.get(Key)
+        if (IfMatch and (current is None or current[1] != IfMatch)) or (IfNoneMatch and current is not None):
+            raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
+        self.version += 1
+        self.objects[Key] = (Body, f'"{self.version}"')
+        self.puts.append(json.loads(Body))
+        return {'ETag': f'"{self.version}"'}
+
+    def server_write(self, **status):   # what dashboard-was does (no condition)
+        self.version += 1
+        self.objects[KEY] = (json.dumps(status).encode(), f'"{self.version}"')
+
+    def status(self):
+        return json.loads(self.objects[KEY][0])
+
+
+class _Body:
+    def __init__(self, data):
+        self.data = data
+
+    def read(self, *a):
+        return self.data
+
+    def close(self):
+        pass
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def run_with_polls(clock, seconds, store=None, after=None):
+    """A fake bake that lasts `seconds` and calls poll() every 30 s, like run_bake."""
+    def run(job, poll):
+        for _ in range(seconds // 30):
+            clock.now += 30
+            if poll():
+                return c.CANCELED, ''
+        if after:
+            after()
+        return 0, ''
+    return run
+
+
+def test_no_update_before_ten_minutes_then_every_30_seconds():
+    s3, clock = FakeS3(), Clock()
+    done = lambda: s3.server_write(state='optimized_ready', viewer='v')
+    c.handle_job(s3, JOB, run_with_polls(clock, 570, after=done), clock=clock)
+    assert [p['state'] for p in s3.puts[:1]] == ['baking']
+    # claim + the final merge; no heartbeat in between
+    assert len([p for p in s3.puts if p['state'] == 'baking']) == 1
+
+    s3, clock = FakeS3(), Clock()
+    c.handle_job(s3, JOB, run_with_polls(clock, 690, after=done), clock=clock)
+    # polls at 600, 630, 660, 690 seconds write a heartbeat; before 600 none did (570 s test above)
+    assert len([p for p in s3.puts if p['state'] == 'baking']) == 1 + 4
+    assert all('updatedAt' in p and p['claimUntil'] > clock.now for p in s3.puts if p['state'] == 'baking')
+
+
+def test_cancel_stops_run_and_keeps_status():
+    s3, clock = FakeS3(), Clock()
+    calls = []
+
+    def run(job, poll):
+        for i in range(10):
+            clock.now += 30
+            if i == 2:
+                s3.server_write(state='canceled', reason='canceled_by_user')
+            calls.append(i)
+            if poll():
+                return c.CANCELED, ''
+        return 0, ''
+    c.handle_job(s3, JOB, run, clock=clock)
+    assert calls == [0, 1, 2]
+    assert s3.status() == {'state': 'canceled', 'reason': 'canceled_by_user'}
+
+
+def test_cancel_during_heartbeat_etag_conflict_is_kept():
+    s3, clock = FakeS3(), Clock()
+
+    def run(job, poll):
+        clock.now += 600
+        s3.before_put = lambda: s3.server_write(state='canceled', reason='canceled_by_user')
+        assert poll() is True      # read said baking, the write lost the race, the re-read says canceled
+        return c.CANCELED, ''
+    c.handle_job(s3, JOB, run, clock=clock)
+    assert s3.status()['state'] == 'canceled'
+
+
+def test_canceled_before_start_runs_nothing():
+    s3 = FakeS3()
+    s3.server_write(state='canceled', reason='canceled_by_user')
+    c.handle_job(s3, JOB, lambda *a: pytest.fail('must not run'))
+    assert s3.status()['state'] == 'canceled'
+
+
+def test_cancel_while_run_fails_is_not_overwritten():
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: (s3.server_write(state='canceled'), (1, 'x'))[1])
+    assert s3.status() == {'state': 'canceled'}
+
+
+def test_warnings_reach_the_final_state(tmp_path):
+    s3, clock = FakeS3(), Clock()
+    folder = tmp_path / 'runs' / 'b1'
+    folder.mkdir(parents=True)
+    (folder / 'skipped_models.json').write_text(json.dumps(
+        [{'name': 'Chair A', 'reason': 'uv_failed'}, {'name': 'Chair A', 'reason': 'uv_failed'}, {'bad': 1}]))
+
+    def run(job, poll):
+        s3.server_write(state='optimized_ready', viewer='https://x/index.html', bakeId='b1')   # publish_s3 wrote it
+        return 0, ''
+    c.handle_job(s3, JOB, run, clock=clock, root=tmp_path)
+    status = s3.status()
+    assert status['state'] == 'optimized_ready' and status['viewer'] == 'https://x/index.html'
+    assert status['warnings'] == [{'code': 'model_skipped', 'name': 'Chair A', 'reason': 'uv_failed'}]
+    assert 'updatedAt' in status
+
+
+def test_no_skipped_file_means_no_warnings(tmp_path):
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: (s3.server_write(state='optimized_ready'), (0, ''))[1], root=tmp_path)
+    assert 'warnings' not in s3.status()
+
+
+@pytest.mark.parametrize('result, reason', [
+    ((65, ''), 'source_floorplan_mismatch'), ((66, ''), 'enterprise_not_allowed'), ((124, ''), 'bake_timeout'),
+    ((126, ''), 'worker_start_failed'), ((1, ''), 'bake_failed'), (3, 'bake_failed')])
+def test_failure_reasons(result, reason):
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: result)
+    assert s3.status()['state'] == 'failed' and s3.status()['reason'] == reason
+
+
+def test_exceptions_and_detail():
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: (_ for _ in ()).throw(subprocess.TimeoutExpired('x', 1)))
+    assert s3.status()['reason'] == 'bake_timeout'
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: (_ for _ in ()).throw(OSError('no exec')))
+    assert s3.status()['reason'] == 'worker_start_failed'
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: (1, 'pipeline failed, see /home/u/runs/b1.run.out token=abc123 https://h/a?sig=1'))
+    status = s3.status()
+    assert status['reason'] == 'bake_failed'
+    assert 'abc123' not in status['detail'] and 'https' not in status['detail'] and '/home/u' not in status['detail']
+    assert 'pipeline failed' in status['detail']
+
+
+def test_run_bake_kills_the_process_group_on_cancel(tmp_path, monkeypatch):
+    pidfile = tmp_path / 'child.pid'
+    script = tmp_path / 'bake.sh'
+    script.write_text(f'#!/bin/bash\nsleep 120 &\necho $! > {pidfile}\necho "bake started" >&2\nwait\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(c, 'RUNNER', script)
+    monkeypatch.setattr(c, 'POLL_SECONDS', 0.3)
+    polls = []
+    started = time.monotonic()
+    code, _ = c.run_bake(JOB, lambda: polls.append(1) or len(polls) >= 3)
+    assert code == c.CANCELED and time.monotonic() - started < 20
+    pid = int(pidfile.read_text())
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_run_bake_returns_exit_code_and_last_stderr_line(tmp_path, monkeypatch):
+    script = tmp_path / 'bake.sh'
+    script.write_text('#!/bin/bash\necho first >&2\necho "scene not created" >&2\nexit 1\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(c, 'RUNNER', script)
+    assert c.run_bake(JOB) == (1, 'scene not created')

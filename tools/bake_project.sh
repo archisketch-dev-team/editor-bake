@@ -20,7 +20,8 @@
 #      BAKE_JOB_ID / BAKE_EXPECTED_FLOORPLAN  fixed result and source IDs for queued jobs
 #      BAKE_API_HOST / BAKE_CDN_URL / BAKE_BUCKET  override the env defaults below
 #      BAKE_ALLOWED_ENTERPRISES  comma list of enterprises a queued job may come from (default 421B6D0E746C4E6D)
-# Output: $BAKE_ROOT/runs/<name>/ (logs/steps.tsv = seconds per stage, publish.json = viewer URL),
+# Output: $BAKE_ROOT/runs/<name>/ (logs/steps.tsv = seconds per stage, publish.json = viewer URL,
+#         skipped_models.json = products left out of the bake, [{name, reason}]),
 #         $BAKE_ROOT/projects.tsv (one line per run)
 set -Eeuo pipefail
 [ $# -ge 2 ] || { sed -n 2,22p "$0"; exit 64; }
@@ -153,6 +154,8 @@ fi
 # 3) bake -> LOD (one job at a time on this PC)
 { cat "$BASE_ENV"; echo "EB_INPUT_BLEND=$SCENE"; echo "EB_RUN_ROOT=$RUN"; } > "$ROOT/runs/$NAME.env"
 t1=$(date +%s)
+# Products the pipeline had to leave out (pipeline/furn_lm.py); the queue consumer reports them as warnings.
+export EB_SKIPPED_MODELS="$RUN/skipped_models.json"
 /usr/bin/time -v -o "$ROOT/runs/$NAME.time" "$EB/run_pipeline.sh" --config "$ROOT/runs/$NAME.env" \
   > "$ROOT/runs/$NAME.run.out" 2>&1 || { echo "pipeline failed, see $ROOT/runs/$NAME.run.out" >&2; exit 1; }
 t_bake=$(( $(date +%s) - t1 ))

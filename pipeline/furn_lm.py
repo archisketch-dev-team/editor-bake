@@ -715,6 +715,21 @@ def lightmap_uv(piece, stored=None, force=False):
     return best, how, check
 
 
+def record_skipped(name, reason):
+    """Append a product left out of the bake to skipped_models.json (the queue consumer turns it into warnings).
+    EB_SKIPPED_MODELS names the file (tools/bake_project.sh); without it the file lands next to the item reports."""
+    path = Path(os.environ.get('EB_SKIPPED_MODELS') or OUT / 'skipped_models.json')
+    try:
+        items = json.loads(path.read_text()) if path.exists() else []
+    except ValueError:
+        items = []
+    import re
+    entry = {'name': re.sub(r'\.\d{3}$', '', name.split(':')[-1]), 'reason': reason}
+    if entry not in items:
+        items.append(entry)
+    path.write_text(json.dumps(items, ensure_ascii=False, indent=1))
+
+
 def unwrap():
     if not HIGH:
         # face budget of the low mode only (render-package-fast modeling/bake/policy.py)
@@ -739,117 +754,134 @@ def unwrap():
               if o.type == 'LIGHT' and o.name.startswith('main_light') and not o.hide_render]
     lamps = []
     for name, src, mw in srcs:
-        ev = src.evaluated_get(depsgraph)
-        me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=depsgraph)
-        ckey = model_cache_key(me, mw) if (HIGH and MODEL_CACHE) else None
-        prepared = None
-        ratio = ratios.get(name)
-        if ckey:
-            # Model work happens in 'scale space' (local x |scale|): the same for every
-            # placement of the model, so the clean-up result does not depend on where the
-            # piece stands. Rotation / location / mirroring are applied afterwards.
-            from mathutils import Matrix
-            sc = mw.to_scale()
-            S = Matrix.Diagonal((abs(sc.x), abs(sc.y), abs(sc.z), 1.0))
-            place = mw @ S.inverted()
-            memo = light_memo.get((ckey, ratio)) if ratio else None
-            if memo is not None:
-                # a repeated product: copy the simplified mesh made for its first placement
-                bpy.data.meshes.remove(me)
-                o = bpy.data.objects.new(name[:50] + '_lm', memo.copy())
-                scene.collection.objects.link(o)
-                prepared = (_uv_fill(o.data, UV), 'model_cache', {'face_budget': round(ratio, 3)})
-            else:
-                me.transform(S)
-                cached = load_model_cache(ckey, me)
-                o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
-                scene.collection.objects.link(o)
-                if cached is not None:
+        known = set(scene.objects)
+        n_uv, n_item = len(per_uv), len(per_item)
+        lens = {k: len(v) for k, v in parts.items()}
+        phase = 'model_prepare_failed'
+        try:
+            ev = src.evaluated_get(depsgraph)
+            me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=depsgraph)
+            ckey = model_cache_key(me, mw) if (HIGH and MODEL_CACHE) else None
+            prepared = None
+            ratio = ratios.get(name)
+            if ckey:
+                # Model work happens in 'scale space' (local x |scale|): the same for every
+                # placement of the model, so the clean-up result does not depend on where the
+                # piece stands. Rotation / location / mirroring are applied afterwards.
+                from mathutils import Matrix
+                sc = mw.to_scale()
+                S = Matrix.Diagonal((abs(sc.x), abs(sc.y), abs(sc.z), 1.0))
+                place = mw @ S.inverted()
+                memo = light_memo.get((ckey, ratio)) if ratio else None
+                if memo is not None:
+                    # a repeated product: copy the simplified mesh made for its first placement
                     bpy.data.meshes.remove(me)
-                    prepared = (_uv_fill(o.data, UV), 'model_cache', {})
+                    o = bpy.data.objects.new(name[:50] + '_lm', memo.copy())
+                    scene.collection.objects.link(o)
+                    prepared = (_uv_fill(o.data, UV), 'model_cache', {'face_budget': round(ratio, 3)})
                 else:
-                    prepared = prepare_model(o, src, ckey)
+                    me.transform(S)
+                    cached = load_model_cache(ckey, me)
+                    o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
+                    scene.collection.objects.link(o)
+                    if cached is not None:
+                        bpy.data.meshes.remove(me)
+                        prepared = (_uv_fill(o.data, UV), 'model_cache', {})
+                    else:
+                        prepared = prepare_model(o, src, ckey)
+                    if ratio:
+                        # simplify after the clean-up / UV2 (the cache keeps the full model); the collapse keeps
+                        # UV2 on the kept vertices, so the lightmap layout stays valid
+                        decimate(o, ratio)
+                        prepared = (_uv_fill(o.data, UV), prepared[1], {**prepared[2], 'face_budget': round(ratio, 3)})
+                        light_memo[(ckey, ratio)] = o.data.copy()
+                me = o.data
+                me.transform(place)
+                if place.determinant() < 0:
+                    me.flip_normals()  # a mirrored placement reverses the winding
+                before = len(me.polygons)
+            else:
+                me.transform(mw)
+                if mw.determinant() < 0:
+                    me.flip_normals()  # a mirrored transform reverses the winding
+                o = bpy.data.objects.new(name[:50] + '_lm', me)
+                scene.collection.objects.link(o)
+                before = len(me.polygons)
+                bpy.ops.object.select_all(action='DESELECT')
+                o.select_set(True)
+                bpy.context.view_layer.objects.active = o
+                bpy.ops.object.mode_set(mode='EDIT')
+                bpy.ops.mesh.select_all(action='SELECT')
+                bpy.ops.mesh.remove_doubles(threshold=1e-4)
+                bpy.ops.object.mode_set(mode='OBJECT')
                 if ratio:
-                    # simplify after the clean-up / UV2 (the cache keeps the full model); the collapse keeps
-                    # UV2 on the kept vertices, so the lightmap layout stays valid
                     decimate(o, ratio)
-                    prepared = (_uv_fill(o.data, UV), prepared[1], {**prepared[2], 'face_budget': round(ratio, 3)})
-                    light_memo[(ckey, ratio)] = o.data.copy()
-            me = o.data
-            me.transform(place)
-            if place.determinant() < 0:
-                me.flip_normals()  # a mirrored placement reverses the winding
-            before = len(me.polygons)
-        else:
-            me.transform(mw)
-            if mw.determinant() < 0:
-                me.flip_normals()  # a mirrored transform reverses the winding
-            o = bpy.data.objects.new(name[:50] + '_lm', me)
-            scene.collection.objects.link(o)
-            before = len(me.polygons)
-            bpy.ops.object.select_all(action='DESELECT')
-            o.select_set(True)
-            bpy.context.view_layer.objects.active = o
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.select_all(action='SELECT')
-            bpy.ops.mesh.remove_doubles(threshold=1e-4)
-            bpy.ops.object.mode_set(mode='OBJECT')
-            if ratio:
-                decimate(o, ratio)
-        if not HIGH and len(me.polygons) > target_polygons(before, light=True):
-            target = target_polygons(before, light=True)
-            dec = o.modifiers.new('decimate', 'DECIMATE')
-            dec.ratio = target / len(me.polygons)
-            bpy.ops.object.modifier_apply(modifier=dec.name)
-        if mark_lamps(o, lights):
-            lamps.append(name)
-        reasons = {} if HIGH else {i: special_reason(s.material) for i, s in enumerate(o.material_slots)}
-        special_idx = {i for i, r in reasons.items() if r}
-        pieces = {'Furniture_High' if HIGH else 'Furniture_Lightmap': o}
-        if special_idx:
-            bm = bmesh.new()
-            bm.from_mesh(o.data)
-            sel = [f for f in bm.faces if f.material_index in special_idx]
-            if len(sel) == len(bm.faces):
-                bm.free()
-                pieces = {'Furniture_Special': o}
-            elif sel:
-                bm.free()
-                bpy.ops.object.mode_set(mode='EDIT')
-                bpy.ops.mesh.select_all(action='DESELECT')
+            if not HIGH and len(me.polygons) > target_polygons(before, light=True):
+                target = target_polygons(before, light=True)
+                dec = o.modifiers.new('decimate', 'DECIMATE')
+                dec.ratio = target / len(me.polygons)
+                bpy.ops.object.modifier_apply(modifier=dec.name)
+            if mark_lamps(o, lights):
+                lamps.append(name)
+            reasons = {} if HIGH else {i: special_reason(s.material) for i, s in enumerate(o.material_slots)}
+            special_idx = {i for i, r in reasons.items() if r}
+            pieces = {'Furniture_High' if HIGH else 'Furniture_Lightmap': o}
+            if special_idx:
+                bm = bmesh.new()
+                bm.from_mesh(o.data)
+                sel = [f for f in bm.faces if f.material_index in special_idx]
+                if len(sel) == len(bm.faces):
+                    bm.free()
+                    pieces = {'Furniture_Special': o}
+                elif sel:
+                    bm.free()
+                    bpy.ops.object.mode_set(mode='EDIT')
+                    bpy.ops.mesh.select_all(action='DESELECT')
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                    for p in o.data.polygons:
+                        p.select = p.material_index in special_idx
+                    bpy.ops.object.mode_set(mode='EDIT')
+                    bpy.ops.mesh.separate(type='SELECTED')
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                    sp = next(x for x in bpy.context.selected_objects if x != o)
+                    pieces['Furniture_Special'] = sp
+                else:
+                    bm.free()
+            phase = 'uv_failed'
+            for kind, piece in pieces.items():
+                tu = time.perf_counter()
+                if prepared is not None and kind == 'Furniture_High':
+                    piece.data.uv_layers.active = piece.data.uv_layers[UV]
+                    fill, how, check = prepared
+                else:
+                    stored = stored_uv2(src, piece) if HIGH else None
+                    fill, how, check = lightmap_uv(piece, stored)
+                    if HIGH and how != 'stored':
+                        save_uv2(src, piece)
+                secs = round(time.perf_counter() - tu, 2)
+                print('FURN_UV', len(per_item), name[:40], kind, len(piece.data.polygons), how, round(fill, 3),
+                      check, secs, flush=True)
+                area = sum(p.area for p in piece.data.polygons) * UNIT_CM * UNIT_CM
+                # block sized by the real UV fill, and at least MIN_TEXELS_PER_FACE texels per
+                # face: the bed (353k faces) got 0.26 texel per face, so neighbours shared
+                # texels and dark ones bled in as black triangles. (block side = sqrt(this) * density)
+                need = len(piece.data.polygons) * MIN_TEXELS_PER_FACE / (PX_PER_CM ** 2)
+                parts[kind].append((piece, max(area / max(fill, .02), need)))
+                # 'reunwrap' entries are the ones whose new UV2 has to be written back to S3.
+                per_uv.append({'name': name, 'part': kind, 'uv': how, 'fill': round(fill, 3), 'secs': secs, **check})
+            per_item.append({'name': name, 'faces_in': before, 'faces_out': sum(len(p.data.polygons) for p in pieces.values()),
+                             'special': sorted({r for r in reasons.values() if r})})
+        except Exception as ex:
+            # One broken product must not fail the whole bake: drop its pieces and record it (skipped_models.json).
+            print('FURN_SKIP', name[:60], phase, repr(ex)[:300], flush=True)
+            if bpy.context.object and bpy.context.object.mode != 'OBJECT':
                 bpy.ops.object.mode_set(mode='OBJECT')
-                for p in o.data.polygons:
-                    p.select = p.material_index in special_idx
-                bpy.ops.object.mode_set(mode='EDIT')
-                bpy.ops.mesh.separate(type='SELECTED')
-                bpy.ops.object.mode_set(mode='OBJECT')
-                sp = next(x for x in bpy.context.selected_objects if x != o)
-                pieces['Furniture_Special'] = sp
-            else:
-                bm.free()
-        for kind, piece in pieces.items():
-            tu = time.perf_counter()
-            if prepared is not None and kind == 'Furniture_High':
-                piece.data.uv_layers.active = piece.data.uv_layers[UV]
-                fill, how, check = prepared
-            else:
-                stored = stored_uv2(src, piece) if HIGH else None
-                fill, how, check = lightmap_uv(piece, stored)
-                if HIGH and how != 'stored':
-                    save_uv2(src, piece)
-            secs = round(time.perf_counter() - tu, 2)
-            print('FURN_UV', len(per_item), name[:40], kind, len(piece.data.polygons), how, round(fill, 3),
-                  check, secs, flush=True)
-            area = sum(p.area for p in piece.data.polygons) * UNIT_CM * UNIT_CM
-            # block sized by the real UV fill, and at least MIN_TEXELS_PER_FACE texels per
-            # face: the bed (353k faces) got 0.26 texel per face, so neighbours shared
-            # texels and dark ones bled in as black triangles. (block side = sqrt(this) * density)
-            need = len(piece.data.polygons) * MIN_TEXELS_PER_FACE / (PX_PER_CM ** 2)
-            parts[kind].append((piece, max(area / max(fill, .02), need)))
-            # 'reunwrap' entries are the ones whose new UV2 has to be written back to S3.
-            per_uv.append({'name': name, 'part': kind, 'uv': how, 'fill': round(fill, 3), 'secs': secs, **check})
-        per_item.append({'name': name, 'faces_in': before, 'faces_out': sum(len(p.data.polygons) for p in pieces.values()),
-                         'special': sorted({r for r in reasons.values() if r})})
+            for extra in [x for x in scene.objects if x not in known]:
+                bpy.data.objects.remove(extra, do_unlink=True)
+            del per_uv[n_uv:], per_item[n_item:]
+            for k, n in lens.items():
+                del parts[k][n:]
+            record_skipped(name, phase)
     for inst in instancers:
         inst.hide_render = True   # realised above
     for _, src, _ in srcs:

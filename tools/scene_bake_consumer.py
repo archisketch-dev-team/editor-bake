@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -72,59 +73,182 @@ def set_status(s3, key, job, state, previous_etag=None, **extra):
                          CacheControl='no-cache', **condition)['ETag']
 
 
-def run_bake(job):
+POLL_SECONDS = 30           # how often the running bake is checked for a cancel (read only)
+HEARTBEAT_AFTER = 600       # a bake shorter than this writes nothing but its first 'baking' state
+PRECONDITION = {'PreconditionFailed', 'ConditionalRequestConflict', '409', '412'}
+TERMINAL = {'optimized_ready', 'failed', 'canceled'}
+EXIT_REASONS = {65: 'source_floorplan_mismatch', 66: 'enterprise_not_allowed', 124: 'bake_timeout', 126: 'worker_start_failed'}
+CANCELED = -15              # run_bake result when the status file turned to 'canceled'
+
+
+def clean_detail(text, limit=200):
+    """One short line without URLs, keys, long tokens or folder paths."""
+    text = re.sub(r'[A-Za-z][A-Za-z0-9+.-]*://\S+', '<url>', str(text))
+    text = re.sub(r'(?i)(token|secret|password|passwd|credential|authorization|api[_-]?key|access[_-]?key)(\S*\s*[=:]\s*)\S+',
+                  r'\1\2<hidden>', text)
+    text = re.sub(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b', '<hidden>', text)
+    text = re.sub(r'\b[A-Za-z0-9+/_=-]{32,}\b', '<hidden>', text)
+    text = re.sub(r'(?:/[\w.@=+-]+){2,}', lambda m: '/' + m.group().rsplit('/', 1)[-1], text)
+    return ' '.join(text.split())[:limit]
+
+
+def stop_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)   # also children that outlive the leader
+    except ProcessLookupError:
+        pass
+
+
+def run_bake(job, poll=None):
+    """Run bake_project.sh. Returns (exit code, last stderr line). poll() is called every POLL_SECONDS;
+    a true answer (the bake was canceled) ends the whole process group and returns CANCELED."""
     env = dict(os.environ, BAKE_JOB_ID=job['bakeId'], BAKE_EXPECTED_FLOORPLAN=job['floorplanId'])
     env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + env.get('PATH', os.defpath)
     # Do not pass broker credentials to Blender or the asset tools.
     env.pop('BAKE_AMQP_URL', None)
     args = [str(RUNNER), ENV, job['projectId'], job['renderUuid'], job['bakeId']]
-    with subprocess.Popen(args, env=env, start_new_session=True) as process:
+    last = ['']
+
+    def pump(stream):
+        for line in stream:
+            sys.stderr.write(line)
+            if line.strip():
+                last[0] = line.strip()
+    deadline = time.monotonic() + MAX_JOB_SECONDS
+    with subprocess.Popen(args, env=env, start_new_session=True, stderr=subprocess.PIPE, text=True,
+                          errors='replace') as process:
+        reader = threading.Thread(target=pump, args=(process.stderr,), daemon=True)
+        reader.start()
         try:
-            return process.wait(timeout=MAX_JOB_SECONDS)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                raise subprocess.TimeoutExpired(args, MAX_JOB_SECONDS) from None
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raise
+            while True:
+                try:
+                    code = process.wait(timeout=POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        stop_group(process)
+                        return 124, 'bake exceeded the time limit'
+                    if poll is not None and poll():
+                        stop_group(process)
+                        return CANCELED, ''
+        finally:
+            if process.poll() is None:
+                stop_group(process)
+            reader.join(timeout=5)
+    return code, last[0]
 
 
-def handle_job(s3, job, run=run_bake):
+def skipped_warnings(path):
+    """warnings of the status file from skipped_models.json ([{name, reason}] written by the pipeline)."""
+    try:
+        items = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    warnings, seen = [], set()
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get('name'), str):
+            continue
+        entry = (item['name'][:120], clean_detail(item.get('reason') or 'unknown', 60))
+        if entry not in seen:
+            seen.add(entry)
+            warnings.append({'code': 'model_skipped', 'name': entry[0], 'reason': entry[1]})
+    return warnings
+
+
+def write_unless_canceled(s3, key, job, state, merge=False, **extra):
+    """Write the final state, ETag conditional. A status the server turned to 'canceled' is never overwritten.
+    Returns False when it was canceled. merge=True keeps the other fields of the status read (the publish step's)."""
+    for _ in range(3):
+        status, etag = read_status(s3, key)
+        if status.get('state') == 'canceled':
+            return False
+        fields = dict(extra)
+        if merge:
+            fields = {**{k: v for k, v in status.items() if k not in {'state', 'schema', 'updatedAt', 'claimUntil'}}, **extra}
+        try:
+            set_status(s3, key, job, state, previous_etag=etag, **fields)
+            return True
+        except ClientError as error:
+            if error.response['Error']['Code'] not in PRECONDITION:
+                raise
+    raise RuntimeError(f'status of {job["bakeId"]} keeps changing')
+
+
+def handle_job(s3, job, run=run_bake, clock=time.time, root=None):
     key = f"projects/{job['projectId']}/bake/{job['bakeId']}/status.json"
     while True:
         current, etag = read_status(s3, key)
-        if current.get('state') in {'optimized_ready', 'failed'}:
-            return  # terminal delivery already handled; a new attempt uses a new bakeId
-        if current.get('claimUntil', 0) > time.time():
+        if current.get('state') in TERMINAL:
+            return  # handled (or canceled before it started); a new attempt uses a new bakeId
+        if current.get('claimUntil', 0) > clock():
             time.sleep(10)
             continue
         try:
-            claim = set_status(s3, key, job, 'baking', previous_etag=etag, claimUntil=time.time() + CLAIM_SECONDS)
+            set_status(s3, key, job, 'baking', previous_etag=etag, claimUntil=clock() + CLAIM_SECONDS)
             break
         except ClientError as error:
-            if error.response['Error']['Code'] not in {'PreconditionFailed', 'ConditionalRequestConflict', '409', '412'}:
+            if error.response['Error']['Code'] not in PRECONDITION:
                 raise
+    started = clock()
+    canceled = []
+
+    def poll():
+        """Every POLL_SECONDS: read the status (cancel check). After HEARTBEAT_AFTER seconds also refresh updatedAt,
+        conditional on the ETag just read, so a cancel written in between is never overwritten."""
+        try:
+            status, current_etag = read_status(s3, key)
+            if status.get('state') == 'canceled':
+                canceled.append(True)
+            elif status.get('state') == 'baking' and clock() - started >= HEARTBEAT_AFTER:
+                try:
+                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS)
+                except ClientError as error:
+                    if error.response['Error']['Code'] not in PRECONDITION:
+                        raise
+                    if read_status(s3, key)[0].get('state') == 'canceled':
+                        canceled.append(True)
+        except Exception:
+            log.exception('Status check of bake %s failed; the bake goes on', job['bakeId'])
+        return bool(canceled)
+
+    detail = ''
     try:
-        exit_code = run(job)
+        result = run(job, poll)
+        exit_code, detail = result if isinstance(result, tuple) else (result, '')
     except subprocess.TimeoutExpired:
-        exit_code = 124
-    except OSError:
+        exit_code, detail = 124, 'bake exceeded the time limit'
+    except OSError as error:
         log.exception('Cannot start scene bake %s', job['bakeId'])
-        exit_code = 126
-    status, _ = read_status(s3, key)
-    if status.get('state') == 'optimized_ready':
+        exit_code, detail = 126, clean_detail(error)
+    if canceled or exit_code == CANCELED:
+        log.info('Bake %s was canceled; the status is left as the server wrote it', job['bakeId'])
         return
-    reason = {65: 'source_floorplan_mismatch', 66: 'enterprise_not_allowed', 124: 'bake_timeout', 126: 'worker_start_failed'}
-    set_status(s3, key, job, 'failed', previous_etag=claim, reason=reason.get(exit_code, 'bake_failed'))
-    log.error('Bake %s failed (exit %s)', job['bakeId'], exit_code)
+    status, _ = read_status(s3, key)
+    if status.get('state') == 'canceled':
+        return
+    if status.get('state') == 'optimized_ready':
+        folder = Path(root if root is not None else os.environ.get('BAKE_ROOT', '.')) / 'runs' / job['bakeId']
+        extra = {}
+        warnings = skipped_warnings(folder / 'skipped_models.json')
+        if warnings:
+            extra['warnings'] = warnings
+        try:
+            write_unless_canceled(s3, key, job, 'optimized_ready', merge=True, **extra)
+        except Exception:
+            log.exception('Cannot add warnings to the finished bake %s', job['bakeId'])
+        return
+    reason = EXIT_REASONS.get(exit_code, 'bake_failed')
+    extra = {'detail': clean_detail(detail)} if detail else {}
+    if write_unless_canceled(s3, key, job, 'failed', reason=reason, **extra):
+        log.error('Bake %s failed (exit %s)', job['bakeId'], exit_code)
 
 
 def permanent(error):
@@ -132,12 +256,12 @@ def permanent(error):
     return isinstance(error, ClientError) and error.response.get('Error', {}).get('Code') in PERMANENT_S3
 
 
-def mark_failed(s3, job, reason):
+def mark_failed(s3, job, reason, detail=''):
     # Best effort: with no S3 access this fails too, and the log is the only record.
     key = f"projects/{job['projectId']}/bake/{job['bakeId']}/status.json"
     try:
-        _, etag = read_status(s3, key)
-        set_status(s3, key, job, 'failed', previous_etag=etag, reason=reason)
+        extra = {'detail': clean_detail(detail)} if detail else {}
+        write_unless_canceled(s3, key, job, 'failed', reason=reason, **extra)
     except Exception:
         log.exception('Cannot record failed state for %s', job['bakeId'])
 
@@ -165,9 +289,9 @@ def consume_once(connection, channel, s3, run=run_bake):
         deliveries = int(headers.get('x-delivery-count') or 0) + 1
         retry = not permanent(error) and deliveries < MAX_DELIVERIES
         if not retry:
-            reason = 's3_access_denied' if permanent(error) else 'worker_error'
+            reason = 's3 access denied' if permanent(error) else f'worker error {type(error).__name__}: {error}'
             log.error('Giving up on scene bake %s after %d deliveries (%s)', job['bakeId'], deliveries, reason)
-            mark_failed(s3, job, reason)
+            mark_failed(s3, job, 'bake_failed', reason)
         if channel.is_open:
             if retry:
                 channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
