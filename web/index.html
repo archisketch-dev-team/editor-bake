@@ -2235,6 +2235,69 @@ await (async function presentation() {
   .pv-qhead h3 { margin:0; flex:1; }
   .pv-qbody { flex:1; overflow:auto; background:#eef0f3; padding:16px; display:flex; flex-direction:column; align-items:center; gap:12px; -webkit-overflow-scrolling:touch; }
   .pv-qbody canvas { width:100%; max-width:800px; height:auto; background:#fff; border-radius:6px; box-shadow:0 2px 10px rgba(0,0,0,.08); }
+  /* 새 견적(quote.json) 읽기 전용 화면: planner sceneBakeQuote.css 의 QuoteDocument 부분만, .pv-sq 안으로 한정 */
+  .pv-sq { --ink:#182338; --muted:#58677d; --line:#dce3ee; width:100%; max-width:794px; margin:0 auto; padding:28px; background:#fff; border-radius:12px;
+    box-shadow:0 5px 22px #23385a14; font:14px/1.45 Inter,"Noto Sans KR","Apple SD Gothic Neo",Arial,sans-serif; font-synthesis:none; color:var(--ink); text-align:left; }
+  .pv-sq * { box-sizing:border-box; }
+  .pv-sq .sq-head, .pv-sq .sq-section, .pv-sq .sq-sum-row, .pv-sq .sq-footer { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .pv-sq .sq-head { align-items:flex-start; border-bottom:2px solid var(--sq-accent); padding-bottom:12px; }
+  .pv-sq .sq-head > div { min-width:0; }
+  .pv-sq .sq-head h1 { font-size:26px; line-height:1.2; margin:4px 0 0; overflow-wrap:anywhere; color:var(--ink); }
+  .pv-sq .sq-logo { display:block; max-width:150px; max-height:30px; object-fit:contain; margin-bottom:8px; }
+  .pv-sq .sq-meta, .pv-sq .sq-muted { color:var(--muted); font-size:12px; }
+  .pv-sq .sq-meta { display:grid; gap:6px; text-align:right; }
+  .pv-sq .sq-tag { padding:3px 8px; border-radius:20px; background:#eff0ff; color:#3232a2; font-weight:700; }
+  .pv-sq .sq-info { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:14px 0; }
+  .pv-sq .sq-card { min-width:0; border:1px solid var(--line); border-radius:10px; padding:10px 12px; overflow-wrap:anywhere; }
+  .pv-sq .sq-card > * { display:block; }
+  .pv-sq .sq-card strong { margin-block:3px; }
+  .pv-sq .sq-section { margin-block:10px 6px; }
+  .pv-sq .sq-section h2 { font-size:16px; margin:0; color:var(--ink); }
+  .pv-sq .sq-table { width:100%; border-collapse:collapse; table-layout:fixed; font-variant-numeric:tabular-nums; }
+  .pv-sq .sq-table col:nth-child(1) { width:47%; }
+  .pv-sq .sq-table col:nth-child(2), .pv-sq .sq-table col:nth-child(3) { width:9%; }
+  .pv-sq .sq-table col:nth-child(4), .pv-sq .sq-table col:nth-child(5) { width:17.5%; }
+  .pv-sq .sq-table th { background:var(--sq-table); color:var(--sq-table-ink); font-size:12px; font-weight:700; }
+  .pv-sq .sq-table th, .pv-sq .sq-table td { padding:6px 7px; text-align:right; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+  .pv-sq .sq-table th:first-child, .pv-sq .sq-table td:first-child { text-align:left; }
+  .pv-sq .sq-table td:first-child, .pv-sq .sq-table td:last-child { font-weight:650; }
+  .pv-sq .sq-table .sq-empty { text-align:center; color:var(--muted); font-weight:400; }
+  .pv-sq .sq-invalid { color:#a32934; }
+  .pv-sq .sq-summary { margin-top:14px; display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:12px; align-items:end; }
+  .pv-sq .sq-sum { overflow:hidden; border:1px solid var(--line); border-radius:10px; }
+  .pv-sq .sq-sum-row { padding:5px 10px; border-bottom:1px solid var(--line); }
+  .pv-sq .sq-sum-row:last-child { border:0; }
+  .pv-sq .sq-total { background:var(--sq-accent); color:var(--sq-accent-ink); font-size:17px; font-weight:750; }
+  .pv-sq .sq-summary p, .pv-sq .sq-footer p { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .pv-sq .sq-warning { color:#7c4c14; background:#fff7e7; padding:6px 10px; font-size:12px; }
+  .pv-sq .sq-footer { margin-top:14px; padding-top:10px; border-top:1px solid var(--line); }
+  .pv-sq .sq-stamp { margin-left:auto; display:flex; align-items:center; gap:8px; text-align:right; }
+  .pv-sq .sq-stamp img { display:block; width:60px; height:60px; object-fit:contain; }
+  @media (max-width:720px) {
+    .pv-sq { padding:14px; border-radius:8px; }
+    .pv-sq .sq-table { font-size:11px; }
+    .pv-sq .sq-table th, .pv-sq .sq-table td { padding-inline:3px; }
+    .pv-sq .sq-table th { font-size:11px; }
+    .pv-sq .sq-table col:nth-child(1) { width:40%; }
+    .pv-sq .sq-table col:nth-child(4) { width:19%; }
+    .pv-sq .sq-table col:nth-child(5) { width:23%; }
+    .pv-sq .sq-summary { grid-template-columns:1fr; }
+    .pv-sq .sq-total { font-size:15px; }
+  }
+  /* 인쇄(PDF로 저장): 견적 부분만. 화면에서는 보이지 않는다 */
+  #pvPrint { display:none; }
+  @media print {
+    @page { margin:12mm; }
+    body.pv-printing > *:not(#pvPrint) { display:none !important; }
+    body.pv-printing { margin:0; background:#fff; print-color-adjust:exact; -webkit-print-color-adjust:exact; }
+    body.pv-printing #pvPrint { display:block; }
+    #pvPrint .pv-sq { max-width:none; padding:0; box-shadow:none; border-radius:0; font-size:11px; }
+    #pvPrint .pv-sq .sq-head h1 { font-size:24px; }
+    #pvPrint .pv-sq .sq-table th, #pvPrint .pv-sq .sq-table td { padding:5px 7px; }
+    #pvPrint .pv-sq .sq-table thead { display:table-header-group; }
+    #pvPrint .pv-sq tr, #pvPrint .pv-sq .sq-info, #pvPrint .pv-sq .sq-summary, #pvPrint .pv-sq .sq-footer { break-inside:avoid; }
+    #pvPrint .pv-sq .sq-section { break-after:avoid; }
+  }
   .pv-qmsg { margin:auto; text-align:center; color:var(--sub); font-size:14px; line-height:20px; }
   .pv-spin { width:28px; height:28px; margin:0 auto 12px; border:3px solid rgba(46,46,232,.2); border-top-color:var(--brand); border-radius:50%; animation:pvspin .8s linear infinite; }
   @keyframes pvspin { to { transform:rotate(360deg); } }
@@ -2826,7 +2889,7 @@ await (async function presentation() {
       <div class="pv-qhead"><h3>견적서</h3><button class="pv-btn" id="pvQuoteX" aria-label="닫기">${I.close}</button></div>
       <div class="pv-qbody" id="pvQuoteBody"></div>
       <div class="pv-qfoot">
-        <a class="pv-btn" id="pvQuoteDl" download="견적서.pdf" aria-disabled="true">${I.down}다운로드</a>
+        <a class="pv-btn" id="pvQuoteDl" download="견적서.pdf" aria-disabled="true">${I.down}<span id="pvQuoteDlLb">다운로드</span></a>
         <button class="pv-btn primary" id="pvQuoteShare" aria-disabled="true">${I.share}공유</button></div>
     </div></div>
     <div class="pv-scrim" id="pvScrim"><div class="pv-modal pv-share" role="dialog" aria-modal="true" aria-labelledby="pvShareTitle">
@@ -4071,22 +4134,27 @@ await (async function presentation() {
   // A shared link carries it as ?quote=<time>/<file>.pdf: estimate-pdf-generator stores it on this host
   // under /estimates/<projectId>/, and nothing outside that folder is accepted.
   const QUOTE_DIR = `/estimates/${encodeURIComponent(pid)}/`;
-  const okQuote = p => typeof p === 'string' && /^\d+\/[^/?#\\]+\.pdf$/.test(p) && !p.includes('..');
+  // New estimates (quote.json, drawn here as a page) live under the project's bake inputs; a shared link names one as q:<time>.
+  const SQ_DIR = `/projects/${encodeURIComponent(pid)}/bake/inputs/quotes/`;
+  const isSq = p => typeof p === 'string' && /^q:\d{1,16}$/.test(p);
+  const okQuote = p => isSq(p) || (typeof p === 'string' && /^\d+\/[^/?#\\]+\.pdf$/.test(p) && !p.includes('..'));
   let quotePath = okQuote(qs.get('quote')) ? qs.get('quote') : null;
-  const quoteUrl = () => location.origin + QUOTE_DIR + quotePath;
+  const quoteUrl = () => location.origin + (isSq(quotePath) ? SQ_DIR + quotePath.slice(2) + '/quote.json' : QUOTE_DIR + quotePath);
   const viewerLink = (extra = {}) => {
     const u = new URL(shareUrl);
     if (quotePath) u.searchParams.set('quote', quotePath);
     for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
     return u.href;
   };
-  // Opened on its own (a shared link without ?quote=): the newest estimate the editor saved for this project,
-  // through estimates/<projectId>/latest.json ({"path": "<id>/estimate.pdf"}). No estimate yet: the button still
-  // shows (design) and says where to make one.
+  // Opened on its own (a shared link without ?quote=): the newest estimate the editor saved for this project.
+  // First the new one, quotes/latest.json ({"path": "<ts>/quote.json"}); else the old PDF one, estimates/<projectId>/latest.json
+  // ({"path": "<id>/estimate.pdf"}). None yet: the button still shows (design) and says where to make one.
+  const latestOf = async url => { try { const r = await fetch(url, { cache: 'no-store' }); return r.ok ? (await r.json()).path : null; } catch { return null; } };
   const findQuote = async () => {
-    const r = await fetch(QUOTE_DIR + 'latest.json', { cache: 'no-store' });
-    const p = r.ok ? (await r.json()).path : null;
-    if (!okQuote(p)) throw new Error('아직 만든 견적서가 없어요. 에디터에서 고품질 3D 보기를 열고 견적을 누르면 만들어져요.');
+    const n = /^(\d{1,16})\/quote\.json$/.exec(String(await latestOf(SQ_DIR + 'latest.json')));
+    if (n) return 'q:' + n[1];
+    const p = await latestOf(QUOTE_DIR + 'latest.json');
+    if (!okQuote(p) || isSq(p)) throw new Error('아직 만든 견적서가 없어요. 에디터에서 고품질 3D 보기를 열고 견적을 누르면 만들어져요.');
     return p;
   };
   const qBody = el('pvQuoteBody');
@@ -4107,7 +4175,11 @@ await (async function presentation() {
         if (e.data.type !== 'quote') return;
         let u = null;
         try { u = new URL(e.data.permalink); } catch {}
-        const p = u && u.origin === location.origin && u.pathname.startsWith(QUOTE_DIR) ? u.pathname.slice(QUOTE_DIR.length) : null;
+        let p = null;
+        if (u && u.origin === location.origin) {
+          const n = u.pathname.startsWith(SQ_DIR) ? /^(\d{1,16})\/quote\.json$/.exec(u.pathname.slice(SQ_DIR.length)) : null;
+          p = n ? 'q:' + n[1] : u.pathname.startsWith(QUOTE_DIR) ? u.pathname.slice(QUOTE_DIR.length) : null;
+        }
         okQuote(p) ? done(resolve, p) : done(reject, new Error('견적서 주소가 올바르지 않습니다.'));
       };
       const timer = setTimeout(() => done(reject, new Error('견적서를 만드는 데 시간이 너무 걸립니다. 다시 눌러 주세요.')), 90000);
@@ -4136,6 +4208,107 @@ await (async function presentation() {
       await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
     }
   }
+  // ---- new estimate: quote.json drawn like the editor's QuoteDocument (read only). Every text goes in as textContent.
+  const sqWon = new Intl.NumberFormat('ko-KR');
+  const sqHex = (v, d) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v : d;
+  const sqInk = hex => {
+    const c = [1, 3, 5].map(i => { const x = parseInt(hex.slice(i, i + 2), 16) / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] > 0.179 ? '#000' : '#fff';
+  };
+  // images: a data:image or https from this host / archisketch.com only
+  const sqImg = v => typeof v === 'string' && (/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(v) ||
+    (/^https:\/\//.test(v) && (v.startsWith(location.origin + '/') || /^https:\/\/[\w.-]+\.archisketch\.com\//.test(v)))) ? v : null;
+  function buildSq(data) {
+    const d = data && data.draft, r = data && data.result;
+    if (!data || data.version !== 1 || !d || !r || !Array.isArray(r.lines)) throw new Error('견적 형식이 올바르지 않습니다.');
+    const str = v => (typeof v === 'string' ? v : '');
+    const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
+    const need = '입력 필요';
+    const money = n => (num(n) === null ? need : sqWon.format(n) + '원');
+    const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+    const add = (parent, ...kids) => { for (const k of kids) if (k) parent.append(k); return parent; };
+    const accent = sqHex(d.accent, '#2e2ee8'), table = sqHex(d.tableColor, '#2e2ee8');
+    const doc = mk('article', 'pv-sq');
+    doc.style.setProperty('--sq-accent', accent); doc.style.setProperty('--sq-accent-ink', sqInk(accent));
+    doc.style.setProperty('--sq-table', table); doc.style.setProperty('--sq-table-ink', sqInk(table));
+    const total = num(r.total), hasRef = !!r.hasReference, overridden = !!r.overridden;
+    // head
+    const head = mk('header', 'sq-head'), left = mk('div'), meta = mk('div', 'sq-meta');
+    const logo = sqImg(data.logo);
+    if (logo) { const im = mk('img', 'sq-logo'); im.src = logo; im.alt = '도메인 로고'; left.append(im); }
+    left.append(mk('h1', '', str(d.title).trim() || '견적서'));
+    meta.append(mk('span', 'sq-tag', total === null ? '계산 미완료' : hasRef ? '검토용 · 소비자가 기준' : '검토용'));
+    if (str(d.date)) meta.append(mk('span', '', '견적일 ' + str(d.date)));
+    add(head, left, meta);
+    // seller / buyer
+    const info = mk('div', 'sq-info'), seller = mk('section', 'sq-card'), buyer = mk('section', 'sq-card');
+    add(seller, mk('span', 'sq-muted', '판매자 정보'), mk('strong', '', str(d.seller).trim()));
+    for (const k of ['store', 'email', 'phone', 'address']) if (str(d[k]).trim()) seller.append(mk('span', '', str(d[k]).trim()));
+    add(buyer, mk('span', 'sq-muted', '구매자 / 프로젝트'), mk('strong', '', str(d.buyer).trim()));
+    add(info, seller, buyer);
+    // items
+    const lines = Array.isArray(d.lines) ? d.lines : [];
+    const sec = mk('div', 'sq-section');
+    add(sec, mk('h2', '', '가구 및 상품'), mk('span', 'sq-muted', `${r.lines.length}개 품목`));
+    const tbl = mk('table', 'sq-table'), cg = mk('colgroup');
+    for (let i = 0; i < 5; i++) cg.append(mk('col'));
+    const hr = mk('tr');
+    for (const h of ['상품명', '수량', 'VAT', '단가', '금액']) { const th = mk('th', '', h); th.scope = 'col'; hr.append(th); }
+    const tb = mk('tbody');
+    const vatRate = num(d.vatRate) ?? 0;
+    for (const l of r.lines) {
+      const tr = mk('tr'), amt = num(l.amount);
+      const unit = /^\d+$/.test(str(l.unitPrice)) ? sqWon.format(Number(l.unitPrice)) : need;
+      add(tr, mk('td', '', str(l.name) || '이름 없는 품목'), mk('td', '', str(l.quantity) || need), mk('td', '', vatRate + '%'),
+        mk('td', '', amt === null ? need : unit), mk('td', amt === null ? 'sq-invalid' : '', money(amt)));
+      tb.append(tr);
+    }
+    if (!r.lines.length) { const tr = mk('tr'), td = mk('td', 'sq-empty', '품목을 추가해 주세요.'); td.colSpan = 5; tr.append(td); tb.append(tr); }
+    add(tbl, cg, add(mk('thead'), hr), tb);
+    // sums
+    const sum = mk('div', 'sq-sum');
+    const row = (a, b, cls) => sum.append(add(mk('div', 'sq-sum-row' + (cls ? ' ' + cls : '')), mk('span', '', a), cls === 'sq-muted' && b == null ? null : mk(cls === 'sq-total' ? 'strong' : 'strong', '', b)));
+    row('상품 금액', money(r.subtotal));
+    row('할인', num(r.discount) === null ? need : '− ' + money(r.discount));
+    row('추가 비용', num(r.surcharge) === null ? need : '+ ' + money(r.surcharge));
+    if (d.vatMode === 'exclusive') row('별도 VAT', money(r.vat));
+    row(overridden ? '최종 견적 금액' : hasRef ? '참고 합계' : '총액', money(total), 'sq-total');
+    if (overridden) sum.append(add(mk('div', 'sq-sum-row sq-muted'), mk('span', '', '자동 합계'), mk('span', '', money(r.autoTotal))));
+    if (num(r.missing) > 0) sum.append(mk('div', 'sq-sum-row sq-muted', `단가 미입력 ${r.missing}개는 합계에서 빠졌어요.`));
+    if (d.vatMode === 'included') sum.append(mk('div', 'sq-sum-row sq-muted', 'VAT 포함'));
+    if (hasRef) sum.append(mk('p', 'sq-warning', '소비자가가 포함된 참고 금액입니다.'));
+    const summary = mk('div', 'sq-summary');
+    add(summary, sum, str(d.note).trim() ? mk('p', 'sq-muted', str(d.note)) : null);
+    add(doc, head, info, sec, tbl, summary);
+    // stamp
+    const stamp = d.showSignature ? sqImg(d.stamp) : null;
+    if (stamp) {
+      const ft = mk('footer', 'sq-footer'), st = mk('div', 'sq-stamp'), who = mk('div'), im = mk('img');
+      im.src = stamp; im.alt = '직인';
+      add(who, mk('span', 'sq-muted', '판매자'), mk('br'), mk('strong', '', str(d.seller)));
+      add(st, who, im); ft.append(st); doc.append(ft);
+    }
+    return doc;
+  }
+  // 'PDF로 저장' for a new estimate: print only the estimate (print CSS hides the rest); the print dialog saves a PDF
+  function printQuote() {
+    const doc = qBody.querySelector('.pv-sq');
+    if (!doc) return;
+    let box = document.getElementById('pvPrint');
+    if (!box) { box = document.createElement('div'); box.id = 'pvPrint'; document.body.appendChild(box); }
+    box.replaceChildren(doc.cloneNode(true));
+    document.body.classList.add('pv-printing');
+    const off = () => { document.body.classList.remove('pv-printing'); removeEventListener('afterprint', off); };
+    addEventListener('afterprint', off);
+    window.print();
+  }
+  const qDl = el('pvQuoteDl');
+  qDl.addEventListener('click', e => { if (isSq(quotePath)) { e.preventDefault(); if (qDl.getAttribute('aria-disabled') !== 'true') printQuote(); } });
+  const qDlMode = sq => {
+    el('pvQuoteDlLb').textContent = sq ? '인쇄 · PDF로 저장' : '다운로드';
+    if (sq) { qDl.removeAttribute('download'); qDl.removeAttribute('href'); qDl.setAttribute('role', 'button'); qDl.tabIndex = 0; }
+    else { qDl.setAttribute('download', '견적서.pdf'); qDl.removeAttribute('role'); qDl.removeAttribute('tabindex'); qDl.href = quoteUrl(); }
+  };
   async function openQuote() {
     if (touring) setTour(false);
     el('pvQuoteScrim').classList.add('show');
@@ -4146,9 +4319,17 @@ await (async function presentation() {
       try { quotePath = await (EMBED ? askEditor() : findQuote()); } catch (e) { qMsg(e.message || '견적서를 찾지 못했어요.'); return; }
       el('pvUrl').value = viewerLink();
     }
-    el('pvQuoteDl').href = quoteUrl();
+    qDlMode(isSq(quotePath));
     qMsg('견적서를 불러오고 있어요', true);
-    try { await renderPdf(quoteUrl()); shownQuote = quotePath; } catch (e) { qMsg('견적서를 화면에 보여주지 못했습니다. 다운로드로 열어 주세요.'); }
+    if (isSq(quotePath)) {
+      try {
+        const r = await fetch(quoteUrl(), { cache: 'no-store' });
+        if (!r.ok) throw new Error('http ' + r.status);
+        qBody.replaceChildren(buildSq(await r.json())); shownQuote = quotePath;
+      } catch (e) { qMsg('견적서를 불러오지 못했습니다. 잠시 뒤 다시 열어 주세요.'); return; }
+    } else {
+      try { await renderPdf(quoteUrl()); shownQuote = quotePath; } catch (e) { qMsg('견적서를 화면에 보여주지 못했습니다. 다운로드로 열어 주세요.'); }
+    }
     qReady(true);
   }
   const closeQuote = () => el('pvQuoteScrim').classList.remove('show');
