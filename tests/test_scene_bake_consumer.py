@@ -215,3 +215,24 @@ def test_run_bake_returns_exit_code_and_last_stderr_line(tmp_path, monkeypatch):
     script.chmod(0o755)
     monkeypatch.setattr(c, 'RUNNER', script)
     assert c.run_bake(JOB) == (1, 'scene not created')
+
+
+def test_clean_root_keeps_only_the_lock(tmp_path):
+    root = tmp_path / 'scene-bake'
+    (root / 'runs' / 'b1' / 'web').mkdir(parents=True)
+    (root / 'runs' / 'b1.run.out').write_text('log')
+    (root / 'scenes').mkdir()
+    (root / 'scenes' / 'b1-u.blend').write_bytes(b'x')
+    (root / 'cache' / 'models').mkdir(parents=True)
+    (root / c.LOCK_NAME).write_text('')
+    outside = tmp_path / 'keep.txt'
+    outside.write_text('stay')
+    (root / 'link').symlink_to(outside)
+    c.clean_root(root)
+    assert [p.name for p in root.iterdir()] == [c.LOCK_NAME]
+    assert outside.read_text() == 'stay'
+
+
+def test_clean_root_refuses_a_shallow_path():
+    with pytest.raises(ValueError):
+        c.clean_root('/')

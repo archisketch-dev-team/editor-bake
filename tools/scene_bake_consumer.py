@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -275,6 +276,25 @@ def mark_failed(s3, job, reason, detail=''):
         log.exception('Cannot record failed state for %s', job['bakeId'])
 
 
+LOCK_NAME = '.scene-bake-worker.lock'
+
+
+def clean_root(root):
+    """Empty the work folder after a job: results live only in the project's S3 folder, and the
+    model cache is shared through S3 (pipeline/model_cache_s3.py). A worker with a long-lived disk
+    (Didim) filled 200 GB with old runs. Only the lock file stays."""
+    root = Path(root).resolve()
+    if len(root.parts) < 3:
+        raise ValueError(f'refusing to clean {root}')
+    for child in root.iterdir():
+        if child.name == LOCK_NAME:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
+
 def consume_once(connection, channel, s3, run=run_bake):
     method, properties, body = channel.basic_get(queue=QUEUE, auto_ack=False)
     if method is None:
@@ -326,13 +346,18 @@ def main():
             parser.error(f'{name} must point to an installed file or directory')
     root = Path(os.environ['BAKE_ROOT'])
     root.mkdir(parents=True, exist_ok=True)
-    with (root / '.scene-bake-worker.lock').open('a') as lock:
+    with (root / LOCK_NAME).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pika.BlockingConnection(parameters) as connection:
             channel = connection.channel()
             s3 = boto3.client('s3')
-            if not consume_once(connection, channel, s3):
-                log.info('No queued scene bake')
+            try:
+                if not consume_once(connection, channel, s3):
+                    log.info('No queued scene bake')
+            finally:
+                # Nothing of a job stays on this machine (a long-lived disk filled up with old runs).
+                if os.environ.get('BAKE_KEEP_WORK') != '1':
+                    clean_root(root)
 
 
 if __name__ == '__main__':
