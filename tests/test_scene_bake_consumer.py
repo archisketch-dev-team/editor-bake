@@ -280,9 +280,13 @@ def test_run_bake_kills_the_process_group_on_cancel(tmp_path, monkeypatch):
     monkeypatch.setattr(c, 'RUNNER', script)
     monkeypatch.setattr(c, 'POLL_SECONDS', 0.3)
     polls = []
-    started = time.monotonic()
+    real_clock = time.monotonic
+    started = real_clock()
+    # Simulate the old 110-minute limit passing before the first cancel check.
+    old_deadline_clock = iter((0.0, 6601.0))
+    monkeypatch.setattr(c.time, 'monotonic', lambda: next(old_deadline_clock, 6601.0))
     code, _ = c.run_bake(JOB, lambda: polls.append(1) or len(polls) >= 3)
-    assert code == c.CANCELED and time.monotonic() - started < 20
+    assert code == c.CANCELED and len(polls) == 3 and real_clock() - started < 20
     pid = int(pidfile.read_text())
     time.sleep(0.2)
     with pytest.raises(ProcessLookupError):

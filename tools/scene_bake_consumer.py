@@ -37,7 +37,6 @@ VHOST = os.environ.get('BAKE_VHOST') or ENVIRONMENTS[ENV][0]
 BUCKET = os.environ.get('BAKE_BUCKET') or ENVIRONMENTS[ENV][1]
 RUNNER = Path(__file__).with_name('bake_project.sh').resolve()
 JOB_FIELDS = ('projectId', 'floorplanId', 'bakeId')
-MAX_JOB_SECONDS = 6600
 CLAIM_SECONDS = 7000
 MAX_DELIVERIES = 3   # quorum queue x-delivery-count: give up after the third failed delivery
 PERMANENT_S3 = {'AccessDenied', 'AllAccessDisabled', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', '403'}
@@ -135,7 +134,6 @@ def run_bake(job, poll=None):
             sys.stderr.write(line)
             if line.strip():
                 last[0] = line.strip()
-    deadline = time.monotonic() + MAX_JOB_SECONDS
     with subprocess.Popen(args, env=env, start_new_session=True, stderr=subprocess.PIPE, text=True,
                           errors='replace') as process:
         reader = threading.Thread(target=pump, args=(process.stderr,), daemon=True)
@@ -146,9 +144,6 @@ def run_bake(job, poll=None):
                     code = process.wait(timeout=POLL_SECONDS)
                     break
                 except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        stop_group(process)
-                        return 124, 'bake exceeded the time limit'
                     if poll is not None and poll():
                         stop_group(process)
                         return CANCELED, ''
