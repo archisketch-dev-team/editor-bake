@@ -13,6 +13,7 @@ import bpy
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gpu_wait
+from bake_progress import report
 
 T_START = time.perf_counter()
 
@@ -130,6 +131,9 @@ def target_image(numbers, size):
 
 
 setup_only = os.environ.get('LM_SKIP_COMBINED') == '1'
+progress_stage = 'space' if obj_name == 'Space_Lightmap' else 'furniture'
+if bake_dir and not requested:
+    report(progress_stage, total=len(atlas), tiles=[])
 img = target_image(tiles, 64 if setup_only else tile_px)
 if setup_only and not requested:
     img['atlas_uv'] = UV
@@ -574,4 +578,5 @@ if bake_dir:
         if checkpoint_dir:
             marker, files = page_checkpoint.group_files(Path(checkpoint_dir), Path(src), Path(bake_dir), group)
             page_checkpoint.save(marker, os.environ['LM_PAGE_KEY'], files)
+        report(progress_stage, tiles=group)
 print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)

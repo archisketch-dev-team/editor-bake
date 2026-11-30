@@ -259,6 +259,11 @@ if want furn_prebake && fresh furn_prebake "$K_FP" "$P/furniture_prebake_nf.blen
 fi
 
 # ---------------------------------------------------------------- Combined bake (GPU monitor + Cycles debug log)
+bake_progress() {
+  if [ -n "${BAKE_PROGRESS_FILE:-}" ]; then
+    python3 "$EB_PIPE/bake_progress.py" "$@" || true
+  fi
+}
 bake_obj() {  # <tag> <in.blend> <out.blend> <object> <samples> [extra env...]   (runs inside step: check every exit code)
   local tag="$1" in="$2" out="$3" obj="$4" spp="$5"; shift 5
   local mlog="$EB_LOG_DIR/bake_$tag.gpu.csv" blog="$EB_LOG_DIR/bake_$tag.blender.log" rc=0 defer_readback=0
@@ -306,6 +311,7 @@ PY
   (( ${#page_groups[@]} )) || { echo 'Empty furniture page list' >&2; return 1; }
   local remaining
   remaining=$(page_state pending "${page_groups[@]}") || return $?
+  bake_progress furniture pages "${page_groups[*]}" "$remaining"
   echo "Furniture page groups to bake: ${remaining:-none}"
   local batch_size=1
   # Reuse the loaded scene and the flipped mesh. Each bake call still holds one group of tiles.
@@ -378,12 +384,15 @@ if { want bake_space || want bake_furniture; } && [ -f "$FW/furn_unwrap_high.ble
   fi
 fi
 if want bake_space && fresh bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr"; then
+  bake_progress space running
   ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
   rm -f "$RAW"/Space_Lightmap_combined.*.exr      # new files: never write through a hard link of another run
   step bake_space bake_obj space "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap "$EB_SPACE_SAMPLES" LM_ALPHA_SHEET=0
   done_stage bake_space "$K_BS"
 fi
+if want bake_space; then bake_progress space done; fi
 if want bake_furniture && { [ "$furniture_complete" = 0 ] || fresh bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend"; }; then
+  bake_progress furniture running
   rm -f "$SK/bake_furniture" "$PAGE_STATE/complete.json"
   ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
   if [ -n "${EB_PAGE_GROUPS:-}" ]; then
@@ -395,6 +404,8 @@ if want bake_furniture && { [ "$furniture_complete" = 0 ] || fresh bake_furnitur
   fi
   done_stage bake_furniture "$K_BF"
 fi
+if want bake_furniture; then bake_progress furniture done; fi
+bake_progress finalize running
 
 # ---------------------------------------------------------------- fill, denoise, PNG (one process per sheet)
 par() {  # run the given commands (one per argument, bash -c strings) side by side, fail if any fails

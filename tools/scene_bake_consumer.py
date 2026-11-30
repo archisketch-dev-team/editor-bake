@@ -23,6 +23,9 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import ClientError
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
+from bake_progress import read_progress
+
 
 QUEUE = 'scene-bake'
 ENVIRONMENTS = {'dev': ('/dev-render', 'dev-archisketch-resources'),
@@ -213,17 +216,27 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
                 raise
     started = clock()
     canceled = []
+    folder = Path(root if root is not None else os.environ.get('BAKE_ROOT', '.')) / 'runs' / job['bakeId']
+    progress_path = folder / 'progress.jsonl'
+    try:
+        progress_path.unlink(missing_ok=True)
+    except OSError:
+        log.warning('Could not reset bake progress for %s', job['bakeId'])
 
     def poll():
-        """Every POLL_SECONDS: read the status (cancel check). After HEARTBEAT_AFTER seconds also refresh updatedAt,
-        conditional on the ETag just read, so a cancel written in between is never overwritten."""
+        """Refresh new progress or the heartbeat, conditional on the ETag to preserve cancel."""
         try:
             status, current_etag = read_status(s3, key)
             if status.get('state') == 'canceled':
                 canceled.append(True)
-            elif status.get('state') == 'baking' and clock() - started >= HEARTBEAT_AFTER:
+            elif status.get('state') == 'baking':
+                progress = read_progress(progress_path)
+                if progress == (status.get('progress') or {}) and clock() - started < HEARTBEAT_AFTER:
+                    return False
+                fields = {'progress': progress} if progress else {}
                 try:
-                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS)
+                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS,
+                               **fields)
                 except ClientError as error:
                     if error.response['Error']['Code'] not in PRECONDITION:
                         raise
@@ -249,7 +262,6 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
     if status.get('state') == 'canceled':
         return
     if status.get('state') == 'optimized_ready':
-        folder = Path(root if root is not None else os.environ.get('BAKE_ROOT', '.')) / 'runs' / job['bakeId']
         extra = {}
         warnings = skipped_warnings(folder / 'skipped_models.json')
         if warnings:
@@ -261,6 +273,9 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
         return
     reason = EXIT_REASONS.get(exit_code, 'bake_failed')
     extra = {'detail': clean_detail(detail)} if detail else {}
+    progress = read_progress(progress_path)
+    if progress:
+        extra['progress'] = progress
     logs = upload_failure_logs(s3, job, root)
     if logs:
         extra['logs'] = logs

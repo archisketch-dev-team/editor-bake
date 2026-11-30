@@ -26,6 +26,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from bake_progress import read_progress
+
 ap = argparse.ArgumentParser()
 ap.add_argument('run_root'); ap.add_argument('project_id'); ap.add_argument('floorplan_id'); ap.add_argument('bake_id')
 ap.add_argument('--bucket', default=os.environ.get('EB_S3_BUCKET', 'dev-archisketch-resources'))
@@ -198,6 +200,10 @@ try:
                        for k, v in delivery['lods'].items() if isinstance(v, dict) and 'model' in v},
               'files': len(meta), 'bytes': sum(m['bytes'] for m in meta.values()),
               'shared_textures': len(shared_meta), 'shared_bytes': sum(shared_meta.values()), 'published_at': time.time()}
+    progress = read_progress(os.environ.get('BAKE_PROGRESS_FILE'))
+    if progress:
+        progress['finalize'] = {'state': 'done'}
+        status['progress'] = progress
     (stage / 'status.json').write_text(json.dumps(status, indent=1))
     latest = {'schema': 1, 'projectId': a.project_id, 'floorplanId': a.floorplan_id, 'bakeId': a.bake_id,
               'viewer': viewer, 'status': f'{a.cdn}/{prefix}/status.json', 'published_at': status['published_at']}
