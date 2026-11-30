@@ -25,6 +25,14 @@
 #         $BAKE_ROOT/projects.tsv (one line per run)
 set -Eeuo pipefail
 [ $# -ge 2 ] || { sed -n 2,22p "$0"; exit 64; }
+# A failed step's own log stays in the work folder, which the queue worker empties after the job.
+# Print its end to stderr so the reason reaches the pod log; the last stderr line becomes the status detail.
+show_log_tail() {
+  [ -f "$1" ] || return 0
+  echo "---- last lines of $(basename "$1") ----" >&2
+  tail -n 80 "$1" | cut -c1-500 >&2
+  echo "---- end of $(basename "$1") ----" >&2
+}
 ENV_NAME="$1"; PROJECT="$2"; UUID="${3:-}"
 case "$ENV_NAME" in
   dev)  API=https://dev-api.archisketch.com CDN=https://dev-resources.archisketch.com BUCKET=dev-archisketch-resources
@@ -130,7 +138,9 @@ if [ ! -f "$SCENE" ] || { [ "$WRITE" = 1 ] && [ ! -f "$PRODUCT_SOURCES" ]; }; th
         "${BLENDER_BIN:?set BLENDER_BIN for queued bakes}" --background --python-exit-code 1 \
         "$BAKE_ENGINE_BLEND" --python render/script/render_script.py -- \
         "--uuid=$UUID" "--projectId=$PROJECT" "--env=$ENV_NAME"
-    ) > "$ROOT/runs/$NAME.scene.log" 2>&1
+    ) > "$ROOT/runs/$NAME.scene.log" 2>&1 || {
+      rc=$?; show_log_tail "$ROOT/runs/$NAME.scene.log"; echo "scene build failed (exit $rc)" >&2; exit 1;
+    }
   else
   data_dir=$(python3 - "$RENDER_REPO/common/setting/local.py" <<'PY'
 import re, sys
@@ -141,9 +151,13 @@ PY
   [ -n "$data_dir" ] || { echo "DATA_DIR not found in $RENDER_REPO/common/setting/local.py" >&2; exit 1; }
   rm -f "$data_dir/space.blend"
   RUN_ENABLE_CULLING=0 RUN_BLENDER_VERSION=5.3.0 RUN_REPO_ROOT="$RENDER_REPO" DATA_DIR="$data_dir" BAKE_PRODUCT_LOD_SOURCES="$source_file" \
-    "$RUNNER" "$UUID" "$PROJECT" "$ENV_NAME" > "$ROOT/runs/$NAME.scene.log" 2>&1
+    "$RUNNER" "$UUID" "$PROJECT" "$ENV_NAME" > "$ROOT/runs/$NAME.scene.log" 2>&1 || {
+      rc=$?; show_log_tail "$ROOT/runs/$NAME.scene.log"; echo "scene build failed (exit $rc)" >&2; exit 1;
+    }
   fi
-  [ -f "$data_dir/space.blend" ] || { echo "scene not created, see $ROOT/runs/$NAME.scene.log" >&2; exit 1; }
+  [ -f "$data_dir/space.blend" ] || {
+    show_log_tail "$ROOT/runs/$NAME.scene.log"; echo "scene not created, see $ROOT/runs/$NAME.scene.log" >&2; exit 1;
+  }
   if [ -n "$source_file" ]; then
     [ -f "$source_file" ] || { echo "product sources not collected; use the updated render checkout" >&2; exit 1; }
     mv "$source_file" "$PRODUCT_SOURCES"
@@ -175,7 +189,9 @@ t1=$(date +%s)
 # Products the pipeline had to leave out (pipeline/furn_lm.py); the queue consumer reports them as warnings.
 export EB_SKIPPED_MODELS="$RUN/skipped_models.json"
 /usr/bin/time -v -o "$ROOT/runs/$NAME.time" "$EB/run_pipeline.sh" --config "$ROOT/runs/$NAME.env" \
-  > "$ROOT/runs/$NAME.run.out" 2>&1 || { echo "pipeline failed, see $ROOT/runs/$NAME.run.out" >&2; exit 1; }
+  > "$ROOT/runs/$NAME.run.out" 2>&1 || {
+    show_log_tail "$ROOT/runs/$NAME.run.out"; echo "pipeline failed, see $ROOT/runs/$NAME.run.out" >&2; exit 1;
+  }
 t_bake=$(( $(date +%s) - t1 ))
 peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs/$NAME.time")
 
