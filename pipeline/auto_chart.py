@@ -221,4 +221,36 @@ def _pack_edit(obj, uv_name, tex_px, margin_px):
         bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
                                 margin_method='FRACTION', margin=margin_px / max(64, tex_px))
         packed = 'blender (uvpm unpacked)'
+    if _fit_unit(obj, uv_name):
+        packed += ' (fitted)'
     return packed
+
+
+def _fit_unit(obj, uv_name):
+    """Scale and move the whole layout into [0, 1] when it overshoots by a little.
+
+    _inside_unit allows 1e-3, the product LOD check (glb_uv2.mjs) only 1e-4: UVPackmaster layouts that
+    touch the border (prod 2026-11-30: a 3-door cabinet and a logo, 1 and 4 primitives) passed here and
+    then failed as 'could not create a valid TEXCOORD_1'. One uniform transform keeps the layout."""
+    bm = bmesh.from_edit_mesh(obj.data)
+    layer = bm.loops.layers.uv.get(uv_name)
+    if layer is None:
+        return False
+    loops = [lp for f in bm.faces for lp in f.loops]
+    if not loops:
+        return False
+    uv = np.array([lp[layer].uv[:] for lp in loops], np.float64)
+    bad = ~np.isfinite(uv)
+    if bad.any():           # a degenerate face can come back as NaN; the check counts it as out of range
+        uv[bad] = 0.0
+    lo, hi = uv.min(axis=0), uv.max(axis=0)
+    if not bad.any() and lo.min() >= 0.0 and hi.max() <= 1.0:
+        return False
+    pad = 1e-5
+    scale = (1.0 - 2 * pad) / max(float((hi - lo).max()), 1e-12)
+    scale = min(scale, 1.0)
+    fitted = (uv - lo) * scale + pad
+    for lp, value in zip(loops, fitted):
+        lp[layer].uv = value
+    bmesh.update_edit_mesh(obj.data)
+    return True

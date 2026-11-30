@@ -135,9 +135,10 @@ def has_empty_scene(doc):
 
 
 def pack_source(source, glb, optimizer):
-    """One GLB with one buffer. Scenes without nodes are removed: several registered models
-    (e.g. Bolide Table, OLLI chairs, 2026-11-30) carry scenes [0 nodes, 1 node, 0 nodes], which the
-    glTF validator in geometry_glb.js rejects (EMPTY_ENTITY) although the model itself is fine."""
+    """One GLB with one buffer, cleaned of what the glTF validator in geometry_glb.js rejects although
+    the model itself is fine (prod 2026-11-30): scenes without nodes (Bolide Table, OLLI chairs:
+    scenes [0 nodes, 1 node, 0 nodes], EMPTY_ENTITY) are removed, zero or non-unit normals (YUCCATREE,
+    ACCESSOR_VECTOR3_NON_UNIT) are replaced by a face normal or normalised."""
     subprocess.run(['node', '--input-type=module', '-e', '''
 import {createIO} from './src/io.js';
 import {unpartition} from '@gltf-transform/functions';
@@ -151,6 +152,35 @@ if (kept.length) {
   const current = root.getDefaultScene();
   for (const scene of scenes) if (!kept.includes(scene)) scene.dispose();
   root.setDefaultScene(current && kept.includes(current) ? current : kept[0]);
+}
+// Unit normals: a zero normal (YUCCATREE, 2026-11-30) fails the validator (ACCESSOR_VECTOR3_NON_UNIT).
+// It gets the normal of a triangle that uses the vertex, else +Z; other vectors are normalised.
+const done = new Set();
+for (const mesh of root.listMeshes()) for (const prim of mesh.listPrimitives()) {
+  const normal = prim.getAttribute('NORMAL'), position = prim.getAttribute('POSITION');
+  if (!normal || done.has(normal)) continue;
+  done.add(normal);
+  const n = normal.getArray(), count = normal.getCount();
+  const zero = [];
+  for (let i = 0; i < count; i++) {
+    const x = n[3 * i], y = n[3 * i + 1], z = n[3 * i + 2], len = Math.hypot(x, y, z);
+    if (!(len > 1e-12)) zero.push(i);
+    else if (Math.abs(len - 1) > 1e-6) { n[3 * i] = x / len; n[3 * i + 1] = y / len; n[3 * i + 2] = z / len; }
+  }
+  if (zero.length) {
+    const face = new Map(), p = position.getArray(), idx = prim.getIndices()?.getArray();
+    const want = new Set(zero);
+    for (let t = 0; idx && t + 2 < idx.length && face.size < want.size; t += 3) {
+      const [a, b, c] = [idx[t], idx[t + 1], idx[t + 2]];
+      const ux = p[3*b]-p[3*a], uy = p[3*b+1]-p[3*a+1], uz = p[3*b+2]-p[3*a+2];
+      const vx = p[3*c]-p[3*a], vy = p[3*c+1]-p[3*a+1], vz = p[3*c+2]-p[3*a+2];
+      const cx = uy*vz-uz*vy, cy = uz*vx-ux*vz, cz = ux*vy-uy*vx, l = Math.hypot(cx, cy, cz);
+      if (!(l > 1e-12)) continue;
+      for (const v of [a, b, c]) if (want.has(v) && !face.has(v)) face.set(v, [cx / l, cy / l, cz / l]);
+    }
+    for (const i of zero) { const [x, y, z] = face.get(i) || [0, 0, 1]; n[3*i] = x; n[3*i+1] = y; n[3*i+2] = z; }
+  }
+  normal.setArray(n);
 }
 await io.write(process.argv[2], doc);
 ''', str(source), str(glb)], cwd=optimizer, check=True, capture_output=True)
