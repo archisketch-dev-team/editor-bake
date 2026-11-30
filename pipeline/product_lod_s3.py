@@ -1,12 +1,16 @@
 """Prepare reusable catalog furniture LODs before baking a scene."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
@@ -259,25 +263,123 @@ def main():
     sources = json.loads(args.sources.read_text(encoding='utf-8'))
     optimizer = Path(os.environ.get('EB_LOD_TOOL', Path.home() / '.local/webopt/glb-lod-optimizer')).resolve()
     tool_version = optimizer_version(optimizer)
-    s3 = boto3.client('s3')
-    results = {}
-    for product, url in sources.items():
-        try:
-            results[product] = prepare_product(s3, BUCKETS[args.environment], product, url,
-                                               optimizer, tool_version, args.report.parent)
-        except (ClientError, OSError, ValueError, subprocess.CalledProcessError) as exc:
-            # A missing catalog cache must not prevent baking with the original render asset.
-            if isinstance(exc, ClientError):
-                error = exc.response['Error']['Code']
-            elif isinstance(exc, subprocess.CalledProcessError):
-                error = exc.stderr.decode(errors='replace').strip().splitlines()[:4]
-                error = '\n'.join(error) or f'LOD tool exited {exc.returncode}'
-            else:
-                error = str(exc)
-            results[product] = {'error': error}
-            print(f'Product LOD skipped: {product}: {error}', flush=True)
+    s3 = boto3.client('s3')   # low-level clients are thread safe
+
+    def prepare(product, url):
+        return prepare_product(s3, BUCKETS[args.environment], product, url, optimizer, tool_version, args.report.parent)
+
+    workers = lod_workers()
+    started = time.monotonic()
+    results = prepare_all(sources, prepare, workers)
     args.report.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
-    print(f'Product LOD: {sum("models" in item for item in results.values())}/{len(sources)} ready', flush=True)
+    print(f'Product LOD: {sum("models" in item for item in results.values())}/{len(sources)} ready '
+          f'({workers} at a time, {time.monotonic() - started:.0f}s)', flush=True)
+
+
+# ---- several products at a time, within the container's memory ------------------------------------------
+# One product is a chain of subprocesses (glTF pack, Blender UV2 when TEXCOORD_1 is missing, one geometry_glb.js
+# per LOD level), so products run in threads that wait on their own subprocesses. The count is the smallest of
+# EB_LOD_WORKERS (default 3), half the CPUs and the free memory / EB_LOD_JOB_GB (default 4 GB per product).
+# A product whose tool was killed for memory (SIGKILL / exit 137, MemoryError, ENOMEM) is tried once more alone
+# after the others; any other error is final, as before (the bake then uses the original render asset).
+
+def _read_int(path):
+    try:
+        text = Path(path).read_text().strip().split()[0]
+        return None if text == 'max' else int(text)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def available_memory():
+    """Bytes this process may still use: the cgroup limit minus usage (v2, else v1), capped by MemAvailable."""
+    free = []
+    for limit, used in (('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'),
+                        ('/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes')):
+        total, current = _read_int(limit), _read_int(used)
+        if total and current is not None and total < 1 << 60:
+            free.append(total - current)
+            break
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith('MemAvailable:'):
+                free.append(int(line.split()[1]) * 1024)
+    except (OSError, ValueError):
+        pass
+    return min(free) if free else None
+
+
+def cpu_count():
+    quota = Path('/sys/fs/cgroup/cpu.max')
+    try:
+        q, period = quota.read_text().split()
+        if q != 'max':
+            return max(1, int(int(q) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+
+
+_MEASURE = object()
+
+
+def lod_workers(free=_MEASURE, cpus=_MEASURE):
+    """free=None means the memory could not be read: one product at a time."""
+    cap = max(1, int(os.environ.get('EB_LOD_WORKERS', '3')))
+    job = float(os.environ.get('EB_LOD_JOB_GB', '4')) * (1 << 30)
+    free = available_memory() if free is _MEASURE else free
+    cpus = cpu_count() if cpus is _MEASURE else cpus
+    by_memory = int(free // job) if free else 1
+    return max(1, min(cap, by_memory, max(1, cpus // 2)))
+
+
+def out_of_memory(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    if isinstance(exc, subprocess.CalledProcessError):
+        return exc.returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
+    return isinstance(exc, OSError) and exc.errno == errno.ENOMEM
+
+
+def describe(exc):
+    if isinstance(exc, ClientError):
+        return exc.response['Error']['Code']
+    if isinstance(exc, subprocess.CalledProcessError):
+        lines = (exc.stderr or b'').decode(errors='replace').strip().splitlines()[:4]
+        return '\n'.join(lines) or f'LOD tool exited {exc.returncode}'
+    return str(exc)
+
+
+FAILURES = (ClientError, OSError, ValueError, MemoryError, subprocess.CalledProcessError)
+
+
+def prepare_all(sources, prepare, workers):
+    """{product: result or {'error': ...}} in the order of sources. A missing catalog cache must not
+    prevent baking with the original render asset, so errors are recorded, not raised."""
+    results, retry = {}, []
+
+    def one(product, url):
+        try:
+            return product, prepare(product, url), None
+        except FAILURES as exc:
+            return product, None, exc
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for product, result, exc in pool.map(lambda item: one(*item), sources.items()):
+            if exc is None:
+                results[product] = result
+            elif workers > 1 and out_of_memory(exc):
+                retry.append(product)
+            else:
+                results[product] = {'error': describe(exc)}
+                print(f'Product LOD skipped: {product}: {results[product]["error"]}', flush=True)
+    for product in retry:
+        print(f'Product LOD retry alone (memory): {product}', flush=True)
+        _, result, exc = one(product, sources[product])
+        results[product] = result if exc is None else {'error': describe(exc)}
+        if exc is not None:
+            print(f'Product LOD skipped: {product}: {results[product]["error"]}', flush=True)
+    return {product: results[product] for product in sources}
 
 
 if __name__ == '__main__':
