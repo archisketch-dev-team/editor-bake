@@ -10,13 +10,15 @@ import signal
 import subprocess
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 import boto3
 from botocore.exceptions import ClientError
+
+from bake_progress import report
 
 
 BUCKETS = {'dev': 'dev-archisketch-resources', 'prod': 'archisketch-resources'}
@@ -270,8 +272,11 @@ def main():
 
     workers = lod_workers()
     started = time.monotonic()
-    results = prepare_all(sources, prepare, workers)
+    total = len(sources)
+    report('lod', total=total, completed=0)
+    results = prepare_all(sources, prepare, workers, on_progress=lambda completed: report('lod', completed=completed))
     args.report.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
+    report('lod', state='done')
     print(f'Product LOD: {sum("models" in item for item in results.values())}/{len(sources)} ready '
           f'({workers} at a time, {time.monotonic() - started:.0f}s)', flush=True)
 
@@ -353,10 +358,10 @@ def describe(exc):
 FAILURES = (ClientError, OSError, ValueError, MemoryError, subprocess.CalledProcessError)
 
 
-def prepare_all(sources, prepare, workers):
+def prepare_all(sources, prepare, workers, on_progress=lambda count: None):
     """{product: result or {'error': ...}} in the order of sources. A missing catalog cache must not
     prevent baking with the original render asset, so errors are recorded, not raised."""
-    results, retry = {}, []
+    results, retry = {}, set()
 
     def one(product, url):
         try:
@@ -365,20 +370,25 @@ def prepare_all(sources, prepare, workers):
             return product, None, exc
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for product, result, exc in pool.map(lambda item: one(*item), sources.items()):
+        futures = [pool.submit(one, product, url) for product, url in sources.items()]
+        for future in as_completed(futures):
+            product, result, exc = future.result()
             if exc is None:
                 results[product] = result
             elif workers > 1 and out_of_memory(exc):
-                retry.append(product)
+                retry.add(product)
+                continue
             else:
                 results[product] = {'error': describe(exc)}
                 print(f'Product LOD skipped: {product}: {results[product]["error"]}', flush=True)
-    for product in retry:
+            on_progress(len(results))
+    for product in (product for product in sources if product in retry):
         print(f'Product LOD retry alone (memory): {product}', flush=True)
         _, result, exc = one(product, sources[product])
         results[product] = result if exc is None else {'error': describe(exc)}
         if exc is not None:
             print(f'Product LOD skipped: {product}: {results[product]["error"]}', flush=True)
+        on_progress(len(results))
     return {product: results[product] for product in sources}
 
 

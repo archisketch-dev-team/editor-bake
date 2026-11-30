@@ -105,6 +105,40 @@ def test_no_update_before_ten_minutes_then_every_30_seconds():
     assert all('updatedAt' in p and p['claimUntil'] > clock.now for p in s3.puts if p['state'] == 'baking')
 
 
+def test_progress_publishes_before_heartbeat_and_deduplicates_udim_pages(tmp_path, monkeypatch):
+    from bake_progress import report
+
+    s3, clock = FakeS3(), Clock()
+    path = tmp_path / 'runs' / JOB['bakeId'] / 'progress.jsonl'
+    path.parent.mkdir(parents=True)
+    monkeypatch.setenv('BAKE_PROGRESS_FILE', str(path))
+
+    def run(job, poll):
+        report('lod', state='done', completed=3, total=3)
+        report('space', total=4, tiles=[1001, 1002])
+        report('space', tiles=[1002, 1003])
+        clock.now += 30
+        assert poll() is False
+        assert s3.status()['progress'] == {
+            'lod': {'state': 'done', 'completed': 3, 'total': 3},
+            'space': {'state': 'running', 'completed': 3, 'total': 4},
+        }
+        count = len(s3.puts)
+        assert poll() is False
+        assert len(s3.puts) == count
+        report('space', state='done', tiles=[1004])
+        report('furniture', state='running')
+        clock.now += 30
+        assert poll() is False
+        assert s3.status()['progress']['space'] == {'state': 'done', 'completed': 4, 'total': 4}
+        assert s3.status()['progress']['furniture'] == {'state': 'running'}
+        return 1, 'bake failed'
+
+    c.handle_job(s3, JOB, run, clock=clock, root=tmp_path)
+    assert s3.status()['state'] == 'failed'
+    assert s3.status()['progress']['space']['completed'] == 4
+
+
 def test_cancel_stops_run_and_keeps_status():
     s3, clock = FakeS3(), Clock()
     calls = []
@@ -246,9 +280,13 @@ def test_run_bake_kills_the_process_group_on_cancel(tmp_path, monkeypatch):
     monkeypatch.setattr(c, 'RUNNER', script)
     monkeypatch.setattr(c, 'POLL_SECONDS', 0.3)
     polls = []
-    started = time.monotonic()
+    real_clock = time.monotonic
+    started = real_clock()
+    # Simulate the old 110-minute limit passing before the first cancel check.
+    old_deadline_clock = iter((0.0, 6601.0))
+    monkeypatch.setattr(c.time, 'monotonic', lambda: next(old_deadline_clock, 6601.0))
     code, _ = c.run_bake(JOB, lambda: polls.append(1) or len(polls) >= 3)
-    assert code == c.CANCELED and time.monotonic() - started < 20
+    assert code == c.CANCELED and len(polls) == 3 and real_clock() - started < 20
     pid = int(pidfile.read_text())
     time.sleep(0.2)
     with pytest.raises(ProcessLookupError):

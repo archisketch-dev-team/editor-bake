@@ -23,6 +23,9 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import ClientError
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
+from bake_progress import read_progress
+
 
 QUEUE = 'scene-bake'
 ENVIRONMENTS = {'dev': ('/dev-render', 'dev-archisketch-resources'),
@@ -34,7 +37,6 @@ VHOST = os.environ.get('BAKE_VHOST') or ENVIRONMENTS[ENV][0]
 BUCKET = os.environ.get('BAKE_BUCKET') or ENVIRONMENTS[ENV][1]
 RUNNER = Path(__file__).with_name('bake_project.sh').resolve()
 JOB_FIELDS = ('projectId', 'floorplanId', 'bakeId')
-MAX_JOB_SECONDS = 6600
 CLAIM_SECONDS = 7000
 MAX_DELIVERIES = 3   # quorum queue x-delivery-count: give up after the third failed delivery
 PERMANENT_S3 = {'AccessDenied', 'AllAccessDisabled', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', '403'}
@@ -132,7 +134,6 @@ def run_bake(job, poll=None):
             sys.stderr.write(line)
             if line.strip():
                 last[0] = line.strip()
-    deadline = time.monotonic() + MAX_JOB_SECONDS
     with subprocess.Popen(args, env=env, start_new_session=True, stderr=subprocess.PIPE, text=True,
                           errors='replace') as process:
         reader = threading.Thread(target=pump, args=(process.stderr,), daemon=True)
@@ -143,9 +144,6 @@ def run_bake(job, poll=None):
                     code = process.wait(timeout=POLL_SECONDS)
                     break
                 except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        stop_group(process)
-                        return 124, 'bake exceeded the time limit'
                     if poll is not None and poll():
                         stop_group(process)
                         return CANCELED, ''
@@ -213,17 +211,27 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
                 raise
     started = clock()
     canceled = []
+    folder = Path(root if root is not None else os.environ.get('BAKE_ROOT', '.')) / 'runs' / job['bakeId']
+    progress_path = folder / 'progress.jsonl'
+    try:
+        progress_path.unlink(missing_ok=True)
+    except OSError:
+        log.warning('Could not reset bake progress for %s', job['bakeId'])
 
     def poll():
-        """Every POLL_SECONDS: read the status (cancel check). After HEARTBEAT_AFTER seconds also refresh updatedAt,
-        conditional on the ETag just read, so a cancel written in between is never overwritten."""
+        """Refresh new progress or the heartbeat, conditional on the ETag to preserve cancel."""
         try:
             status, current_etag = read_status(s3, key)
             if status.get('state') == 'canceled':
                 canceled.append(True)
-            elif status.get('state') == 'baking' and clock() - started >= HEARTBEAT_AFTER:
+            elif status.get('state') == 'baking':
+                progress = read_progress(progress_path)
+                if progress == (status.get('progress') or {}) and clock() - started < HEARTBEAT_AFTER:
+                    return False
+                fields = {'progress': progress} if progress else {}
                 try:
-                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS)
+                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS,
+                               **fields)
                 except ClientError as error:
                     if error.response['Error']['Code'] not in PRECONDITION:
                         raise
@@ -249,7 +257,6 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
     if status.get('state') == 'canceled':
         return
     if status.get('state') == 'optimized_ready':
-        folder = Path(root if root is not None else os.environ.get('BAKE_ROOT', '.')) / 'runs' / job['bakeId']
         extra = {}
         warnings = skipped_warnings(folder / 'skipped_models.json')
         if warnings:
@@ -261,6 +268,9 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
         return
     reason = EXIT_REASONS.get(exit_code, 'bake_failed')
     extra = {'detail': clean_detail(detail)} if detail else {}
+    progress = read_progress(progress_path)
+    if progress:
+        extra['progress'] = progress
     logs = upload_failure_logs(s3, job, root)
     if logs:
         extra['logs'] = logs

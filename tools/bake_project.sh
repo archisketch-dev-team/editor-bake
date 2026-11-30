@@ -63,6 +63,10 @@ RUNNER="${RENDER_RUNNER:-/home/archi/workspace/render_blender_ab.sh}"
 if [ -z "${BAKE_JOB_ID:-}" ]; then export AWS_PROFILE="${AWS_PROFILE:-default}"; fi
 RUN="$ROOT/runs/$NAME"
 mkdir -p "$ROOT/runs" "$ROOT/scenes"
+if [ -n "${BAKE_JOB_ID:-}" ]; then
+  mkdir -p "$RUN"
+  export BAKE_PROGRESS_FILE="$RUN/progress.jsonl"
+fi
 t0=$(date +%s)
 
 # 1) Load the request-specific scene input, or the render version for older requests.
