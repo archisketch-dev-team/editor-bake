@@ -261,8 +261,49 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=Fa
         return
     reason = EXIT_REASONS.get(exit_code, 'bake_failed')
     extra = {'detail': clean_detail(detail)} if detail else {}
+    logs = upload_failure_logs(s3, job, root)
+    if logs:
+        extra['logs'] = logs
     if write_unless_canceled(s3, key, job, 'failed', reason=reason, **extra):
         log.error('Bake %s failed (exit %s)', job['bakeId'], exit_code)
+
+
+LOG_TAIL_BYTES = 256 * 1024
+# The project folder is served by the resources CDN: lines that may name a credential are not uploaded.
+_SECRET_LINE = re.compile(rb'(?i)(aws_|secret|passw|token|authoriz|api[_-]?key|x-api|amqp://|://[^/\s:@]+:[^@\s]+@)')
+
+
+def redact_log(data):
+    return b'\n'.join(b'[redacted]' if _SECRET_LINE.search(line) else line for line in data.split(b'\n'))
+
+
+def upload_failure_logs(s3, job, root=None):
+    """Copy the end of the run's logs to projects/<p>/bake/<bakeId>/logs/ before the work folder is emptied.
+
+    2026-11-30 prod: a bake failed with 'pipeline failed, see ...run.out'; the pod log had the reason, but the
+    GPU node was gone five minutes later and promtail does not run there, so nothing was left to read."""
+    runs = Path(root if root is not None else os.environ.get('BAKE_ROOT', '.')) / 'runs'
+    bake = job['bakeId']
+    files = [runs / f'{bake}.scene.log', runs / f'{bake}.run.out', runs / f'{bake}.time']
+    files += sorted((runs / bake / 'logs').glob('*')) if (runs / bake / 'logs').is_dir() else []
+    prefix = f"projects/{job['projectId']}/bake/{bake}/logs"
+    uploaded = []
+    for path in files:
+        if not path.is_file() or len(uploaded) >= 40:
+            continue
+        try:
+            with path.open('rb') as source:
+                size = source.seek(0, os.SEEK_END)
+                source.seek(max(0, size - LOG_TAIL_BYTES))
+                body = redact_log(source.read())
+            name = path.name if path.parent == runs / bake / 'logs' else path.name.replace(f'{bake}.', '')
+            s3.put_object(Bucket=BUCKET, Key=f'{prefix}/{name}', Body=body, ContentType='text/plain; charset=utf-8')
+            uploaded.append(name)
+        except Exception:
+            log.exception('Cannot upload log %s of bake %s', path.name, bake)
+    if uploaded:
+        log.info('Failure logs of bake %s: s3://%s/%s/ (%s)', bake, BUCKET, prefix, ', '.join(uploaded))
+    return uploaded
 
 
 def permanent(error):

@@ -193,7 +193,16 @@ t1=$(date +%s)
 export EB_SKIPPED_MODELS="$RUN/skipped_models.json"
 /usr/bin/time -v -o "$ROOT/runs/$NAME.time" "$EB/run_pipeline.sh" --config "$ROOT/runs/$NAME.env" \
   > "$ROOT/runs/$NAME.run.out" 2>&1 || {
-    show_log_tail "$ROOT/runs/$NAME.run.out"; echo "pipeline failed, see $ROOT/runs/$NAME.run.out" >&2; exit 1;
+    show_log_tail "$ROOT/runs/$NAME.run.out"
+    # The last stderr line becomes the status detail shown in the editor: name the failed step
+    # (run_pipeline.sh writes it to logs/last_failed), not the work-folder path.
+    failed_step=$(head -n1 "$RUN/logs/last_failed" 2>/dev/null | cut -c1-80 || true)
+    step_error=
+    if [ -n "$failed_step" ]; then
+      step_error=$(grep -E 'Error|error' "$RUN/logs/${failed_step%% *}.log" 2>/dev/null | tail -1 | cut -c1-140 || true)
+    fi
+    echo "pipeline failed at ${failed_step:-unknown step}${step_error:+: $step_error}" >&2
+    exit 1
   }
 t_bake=$(( $(date +%s) - t1 ))
 # What came from the shared caches (product LODs, model clean-up + UV2) and what this run added.

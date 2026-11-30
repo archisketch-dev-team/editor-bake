@@ -35,7 +35,10 @@ class FakeS3:
         body, etag = self.objects[Key]
         return {'Body': _Body(body), 'ETag': etag}
 
-    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **_):
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kwargs):
+        if '/logs/' in Key:
+            self.logs = {**getattr(self, 'logs', {}), Key: Body}
+            return {'ETag': '"log"'}
         if self.before_put:
             hook, self.before_put = self.before_put, None
             hook()
@@ -156,6 +159,23 @@ def test_first_delivery_still_waits_for_a_live_claim(monkeypatch):
     c.handle_job(s3, JOB, lambda job, poll: (s3.server_write(state='optimized_ready', viewer='v'), (0, ''))[1],
                  clock=clock)
     assert waits and sum(waits) >= 30
+
+
+def test_failed_bake_uploads_redacted_log_tails(tmp_path):
+    runs = tmp_path / 'runs'
+    (runs / JOB['bakeId'] / 'logs').mkdir(parents=True)
+    (runs / f"{JOB['bakeId']}.run.out").write_bytes(b'x' * (c.LOG_TAIL_BYTES + 10) + b'\nTraceback: boom\n')
+    (runs / JOB['bakeId'] / 'logs' / 'bake_furniture.log').write_text(
+        'ok\n[DEBUG] AWS_SECRET_ACCESS_KEY: ****abcd\namqp://u:p@h/v\nCUDA error: out of memory\n')
+    s3 = FakeS3()
+    c.handle_job(s3, JOB, lambda job, poll: (1, 'pipeline failed, see run.out'), root=tmp_path)
+    status = s3.status()
+    assert status['state'] == 'failed' and sorted(status['logs']) == ['bake_furniture.log', 'run.out']
+    prefix = f"projects/{JOB['projectId']}/bake/{JOB['bakeId']}/logs"
+    run_out = s3.logs[f'{prefix}/run.out']
+    assert len(run_out) <= c.LOG_TAIL_BYTES and run_out.endswith(b'Traceback: boom\n')
+    furniture = s3.logs[f'{prefix}/bake_furniture.log'].decode()
+    assert 'out of memory' in furniture and 'abcd' not in furniture and 'u:p@' not in furniture
 
 
 def test_canceled_before_start_runs_nothing():
