@@ -94,7 +94,11 @@ def stage_source(s3, bucket, key, revision, work, optimizer):
         for chunk in body.iter_chunks(chunk_size=1024 * 1024):
             output.write(chunk)
     if suffix == '.glb':
-        return original
+        if not has_empty_scene(json.loads(glb_json_chunk(original))):
+            return original
+        glb = work / 'source.glb'
+        pack_source(original, glb, optimizer)
+        return glb
 
     doc = json.loads(original.read_text(encoding='utf-8'))
     folder = PurePosixPath(key).parent
@@ -113,15 +117,43 @@ def stage_source(s3, bucket, key, revision, work, optimizer):
             s3.download_file(bucket, str(folder / local), str(destination))
 
     glb = work / 'source.glb'
+    pack_source(original, glb, optimizer)
+    return glb
+
+
+def glb_json_chunk(path):
+    """The JSON chunk of a GLB (header 12 bytes, then chunk length + type + data)."""
+    with path.open('rb') as source:
+        head = source.read(20)
+        if len(head) < 20 or head[:4] != b'glTF' or head[16:20] != b'JSON':
+            raise ValueError('source is not a GLB')
+        return source.read(int.from_bytes(head[12:16], 'little')).decode('utf-8')
+
+
+def has_empty_scene(doc):
+    return any(not scene.get('nodes') for scene in doc.get('scenes', []))
+
+
+def pack_source(source, glb, optimizer):
+    """One GLB with one buffer. Scenes without nodes are removed: several registered models
+    (e.g. Bolide Table, OLLI chairs, 2026-11-30) carry scenes [0 nodes, 1 node, 0 nodes], which the
+    glTF validator in geometry_glb.js rejects (EMPTY_ENTITY) although the model itself is fine."""
     subprocess.run(['node', '--input-type=module', '-e', '''
 import {createIO} from './src/io.js';
 import {unpartition} from '@gltf-transform/functions';
 const io = await createIO();
 const doc = await io.read(process.argv[1]);
 await doc.transform(unpartition());
+const root = doc.getRoot();
+const scenes = root.listScenes();
+const kept = scenes.filter(scene => scene.listChildren().length > 0);
+if (kept.length) {
+  const current = root.getDefaultScene();
+  for (const scene of scenes) if (!kept.includes(scene)) scene.dispose();
+  root.setDefaultScene(current && kept.includes(current) ? current : kept[0]);
+}
 await io.write(process.argv[2], doc);
-''', str(original), str(glb)], cwd=optimizer, check=True, capture_output=True)
-    return glb
+''', str(source), str(glb)], cwd=optimizer, check=True, capture_output=True)
 
 
 def optimizer_version(optimizer):
