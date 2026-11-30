@@ -14,6 +14,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gpu_wait
 from bake_progress import report
+from orient_probe import atlas_tiles
 
 T_START = time.perf_counter()
 
@@ -64,38 +65,6 @@ if os.environ.get('LM_NO_SOLVER') == '1':
                 n_off += 1
     print('SOLVER_OFF', n_off, flush=True)
 
-def atlas_tiles(mesh):
-    """Face centres and corners clearly inside a page. Ignore roundoff across an atlas edge."""
-    uv = np.empty(len(mesh.loops) * 2, np.float32)
-    mesh.uv_layers[UV].data.foreach_get('uv', uv)
-    uv = uv.reshape(-1, 2)
-    starts = np.empty(len(mesh.polygons), np.int32)
-    counts = np.empty_like(starts)
-    mesh.polygons.foreach_get('loop_start', starts)
-    mesh.polygons.foreach_get('loop_total', counts)
-    found = set()
-    outside = 0
-    # Work in face ranges: never build per-corner Python integers or a scene-sized floor array.
-    for first in range(0, len(starts), 131072):
-        face_starts = starts[first:first + 131072]
-        count = counts[first:first + 131072]
-        corners = uv[face_starts[0]:face_starts[-1] + count[-1]]
-        centres = np.add.reduceat(corners, face_starts - face_starts[0], axis=0) / count[:, None]
-        for coords, interior_only in ((centres, False), (corners, True)):
-            cell = np.floor(coords)
-            ok = (cell[:, 0] >= 0) & (cell[:, 0] < 10) & (cell[:, 1] >= 0)
-            if interior_only:
-                frac = coords - cell
-                ok &= ((frac > 1e-3) & (frac < 1 - 1e-3)).all(axis=1)
-            else:
-                outside += np.count_nonzero(~ok)
-            cells = cell[ok]
-            found.update(np.unique(1001 + cells[:, 0] + 10 * cells[:, 1]).astype(int).tolist())
-    if outside:
-        print('UV_OUTSIDE_ATLAS faces', outside, flush=True)
-    return sorted(found)
-
-
 img_name = f'{obj_name}_combined'
 old = bpy.data.images.get(img_name)
 requested = os.environ.get('LM_TILES', '').split()
@@ -103,7 +72,7 @@ requested = os.environ.get('LM_TILES', '').split()
 if requested and os.environ.get('LM_PAGE_CHECKPOINT') and old and old.get('atlas_uv') == UV:
     atlas = sorted(tile.number for tile in old.tiles)
 else:
-    atlas = atlas_tiles(me)
+    atlas = atlas_tiles(me, UV)
 groups = [sorted({int(t) for t in group.split(',')}) for group in requested] or [atlas]
 if not all(group and set(group).issubset(atlas) for group in groups):
     raise ValueError(f'LM_TILES {requested} outside atlas {atlas}')

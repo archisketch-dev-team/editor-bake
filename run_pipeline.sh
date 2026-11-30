@@ -316,7 +316,9 @@ PY
   local batch_size=1
   # Reuse the loaded scene and the flipped mesh. Each bake call still holds one group of tiles.
   # Periodically exit Blender to bound its allocator's high-water mark on large floorplans.
-  if [ "$FURNITURE_HEAVY" = 0 ] && [ "$parallel" = 0 ] && [ "${#gpus[@]}" = 1 ]; then batch_size=4; fi
+  if [ "$parallel" = 0 ] && [ "${#gpus[@]}" = 1 ]; then
+    if [ "$FURNITURE_HEAVY" = 1 ]; then batch_size=2; else batch_size=4; fi
+  fi
   while (( k < ${#page_groups[@]} )); do
     local span=("${page_groups[@]:k:batch_size}") batch=() group
     for group in "${span[@]}"; do
@@ -331,8 +333,25 @@ PY
       LM_FURN_ITEM_REPORT="$FOUT/report_furn_items_high.json")
     if [ "$parallel" = 1 ]; then
       bake_obj "${args[@]}" & pids+=($!)
+    elif bake_obj "${args[@]}"; then
+      :
     else
-      bake_obj "${args[@]}" || return $?
+      rc=$?
+      if [ "$FURNITURE_HEAVY" != 1 ] || [ "${#batch[@]}" -lt 2 ] ||
+         { [ "$rc" -ne 137 ] && ! grep -Eqi 'out of memory|std::bad_alloc|MemoryError' "$EB_LOG_DIR/bake_furniture_page$k.blender.log"; }; then
+        return "$rc"
+      fi
+      # A batch can save its first page before running out of memory on the next one.
+      local retry_pages retry_index=0
+      retry_pages=$(page_state pending "${batch[@]}") || return $?
+      echo "Furniture batch hit its memory limit; retrying each unfinished page: $retry_pages"
+      local -a unfinished
+      read -ra unfinished <<< "$retry_pages"
+      for group in "${unfinished[@]}"; do
+        bake_obj "furniture_page${k}_retry$retry_index" "${args[@]:1}" LM_TILES="$group" || return $?
+        retry_index=$((retry_index + 1))
+      done
+      rc=0
     fi
     k=$((k + ${#span[@]}))
   done

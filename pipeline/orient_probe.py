@@ -173,6 +173,39 @@ def _spatial_groups(me, obj, cap, reach, occ_cap):
     return groups
 
 
+def atlas_tiles(mesh, uvname):
+    """Face centres and corners clearly inside a page. Ignore roundoff across an atlas edge."""
+    uv = np.empty(len(mesh.loops) * 2, np.float32)
+    mesh.uv_layers[uvname].data.foreach_get('uv', uv)
+    uv = uv.reshape(-1, 2)
+    starts = np.empty(len(mesh.polygons), np.int32)
+    counts = np.empty_like(starts)
+    mesh.polygons.foreach_get('loop_start', starts)
+    mesh.polygons.foreach_get('loop_total', counts)
+    found = set()
+    outside = 0
+    # Work in face ranges: never build per-corner Python integers or a scene-sized floor array.
+    for first in range(0, len(starts), 131072):
+        face_starts = starts[first:first + 131072]
+        count = counts[first:first + 131072]
+        corners = uv[face_starts[0]:face_starts[-1] + count[-1]]
+        centres = np.add.reduceat(corners, face_starts - face_starts[0], axis=0) / count[:, None]
+        for coords, interior_only in ((centres, False), (corners, True)):
+            cell = np.floor(coords)
+            ok = (cell[:, 0] >= 0) & (cell[:, 0] < 10) & (cell[:, 1] >= 0)
+            if interior_only:
+                frac = coords - cell
+                ok &= ((frac > 1e-3) & (frac < 1 - 1e-3)).all(axis=1)
+            else:
+                outside += np.count_nonzero(~ok)
+            cells = cell[ok]
+            found.update(np.unique(1001 + cells[:, 0] + 10 * cells[:, 1]).astype(int).tolist())
+    if outside:
+        print('UV_OUTSIDE_ATLAS faces', outside, flush=True)
+    return sorted(found)
+
+
+
 def _probe_image(allt):
     img = bpy.data.images.new('ORIENT_PROBE', PROBE_PX, PROBE_PX, alpha=False, float_buffer=True, tiled=True)
     img.tiles[0].number = allt[0]
@@ -224,7 +257,8 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     occ_cap = int(os.environ.get('LM_PROBE_OCCLUDER_FACES', 1_500_000))
     groups = [(None, None)] if nf <= cap else _spatial_groups(me, obj, group_faces, reach, occ_cap)
     _release(me)
-    allt = list(tiles) + [t + 10 * B_ROWS for t in tiles]
+    full_tile_count = 2 * len(tiles)
+    probe_tile_count = 0
     keep = {}
     for m in mats:
         keep[m.name] = m.node_tree.nodes['BAKE_TARGET'].image
@@ -239,9 +273,6 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     fa = np.zeros(nf, np.float32); fb = np.zeros(nf, np.float32)
     sizes = []
     for gi, (gfaces, occ) in enumerate(groups):
-        img = _probe_image(allt)
-        for m in mats:
-            m.node_tree.nodes['BAKE_TARGET'].image = img
         temp = []
         if gfaces is None:                         # light scene: the bake mesh itself is the front side
             gfaces = np.arange(nf)
@@ -252,6 +283,14 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
             temp.append(front)
             if len(occ):
                 temp.append(bpy.data.objects.new('ORIENT_PROBE_O', _copy(me, occ, uvname, 'ORIENT_PROBE_O', back=False, attrs=True)))
+        gt = tile[gfaces]
+        # Include interior corners as well as centroids so a face that crosses a page keeps both targets.
+        group_tiles = tiles if front is obj else atlas_tiles(front.data, uvname)
+        allt = list(group_tiles) + [t + 10 * B_ROWS for t in group_tiles]
+        probe_tile_count += len(allt)
+        img = _probe_image(allt)
+        for m in mats:
+            m.node_tree.nodes['BAKE_TARGET'].image = img
         do = bpy.data.objects.new('ORIENT_PROBE_B', _copy(me, gfaces, uvname, 'ORIENT_PROBE_B', back=True))
         temp.append(do)
         for o in temp:
@@ -269,7 +308,6 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
         t_bake += time.perf_counter() - tb
         _mem(f'group{gi}_after_bake')
         px = _read_tiles(img, allt)
-        gt = tile[gfaces]
         for t in np.unique(gt):
             s = gfaces[gt == t]
             fa[s] = px[t][y[s], x[s]]; fb[s] = px[t + 10 * B_ROWS][y[s], x[s]]
@@ -281,6 +319,7 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
         obj.hide_render = hide_keep
         _trim()
     print('ORIENT_PROBE_GROUPS', len(groups), 'faces / shadow casters', sizes, flush=True)
+    print('ORIENT_PROBE_TILES', probe_tile_count, 'of', len(groups) * full_tile_count, flush=True)
     scene.cycles.samples = spp
     scene.render.bake.use_clear = clear_keep
     for m in mats:
