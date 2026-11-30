@@ -73,7 +73,11 @@ faces = np.bincount(pid, minlength=npc)
 def stretch_share(sel_faces):
     """Surface share whose UV density is under 1/5 of the piece's (area-weighted) median:
     a reused UV that squeezes big faces into slivers (wardrobe doors: 1.2 m2 triangles on a
-    few texels next to the dark interior) bakes black streaks."""
+    few texels next to the dark interior) bakes black streaks.
+    A piece id without faces (ids are not always contiguous; prod 2026-11-30, a 2,045-item office)
+    has nothing to stretch: 0, instead of indexing an empty array (IndexError)."""
+    if len(sel_faces) == 0:
+        return 0.0
     d = fuv[sel_faces] / np.maximum(cm2[sel_faces], 1e-9)
     w = cm2[sel_faces]
     o = np.argsort(d); c = np.cumsum(w[o]) / max(w.sum(), 1e-9)
