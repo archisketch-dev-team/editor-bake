@@ -132,6 +132,32 @@ def test_cancel_during_heartbeat_etag_conflict_is_kept():
     assert s3.status()['state'] == 'canceled'
 
 
+def test_redelivered_job_takes_over_a_dead_claim(monkeypatch):
+    # 2026-11-30 prod: a ScaledJob update killed the running Job; the redelivered message waited for the
+    # dead worker's claim (up to CLAIM_SECONDS) and the editor showed a delay for 40 minutes.
+    s3, clock = FakeS3(), Clock()
+    s3.server_write(state='baking', claimUntil=clock.now + c.CLAIM_SECONDS)
+    monkeypatch.setattr(c.time, 'sleep', lambda s: pytest.fail('must not wait for a dead claim'))
+    ran = []
+    c.handle_job(s3, JOB, lambda job, poll: (ran.append(1), s3.server_write(state='optimized_ready', viewer='v'),
+                                             (0, ''))[2], clock=clock, redelivered=True)
+    assert ran == [1]
+
+
+def test_first_delivery_still_waits_for_a_live_claim(monkeypatch):
+    s3, clock = FakeS3(), Clock()
+    s3.server_write(state='baking', claimUntil=clock.now + 30)
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+    monkeypatch.setattr(c.time, 'sleep', sleep)
+    c.handle_job(s3, JOB, lambda job, poll: (s3.server_write(state='optimized_ready', viewer='v'), (0, ''))[1],
+                 clock=clock)
+    assert waits and sum(waits) >= 30
+
+
 def test_canceled_before_start_runs_nothing():
     s3 = FakeS3()
     s3.server_write(state='canceled', reason='canceled_by_user')

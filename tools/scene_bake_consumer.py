@@ -192,13 +192,17 @@ def write_unless_canceled(s3, key, job, state, merge=False, **extra):
     raise RuntimeError(f'status of {job["bakeId"]} keeps changing')
 
 
-def handle_job(s3, job, run=run_bake, clock=time.time, root=None):
+def handle_job(s3, job, run=run_bake, clock=time.time, root=None, redelivered=False):
     key = f"projects/{job['projectId']}/bake/{job['bakeId']}/status.json"
     while True:
         current, etag = read_status(s3, key)
         if current.get('state') in TERMINAL:
             return  # handled (or canceled before it started); a new attempt uses a new bakeId
-        if current.get('claimUntil', 0) > clock():
+        # The claim keeps a second delivery of the same bake (a duplicate message) from running it twice.
+        # A redelivered message is different: the broker gives it out again only after the earlier consumer
+        # dropped it (its Job was killed, e.g. by a ScaledJob update, or it nacked). That claim is dead, so
+        # waiting for it would leave the bake idle for up to CLAIM_SECONDS while the editor shows a delay.
+        if not redelivered and current.get('claimUntil', 0) > clock():
             time.sleep(10)
             continue
         try:
@@ -307,7 +311,7 @@ def consume_once(connection, channel, s3, run=run_bake):
         return True
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(handle_job, s3, job, run)
+            future = executor.submit(handle_job, s3, job, run, redelivered=bool(getattr(method, 'redelivered', False)))
             while not future.done():
                 connection.process_data_events(time_limit=1)
             future.result()
