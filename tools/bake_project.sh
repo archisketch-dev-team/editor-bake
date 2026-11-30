@@ -163,8 +163,11 @@ PY
     mv "$source_file" "$PRODUCT_SOURCES"
   fi
   mv "$data_dir/space.blend" "$SCENE"
+  # Whether the render engine restored the CPU furniture snapshot (restored / missing / unusable) and how long it took.
+  grep -m1 -E 'Furniture Snapshot' "$ROOT/runs/$NAME.scene.log" | cut -c1-200 || true
 fi
 t_scene=$(( $(date +%s) - t0 ))
+echo "scene ${t_scene}s"
 
 # Blender of the pipeline settings (the bake uses the same one). The product LOD step needs it to unwrap
 # TEXCOORD_1 for catalog models that have none; it reads EB_BLENDER from the environment, not from BASE_ENV.
