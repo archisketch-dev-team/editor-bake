@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -190,8 +191,19 @@ try:
             parts = line.split('\t')
             if len(parts) >= 3:
                 timing.append({'stage': parts[0], 'seconds': float(parts[1]), 'result': parts[2]})
-    (md / 'bake_timing.json').write_text(json.dumps({'stages': timing,
-                                                     'seconds': round(sum(t['seconds'] for t in timing), 1)}, indent=1))
+    timing_report = {'stages': timing, 'seconds': round(sum(t['seconds'] for t in timing), 1)}
+    furniture_log = run / 'logs' / 'bake_furniture.log'
+    if furniture_log.is_file():
+        phases = {}
+        for line in furniture_log.read_text(errors='replace').splitlines():
+            if match := re.fullmatch(r'PHASE_END (orient_probe|alpha_bake|combined_bake|open_blend) ([0-9.]+) .*', line):
+                name, seconds = match.groups()
+                phases[name] = phases.get(name, 0) + float(seconds)
+            elif match := re.fullmatch(r'ORIENT_PROBE_TILES (\d+) of (\d+)', line):
+                timing_report['orientation_tiles'] = dict(zip(('processed', 'previous'), map(int, match.groups())))
+        timing_report['furniture_phases_seconds'] = {name: round(seconds, 2) for name, seconds in phases.items()}
+        timing_report['furniture_page_processes'] = len(list((run / 'qa').glob('bake_timing_furniture_page*.json')))
+    (md / 'bake_timing.json').write_text(json.dumps(timing_report, indent=1))
 
     viewer = f'{a.cdn}/{prefix}/index.html'
     status = {'schema': 1, 'state': 'optimized_ready', 'projectId': a.project_id, 'floorplanId': a.floorplan_id,
