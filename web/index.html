@@ -2756,6 +2756,25 @@ await (async function presentation() {
   .pv-cad-table .schedule-symbol { color:#5c4bc7; font-weight:750; }
   .pv-cad-table .schedule-count { font-weight:700; }
   .pv-cad-table .schedule-room td { padding:6px 9px 4px; background:#fbfbfd; color:#414351; font-weight:700; }
+  @media (min-width:761px) {
+    .pv-cad-schedule { bottom:80px; height:clamp(184px,24vh,232px); }
+    .pv-cad-schedule:not([open]) { height:42px; }
+    .pv-cad-schedule > summary { min-height:42px; font-size:13px; }
+    .pv-cad-schedule > summary small, .pv-cad-schedule label { font-size:12px; }
+    .pv-cad-schedule select { height:30px; }
+    .pv-cad-table { table-layout:fixed; font-size:12px; }
+    .pv-cad-table th, .pv-cad-table td { padding:6px 10px; }
+    .pv-cad-table th { font-size:11px; }
+    .pv-cad-table th:nth-child(1), .pv-cad-table td:nth-child(1) { width:7%; }
+    .pv-cad-table th:nth-child(2), .pv-cad-table td:nth-child(2) { width:28%; }
+    .pv-cad-table th:nth-child(3), .pv-cad-table td:nth-child(3) { width:34%; }
+    .pv-cad-table th:nth-child(4), .pv-cad-table td:nth-child(4) { width:9%; }
+    .pv-cad-table th:nth-child(5), .pv-cad-table td:nth-child(5) { width:22%; }
+    .pv-cad-table tr.schedule-room td { width:auto; }
+    .pv-cad-table td:nth-child(2), .pv-cad-table td:nth-child(3), .pv-cad-table td:nth-child(5) {
+      overflow:hidden; text-overflow:ellipsis;
+    }
+  }
   #pvCadHits .group-hit { fill:rgba(91,72,220,.2) !important; stroke:#5b48dc; stroke-width:16; }
   @media (max-width:760px) {
     .pv-dash .pv { --dtop:108px; }
@@ -3482,12 +3501,19 @@ await (async function presentation() {
     const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132;
     const schedule = el('pvCadFurniture'), scheduleShown = !schedule.hidden;
     const scheduleHeight = scheduleShown ? schedule.offsetHeight : 0;
-    const scheduleBottom = W0 < 760 ? 70 : 64;
+    const scheduleBottom = W0 < 760 ? 70 : 80;
     const bottom = scheduleShown ? scheduleHeight + scheduleBottom + 48 : (W0 < 760 ? 170 : 96);
     el('pvCadBar').style.bottom = scheduleShown ? `${scheduleHeight + scheduleBottom + 8}px` : '';
     const L = W0 >= 760 && rooms.length && !DASH ? 268 : 0;
     const panel = el('pvInfo');
     const R = W0 >= 1060 && panel.classList.contains('show') ? panel.offsetWidth + 24 : 0;
+    if (scheduleShown && W0 >= 760) {
+      schedule.style.left = `${L + 18}px`;
+      schedule.style.right = `${R + 18}px`;
+    } else {
+      schedule.style.left = '';
+      schedule.style.right = '';
+    }
     const W = W0 - L - R;
     const Hv = Math.max(60, H - top - bottom);
     cad.rot = (viewMenu.hidden || viewMenu.value === planLabel) && (W < Hv) !== (box[2] < box[3]) ? 90 : 0;
@@ -3846,11 +3872,12 @@ await (async function presentation() {
         tr.tabIndex = 0;
         tr.setAttribute('role', 'button');
         tr.classList.toggle('selected', cadSelection?.number === item.number);
-        tr.append(txt('td', 'schedule-symbol', item.number),
-          txt('td', '', item.row.dataset.name || '가구'),
-          txt('td', '', item.row.dataset.size || '—'),
-          txt('td', 'schedule-count', `× ${item.count}`),
-          txt('td', '', item.roomName));
+        const nameCell = txt('td', '', item.row.dataset.name || '가구');
+        const sizeCell = txt('td', '', item.row.dataset.size || '—');
+        nameCell.title = nameCell.textContent;
+        sizeCell.title = sizeCell.textContent;
+        tr.append(txt('td', 'schedule-symbol', item.number), nameCell, sizeCell,
+          txt('td', 'schedule-count', `× ${item.count}`), txt('td', '', item.roomName));
         const focus = () => {
           const target = item.targets[0];
           if (!target) return;
