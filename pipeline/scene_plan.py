@@ -676,7 +676,8 @@ if elevation_parts:
                           -(min(p[1] for p in sh['poly']) + max(p[1] for p in sh['poly']))/2)
                 if block['loops']:
                     offset = (x, -y)[axis]
-                    placements.append((sign * centre[depth], draw_id, offset, -sh['z']))
+                    placements.append((sign * centre[depth], draw_id, offset, -sh['z'],
+                                      str(sh['placement']), str(sh['num'])))
                     left = block['xmin'] + offset
                     measures.append((str(sh['num']), left, left + block['w'],
                                      sh['z'] + sh['block']['zmin'], sh['z'] + sh['block']['zmax'], sh['placement']))
@@ -1244,11 +1245,13 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
     dx, dy = left - vx, top - vy
     name_attr = (f' data-view-name="{title}" data-code="{code}" data-edit="{code}:도면 제목" '
                  f'data-box="{sx_:.1f} {sy_:.1f} {sheet_w:.1f} {sheet_h:.1f}"')
-    out.append(f'<g transform="translate({dx:.2f} {dy:.2f})" stroke-linejoin="round">'
+    out.append(f'<g data-elevation="{html.escape(title, quote=True)}" '
+               f'transform="translate({dx:.2f} {dy:.2f})" stroke-linejoin="round">'
                f'<path fill="none" stroke="#838e9e" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
                f'<path fill="none" stroke="#b1bac7" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/>')
-    for _, draw_id, x, y in placements:
-        out.append(f'<use href="#{draw_id}" xlink:href="#{draw_id}" x="{x:.1f}" y="{y:.1f}"/>')
+    for _, draw_id, x, y, placement, number in placements:
+        out.append(f'<use data-piece="{number}" data-placement="{html.escape(placement, quote=True)}" '
+                   f'href="#{draw_id}" xlink:href="#{draw_id}" x="{x:.1f}" y="{y:.1f}"/>')
     out.append('</g>')
     tags = []
     radius = unit * .53
@@ -1263,6 +1266,7 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
         tags.append((cx, cy))
         if key.isdigit():
             item_attr = (f' data-piece="{key}" data-placement="{html.escape(str(placement), quote=True)}"'
+                         f' data-elevation="{html.escape(title, quote=True)}"'
                          f' data-ext="{dx + lo:.0f} {dx + hi:.0f} {dy - peak:.0f} {dy - base:.0f}"')
             out.append(f'<circle{item_attr} cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="#e7eef8" stroke="#3e506a" stroke-width="{sw*.6:.1f}"/>')
         else:
