@@ -2734,6 +2734,29 @@ await (async function presentation() {
   .pv-dash .pv .pv-cadbar .pv-btn.primary { border-color:var(--dv); background:var(--dv); color:#fff; font-weight:700; box-shadow:0 4px 10px rgba(91,59,232,.22); }
   .pv-dash .pv .pv-cadbar .pv-btn.primary:hover { background:#482bd3; border-color:#482bd3; color:#fff; }
   .pv-dash #pvCadView { height:34px; max-width:150px; padding:0 8px; border:1px solid #e9eaf0; border-radius:9px; background:#fff; color:#555763; font-size:10px; font-weight:620; cursor:pointer; }
+  .pv-side .pv-list { padding-top:10px; scroll-padding-top:10px; }
+  .pv-cad-schedule { position:absolute; left:18px; right:18px; bottom:64px; height:176px; z-index:6; display:flex; flex-direction:column;
+    overflow:hidden; border:1px solid #e3e5ec; border-radius:12px; background:rgba(255,255,255,.97); color:#252631; box-shadow:0 6px 22px rgba(28,30,42,.12); }
+  .pv-cad-schedule[hidden] { display:none !important; }
+  .pv-cad-schedule:not([open]) { height:38px; }
+  .pv-cad-schedule > summary { min-height:38px; padding:0 12px; display:flex; align-items:center; gap:10px; cursor:pointer; list-style:none; font-size:12px; font-weight:700; }
+  .pv-cad-schedule > summary::-webkit-details-marker { display:none; }
+  .pv-cad-schedule > summary::before { content:'▸'; color:#6552d9; transition:transform .15s; }
+  .pv-cad-schedule[open] > summary::before { transform:rotate(90deg); }
+  .pv-cad-schedule > summary small { color:#777987; font-size:10px; font-weight:500; }
+  .pv-cad-schedule .pv-cad-table-tools { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 10px 6px; }
+  .pv-cad-schedule label { color:#6b6d78; font-size:10px; }
+  .pv-cad-schedule select { max-width:180px; height:27px; margin-left:6px; padding:0 24px 0 8px; border:1px solid #e1e3eb; border-radius:7px; background:#fff; color:#333541; font:inherit; }
+  .pv-cad-table-wrap { flex:1; min-height:0; overflow:auto; }
+  .pv-cad-table { width:100%; border-collapse:collapse; font-size:10px; font-variant-numeric:tabular-nums; }
+  .pv-cad-table th, .pv-cad-table td { padding:5px 9px; border-bottom:1px solid #eef0f4; text-align:left; white-space:nowrap; }
+  .pv-cad-table th { position:sticky; top:0; z-index:1; background:#f7f7fa; color:#727482; font-size:9px; font-weight:650; }
+  .pv-cad-table tr[data-schedule] { cursor:pointer; }
+  .pv-cad-table tr[data-schedule]:hover, .pv-cad-table tr[data-schedule].selected { background:#f1efff; }
+  .pv-cad-table .schedule-symbol { color:#5c4bc7; font-weight:750; }
+  .pv-cad-table .schedule-count { font-weight:700; }
+  .pv-cad-table .schedule-room td { padding:6px 9px 4px; background:#fbfbfd; color:#414351; font-weight:700; }
+  #pvCadHits .group-hit { fill:rgba(91,72,220,.2) !important; stroke:#5b48dc; stroke-width:16; }
   @media (max-width:760px) {
     .pv-dash .pv { --dtop:108px; }
     .pv-dash .pv-dcard { top:calc(12px + env(safe-area-inset-top)); left:12px; right:12px; max-width:none; min-height:44px; }
@@ -2753,6 +2776,9 @@ await (async function presentation() {
     .pv-dash #pvCadView { min-width:0; flex:1 1 0; max-width:130px; }
     .pv-dash .pv-info { bottom:calc(76px + env(safe-area-inset-bottom)); }
     .pv-dash .pv-hint { bottom:calc(76px + env(safe-area-inset-bottom)) !important; }
+    .pv-cad-schedule { left:8px; right:8px; bottom:calc(14px + 46px + 10px + env(safe-area-inset-bottom)); height:132px; border-radius:10px; }
+    .pv-cad-schedule:not([open]) { height:38px; }
+    .pv-cad-table th, .pv-cad-table td { padding:5px 7px; }
   }
 `;
   document.head.appendChild(css2);
@@ -2868,6 +2894,14 @@ await (async function presentation() {
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
       <button class="pv-btn" id="pvCadDetails" aria-expanded="false" aria-controls="pvInfo" hidden>도면 정보</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
+    <details class="pv-cad-schedule" id="pvCadFurniture" open hidden>
+      <summary>가구 일람표 <small id="pvCadFurnitureCount"></small></summary>
+      <div class="pv-cad-table-tools"><label>공간 <select id="pvCadRoom"><option value="">전체 공간</option></select></label></div>
+      <div class="pv-cad-table-wrap"><table class="pv-cad-table">
+        <thead><tr><th>기호</th><th>품목 · 모델</th><th>규격</th><th>수량</th><th>배치 공간</th></tr></thead>
+        <tbody id="pvCadFurnitureRows"></tbody>
+      </table></div>
+    </details>
     <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
     <div class="pv-dcard" id="pvDCard"><span class="pv-dci">${ds('plan')}</span><span class="pv-dcc"><b id="pvDName">Untitled</b><span class="s" id="pvDSub">도면</span></span></div>
     <div class="pv-stools pv-dbar" id="pvDBar"></div>
@@ -3066,13 +3100,13 @@ await (async function presentation() {
     const mn = V(r.main.min), mx = V(r.main.max), c = mn.clone().add(mx).multiplyScalar(.5);
     const rmn = V(r.min), rmx = V(r.max);
     const size = mx.clone().sub(mn);
-    if (Math.max(size.x, size.z) > 4) return cornerPose(r);   // stair seating, office benches: frame the room
     const eyeY = Math.min(1.45, (r.height || 2.6) - 0.6);
     // far enough that the furniture fits the screen width too (portrait phones see a narrow slice)
     const halfW = lensHalfW();
-    const fitW = (Math.max(size.x, size.z) / 2 + 0.3) / Math.tan(halfW);
     const half = Math.hypot(size.x, size.z) / 2;
-    const want = THREE.MathUtils.clamp(Math.max(Math.max(size.x, size.z) * 1.3 + 1.4, fitW), 2.0, camera.aspect < 1 ? 7.5 : 5.5);
+    const fitW = (half + 0.3) / Math.tan(halfW);
+    const fitH = (size.y / 2 + 0.3) / Math.tan(THREE.MathUtils.degToRad(roomFov()) / 2);
+    const want = Math.max(2.0, Math.max(size.x, size.z) * 1.3 + 1.4, fitW, fitH);
     let best = null;
     const front = r.main.front ? new THREE.Vector3().fromArray(r.main.front).normalize() : null;
     for (let k = 0; k < 16; k++) {
@@ -3433,6 +3467,7 @@ await (async function presentation() {
     cad.fit(active);
   };
   let selectNumber = () => {};
+  const cadBadgePieces = new WeakMap();
   const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
   cad.fit = r => {
     if (!cad.vb || !cadImg.naturalWidth) return;
@@ -3444,13 +3479,18 @@ await (async function presentation() {
     const [x, y, w, h] = viewBox;
     const inset = [(y - vy) / vh, (vx + vw - x - w) / vw, (vy + vh - y - h) / vh, (x - vx) / vw];
     sheet.style.clipPath = viewBox === cad.vb ? '' : 'inset(' + inset.map(n => Math.max(0, n) * 100 + '%').join(' ') + ')';
-    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132, bottom = W0 < 760 ? 170 : 96;   // clear of the bars
+    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132;
+    const schedule = el('pvCadFurniture'), scheduleShown = !schedule.hidden;
+    const scheduleHeight = scheduleShown ? schedule.offsetHeight : 0;
+    const scheduleBottom = W0 < 760 ? 70 : 64;
+    const bottom = scheduleShown ? scheduleHeight + scheduleBottom + 48 : (W0 < 760 ? 170 : 96);
+    el('pvCadBar').style.bottom = scheduleShown ? `${scheduleHeight + scheduleBottom + 8}px` : '';
     const L = W0 >= 760 && rooms.length && !DASH ? 268 : 0;
     const panel = el('pvInfo');
     const R = W0 >= 1060 && panel.classList.contains('show') ? panel.offsetWidth + 24 : 0;
     const W = W0 - L - R;
     const Hv = Math.max(60, H - top - bottom);
-    cad.rot = viewMenu.hidden && (W < Hv) !== (vw < vh) ? 90 : 0;
+    cad.rot = (viewMenu.hidden || viewMenu.value === planLabel) && (W < Hv) !== (box[2] < box[3]) ? 90 : 0;
     const [bw, bh] = cad.rot ? [box[3], box[2]] : [box[2], box[3]];                    // on screen
     const k = Math.min(W / (bw * 1.1), Hv / (bh * 1.1));                               // screen px per mm
     cad.s = k * vw / cadImg.naturalWidth;                                              // image px -> screen px
@@ -3513,20 +3553,20 @@ await (async function presentation() {
       } catch (error) { console.warn('CAD 정보 읽기 실패', error); }
       cadDetails.hidden = !cadData;
       dashSync();
-      if (cad.on) renderInfo();
+      if (cad.on) { renderCadFurniture(); renderInfo(); }
     }
     cad.mmPerMeter = Number(doc.documentElement.getAttribute('data-mm-per-meter')) || 1000;
     cad.unit = Number(doc.documentElement.getAttribute('data-unit')) || cad.vb[3] / 100;
     cad.sw = Number(doc.documentElement.getAttribute('data-sw')) || cad.unit * .08;
     const planBox = doc.documentElement.getAttribute('data-plan-box');
-    if (planBox && doc.querySelector('[data-view-name]')) {
+    if (planBox) {
       viewBoxes.set(planLabel, planBox.split(' ').map(Number));
       for (const item of doc.querySelectorAll('[data-view-name]'))
         viewBoxes.set(item.dataset.viewName, item.dataset.box.split(' ').map(Number));
       viewBoxes.set('전체 도면', cad.vb);
       for (const label of viewBoxes.keys()) viewMenu.add(new Option(label, label));
       viewMenu.hidden = false;
-      viewMenu.onchange = () => { clearSel(); cad.fit(null); dashSync(); };
+      viewMenu.onchange = () => { clearSel(); renderCadFurniture(); cad.fit(null); dashSync(); };
       el('pvCadFit').lastChild.textContent = '맞춤';
     }
     hits.setAttribute('viewBox', cad.vb.join(' '));
@@ -3544,14 +3584,16 @@ await (async function presentation() {
       if (badge.getAttribute('aria-pressed') === 'true') return clearSel();      // tapping the same number again lets go
       resetSelection();
       drawDims(badge);
-      const match = placement && pieces.find(piece => String(piece.p.id) === placement);
+      const match = cadBadgePieces.get(badge) || (placement && pieces.find(piece => String(piece.p.placement || '') === placement))
+        || (placement && pieces.find(piece => String(piece.p.id) === placement));
       const sameName = placement ? [] : pieces.filter(piece => piece.p.name === row.dataset.name);
       cadSelection = { number, name: row.dataset.name, count: row.dataset.count, size: row.dataset.size };
       const box = row.querySelector('rect');
       for (const attr of ['x', 'y', 'width', 'height']) highlight.setAttribute(attr, box.getAttribute(attr));
       badge.setAttribute('aria-pressed', 'true');
+      hits.querySelectorAll('circle[data-number]').forEach(hit => hit.classList.toggle('group-hit', hit.dataset.number === number));
       const piece = match || (sameName.length === 1 && sameName[0]);
-      if (piece) selectPiece(piece, false, true);
+      if (piece) { selectPiece(piece, false, true); cad.fit(piece.p); }
       else refreshUi();
     };
     for (const src of doc.querySelectorAll('circle[data-piece]')) {
@@ -3590,7 +3632,7 @@ await (async function presentation() {
     applyCadEdits();
   }).catch(noPlan);
   // Every <text> that scene_plan.py did not tag itself still becomes editable: key = sheet : group : number.
-  const TEXT_GROUP = { 'opening-tags':'문·창 번호', 'furniture-labels':'가구 번호·이름', 'furniture-list':'가구 목록',
+  const TEXT_GROUP = { 'opening-tags':'문·창 번호', 'furniture-labels':'가구 번호·이름', 'furniture-list':'가구 일람표',
                        'opening-schedule':'일람표', legend:'범례', labels:'공간 글자' };
   function tagTexts(doc) {
     const sheets = [['P', (doc.documentElement.getAttribute('data-plan-box') || '').split(' ').map(Number)]];
@@ -3735,6 +3777,94 @@ await (async function presentation() {
     const m = s.p.size_mm || [(s.p.max[0] - s.p.min[0]) * 1000, (s.p.max[2] - s.p.min[2]) * 1000, (s.p.max[1] - s.p.min[1]) * 1000];
     return `${fmt(m[0])} × ${fmt(m[1])} × ${fmt(m[2])} mm`;
   };
+  function renderCadFurniture() {
+    const panel = el('pvCadFurniture');
+    const onPlan = cad.on && cadDocument && (viewMenu.hidden || viewMenu.value === planLabel);
+    panel.hidden = !onPlan;
+    if (!onPlan) return;
+    if (!panel.dataset.bound) {
+      panel.addEventListener('toggle', () => { if (cad.on) cad.fit(null); });
+      panel.dataset.bound = 'true';
+    }
+    const filter = el('pvCadRoom'), body = el('pvCadFurnitureRows');
+    const selectedRoom = filter.value;
+    const pieceByPlacement = new Map(pieces.filter(s => s.p.placement).map(s => [String(s.p.placement), s]));
+    const pieceById = new Map();
+    for (const s of pieces) if (s.p.id) {
+      const key = String(s.p.id);
+      if (!pieceById.has(key)) pieceById.set(key, []);
+      pieceById.get(key).push(s);
+    }
+    const used = new Set(), grouped = new Map();
+    for (const row of cadDocument.querySelectorAll('[data-row]')) {
+      const number = row.dataset.row;
+      const badges = [...cadDocument.querySelectorAll('circle[data-piece]')].filter(b => b.dataset.piece === number);
+      const members = [];
+      for (const badge of badges) {
+        const placement = badge.dataset.placement || '';
+        let piece = pieceByPlacement.get(placement);
+        if (!piece && placement) piece = (pieceById.get(placement) || []).find(s => !used.has(s.key));
+        if (piece) { members.push({ badge, piece }); used.add(piece.key); cadBadgePieces.set(badge, piece); }
+      }
+      const roomGroups = new Map();
+      for (const member of members) {
+        const roomName = member.piece.room?.name || row.dataset.room || '미분류';
+        if (!roomGroups.has(roomName)) roomGroups.set(roomName, []);
+        roomGroups.get(roomName).push(member);
+      }
+      if (!roomGroups.size) roomGroups.set(row.dataset.room || '미분류', []);
+      for (const [roomName, targets] of roomGroups) {
+        grouped.set(`${roomName}\u0000${number}`, {
+          number, row, roomName, targets, count: targets.length || Number(row.dataset.count) || 1,
+        });
+      }
+    }
+    const roomNames = [...new Set([...rooms.map(r => r.name), ...[...grouped.values()].map(g => g.roomName)])];
+    filter.replaceChildren(new Option('전체 공간', ''));
+    for (const name of roomNames) filter.add(new Option(name, name));
+    if (roomNames.includes(selectedRoom)) filter.value = selectedRoom;
+    filter.onchange = renderCadFurniture;
+    const visibleGroups = [...grouped.values()].filter(g => !filter.value || g.roomName === filter.value);
+    const byRoom = new Map();
+    for (const item of visibleGroups) {
+      if (!byRoom.has(item.roomName)) byRoom.set(item.roomName, []);
+      byRoom.get(item.roomName).push(item);
+    }
+    body.replaceChildren();
+    const roomOrder = new Map(roomNames.map((name, i) => [name, i]));
+    const orderedRooms = [...byRoom].sort(([a], [b]) => roomOrder.get(a) - roomOrder.get(b));
+    for (const [roomName, items] of orderedRooms) {
+      items.sort((a, b) => Number(a.number) - Number(b.number));
+      const heading = h('tr', 'schedule-room');
+      const title = txt('td', '', `${roomName} · ${items.reduce((n, item) => n + item.count, 0)}개`);
+      title.colSpan = 5;
+      heading.append(title);
+      body.append(heading);
+      for (const item of items) {
+        const tr = h('tr');
+        tr.dataset.schedule = item.number;
+        tr.tabIndex = 0;
+        tr.setAttribute('role', 'button');
+        tr.classList.toggle('selected', cadSelection?.number === item.number);
+        tr.append(txt('td', 'schedule-symbol', item.number),
+          txt('td', '', item.row.dataset.name || '가구'),
+          txt('td', '', item.row.dataset.size || '—'),
+          txt('td', 'schedule-count', `× ${item.count}`),
+          txt('td', '', item.roomName));
+        const focus = () => {
+          const target = item.targets[0];
+          if (!target) return;
+          if (cadSelection?.number !== item.number) selectNumber(target.badge);
+          else cad.fit(target.piece.p);
+        };
+        tr.onclick = focus;
+        tr.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focus(); } };
+        body.append(tr);
+      }
+    }
+    const total = [...grouped.values()].reduce((n, item) => n + item.count, 0);
+    el('pvCadFurnitureCount').textContent = `${grouped.size}종 · ${total}개`;
+  }
   const h = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
   const txt = (tag, cls, text) => { const n = h(tag, cls); n.textContent = text; return n; };
   const side = el('pvSide'), isPhone = () => matchMedia('(max-width:760px)').matches;
@@ -3797,6 +3927,7 @@ await (async function presentation() {
         if (selected && selected.room === r) sub.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
       }
     }
+    if (!active) list.scrollTop = 0;
   }
   function renderCadInfo(body) {
     const elevation = cadData.elevations?.[viewMenu.value];
@@ -4010,7 +4141,7 @@ await (async function presentation() {
   if (isPhone() && !DASH) el('pvAllBtn').setAttribute('aria-label', '전체 화면으로 보기');
   el('pvCap').onclick = () => { if (isPhone() && rooms.length) openDrawer(); };
   el('pvCap').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el('pvCap').click(); } };
-  function refreshUi() { renderSide(); renderInfo(); renderCrumb(); placeLabels(); }
+  function refreshUi() { renderSide(); renderCadFurniture(); renderInfo(); renderCrumb(); placeLabels(); }
   // switches: 공간 레이어 (room names on the picture), 가구 선택 (click a piece to select)
   const setSw = (id, on) => { for (const k of [id, id + 'M']) el(k)?.setAttribute('aria-checked', on ? 'true' : 'false'); };
   const setLayer = on => { layerOn = on; setSw('pvSwLayer', on); el('pvLayerBtn').setAttribute('aria-pressed', on); el('pvLayerBtn').classList.toggle('on', on); placeLabels(); requestRender(); };
@@ -4028,6 +4159,7 @@ await (async function presentation() {
     selected = null;
     cadSelection = null;
     hits.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+    hits.querySelectorAll('.group-hit').forEach(hit => hit.classList.remove('group-hit'));
     hits.querySelector('rect')?.removeAttribute('width');
     dimLayer?.replaceChildren();
   }

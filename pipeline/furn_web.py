@@ -460,10 +460,15 @@ def high_material(mat):
         di, rome, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'ROME', 'NM', 'AP', 'EM', 'Emission Strength'))
         rough_s = metal_s = rome
         rough_ch, metal_ch = 1, 2
-    elif sh.type == 'GROUP' and sh.node_tree and sh.node_tree.name.split('.')[0] == 'Render_structure':
-        # render engine floor / wall / ceiling finishes (wallpaper, flooring, paint): separate DI / ME / RO / NM maps
+    elif sh.type == 'GROUP' and sh.node_tree and sh.node_tree.name.split('.')[0] in ('Render_structure', 'Render'):
+        # The engine uses Render for patterned surfaces and Render_structure for base surfaces.
         di, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'NM', 'AP', 'EM', 'Emission Strength'))
         rough_s, metal_s, rough_ch, metal_ch, rome = sh.inputs['RO'], sh.inputs['ME'], 0, 0, None
+    elif sh.type == 'GROUP' and sh.node_tree and sh.node_tree.name.split('.')[0] == 'Texture_Shader':
+        # Imported finishes supply DI without a separate normal image input.
+        di = sh.inputs['DI']
+        nm, ap, em, es = Const((0.0, 0.0, 0.0)), Const(1.0), Const((0.0, 0.0, 0.0, 1.0)), Const(0.0)
+        rough_s, metal_s, rough_ch, metal_ch, rome = Const(.5), Const(0.0), 0, 0, None
     elif sh.type == 'GROUP' and sh.node_tree and any(k in sh.inputs for k in GROUP_COLOUR):
         # product shader groups other than GLTF_NODE ('Fabric Group': Diffuse, Glossiness, Normal, Falloff
         # on the Mcalister cushions, 2026-11-26): colour and normal only, the rest stays at plain fabric values
