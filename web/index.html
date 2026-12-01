@@ -4112,7 +4112,7 @@ await (async function presentation() {
     el('pvCadFurnitureCount').textContent = cadScheduleData.length + '종 · ' + total + ' EA';
     if (cadSelection) requestAnimationFrame(() => {
       [...body.querySelectorAll('[data-schedule]')].find(row => row.dataset.schedule === cadSelection.scheduleKey)
-        ?.scrollIntoView({ block:'nearest', inline:'nearest' });
+        ?.scrollIntoView({ block:'start', inline:'nearest' });
     });
   }
   const escapeExportText = value => String(value ?? '').replace(/[<>&"]/g, character =>
