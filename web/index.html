@@ -2800,6 +2800,70 @@ await (async function presentation() {
     .pv-cad-table th, .pv-cad-table td { padding:5px 7px; }
   }
 `;
+  css2.textContent += `
+  /* CAD schedule lives in the inspector so the drawing keeps its own space. */
+  .pv.pv-cad-mode .pv-info { top:calc(var(--top) + 12px); right:12px; bottom:12px; width:360px; max-height:none;
+    display:none; flex-direction:column; gap:8px; overflow:hidden; padding:12px; z-index:7; }
+  .pv.pv-cad-mode .pv-info.show { display:flex; }
+  .pv.pv-cad-mode .pv-info .pv-ih { flex:none; margin:0; }
+  .pv.pv-cad-mode .pv-info.pv-info-cad .pv-note { display:none; }
+  .pv.pv-cad-mode .pv-info .pv-cad-schedule { position:relative; inset:auto; z-index:auto; width:100%; height:auto; min-height:0;
+    flex:1; display:flex; flex-direction:column; overflow:hidden; border:0; border-radius:10px; box-shadow:none; background:#faf9fc; }
+  .pv.pv-cad-mode .pv-info .pv-cad-schedule[hidden] { display:none !important; }
+  .pv.pv-cad-mode .pv-info .pv-cad-schedule:not([open]) { flex:none; height:auto; min-height:40px; }
+  .pv-cad-docinfo { display:none; }
+  .pv-info-cad .pv-cad-docinfo { display:block; flex:none; max-height:42%; overflow:auto; border-top:1px solid var(--line); }
+  .pv-info-cad .pv-cad-docinfo > summary { padding:8px 4px; cursor:pointer; font-size:12px; font-weight:650; }
+  .pv-info-cad .pv-cad-docinfo[open] { flex:1; min-height:0; max-height:none; }
+  .pv.pv-cad-mode .pv-info .pv-cad-schedule > summary { flex:none; min-height:42px; padding:0 10px; font-size:14px; }
+  .pv.pv-cad-mode .pv-info .pv-cad-table-tools { flex:none; flex-wrap:wrap; justify-content:flex-start; padding:4px 10px 8px; gap:8px; }
+  .pv.pv-cad-mode .pv-info .pv-cad-table-tools label { display:flex; align-items:center; gap:6px; font-size:12px; }
+  .pv.pv-cad-mode .pv-info .pv-cad-table-tools select { max-width:150px; margin:0; font-size:12px; }
+  .pv-cad-export { display:flex; gap:6px; margin-left:auto; }
+  .pv-cad-export .pv-btn { height:30px; padding:0 9px; font-size:12px; }
+  .pv-cad-table-wrap { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
+  .pv-cad-table { table-layout:fixed; width:100%; font-size:12px; }
+  .pv-cad-table th, .pv-cad-table td { padding:8px 7px; white-space:normal; line-height:1.45; overflow-wrap:anywhere; }
+  .pv-cad-table th:nth-child(1), .pv-cad-table td:nth-child(1) { width:38px; }
+  .pv-cad-table th:nth-child(2), .pv-cad-table td:nth-child(2) { width:auto; }
+  .pv-cad-table th:nth-child(3), .pv-cad-table td:nth-child(3) { width:78px; text-align:right; }
+  .pv-cad-table tr[data-schedule] { cursor:pointer; }
+  .pv-cad-table tr[data-schedule]:hover, .pv-cad-table tr[data-schedule].selected { background:#efedff; }
+  .pv-cad-table tr.schedule-detail > td { padding:0 8px 10px 46px; background:#f7f6fb; }
+  .schedule-item-name { display:block; font-weight:650; }
+  .schedule-item-meta { display:block; margin-top:3px; color:var(--sub); font-size:11px; font-weight:400; }
+  .schedule-count { white-space:nowrap; color:var(--brand); font-weight:700; }
+  .schedule-detail-content { display:grid; gap:8px; padding:8px 0 2px; }
+  .schedule-detail-stats { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; margin:0; }
+  .schedule-detail-stats div { min-width:0; }
+  .schedule-detail-stats dt { color:var(--sub); font-size:11px; }
+  .schedule-detail-stats dd { margin:2px 0 0; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
+  .schedule-view-title { margin:2px 0 0; font-size:11px; font-weight:650; color:var(--sub); }
+  .schedule-view-list { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .schedule-view { min-width:0; padding:8px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  .schedule-view b, .schedule-view span { display:block; }
+  .schedule-view b { font-size:11px; }
+  .schedule-view span { margin-top:3px; font-size:11px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  #pvCadHits polygon[data-number] { pointer-events:all; cursor:pointer; fill:transparent; stroke:transparent; vector-effect:non-scaling-stroke; }
+  #pvCadHits polygon[data-number].group-hit { stroke:#3030dc; stroke-width:1.5px; fill:#3030dc12; }
+  @media (min-width:761px) and (max-width:1300px) {
+    .pv.pv-cad-mode .pv-side { width:clamp(192px,21vw,252px); }
+    .pv.pv-cad-mode .pv-info { width:min(340px,34vw); right:8px; top:calc(var(--top) + 8px); bottom:8px; }
+  }
+  @media (min-width:761px) and (max-width:960px) {
+    .pv.pv-cad-mode .pv-side { transform:translateX(-110%); }
+    .pv.pv-cad-mode .pv-side.open { transform:none; }
+    .pv.pv-cad-mode .pv-info { width:min(300px,34vw); }
+  }
+  @media (max-width:760px) {
+    .pv.pv-cad-mode .pv-info { left:8px; right:8px; top:auto; bottom:calc(8px + env(safe-area-inset-bottom)); width:auto;
+      height:min(46dvh,calc(100% - var(--top) - 160px)); max-height:none; padding:8px 12px calc(10px + env(safe-area-inset-bottom)); border-radius:18px; }
+    .pv.pv-cad-mode .pv-info .pv-ih h2 { font-size:13px; }
+    .pv.pv-cad-mode .pv-info .pv-cad-schedule > summary { min-height:36px; }
+    .pv-cad-export { margin-left:0; }
+    .pv-cad-export .pv-btn { height:32px; }
+  }
+  `;
   document.head.appendChild(css2);
   document.documentElement.classList.toggle('pv-dash', qs.get('mode') === 'dashboard');
   const icon = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
@@ -2911,16 +2975,8 @@ await (async function presentation() {
     <div class="pv-card pv-cadbar hide" id="pvCadBar">
       <select id="pvCadView" aria-label="도면 방향" hidden></select>
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
-      <button class="pv-btn" id="pvCadDetails" aria-expanded="false" aria-controls="pvInfo" hidden>도면 정보</button>
+      <button class="pv-btn" id="pvCadDetails" aria-expanded="false" aria-controls="pvInfo" hidden>가구 목록</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
-    <details class="pv-cad-schedule" id="pvCadFurniture" open hidden>
-      <summary>가구 일람표 <small id="pvCadFurnitureCount"></small></summary>
-      <div class="pv-cad-table-tools"><label>공간 <select id="pvCadRoom"><option value="">전체 공간</option></select></label></div>
-      <div class="pv-cad-table-wrap"><table class="pv-cad-table">
-        <thead><tr><th>기호</th><th>품목 · 모델</th><th>규격</th><th>수량</th><th>배치 공간</th></tr></thead>
-        <tbody id="pvCadFurnitureRows"></tbody>
-      </table></div>
-    </details>
     <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
     <div class="pv-dcard" id="pvDCard"><span class="pv-dci">${ds('plan')}</span><span class="pv-dcc"><b id="pvDName">Untitled</b><span class="s" id="pvDSub">도면</span></span></div>
     <div class="pv-stools pv-dbar" id="pvDBar"></div>
@@ -2930,9 +2986,23 @@ await (async function presentation() {
     <aside class="pv-card pv-info" id="pvInfo" aria-label="선택한 가구">
       <div class="pv-handle"></div>
       <div class="pv-ih"><h2 id="pvInfoTitle">선택한 가구</h2><button class="pv-btn" id="pvDesel">선택 해제</button></div>
+      <details class="pv-cad-schedule" id="pvCadFurniture" open hidden>
+        <summary>가구 일람표 <small id="pvCadFurnitureCount"></small></summary>
+        <div class="pv-cad-table-tools">
+          <label>공간 <select id="pvCadRoom"><option value="">전체 공간</option></select></label>
+          <div class="pv-cad-export"><button class="pv-btn" id="pvCadPdf">PDF 저장</button><button class="pv-btn" id="pvCadXlsx">XLSX 저장</button></div>
+        </div>
+        <div class="pv-cad-table-wrap"><table class="pv-cad-table">
+          <thead><tr><th>기호</th><th>품목 · 규격 · 공간</th><th>수량</th></tr></thead>
+          <tbody id="pvCadFurnitureRows"></tbody>
+        </table></div>
+      </details>
       <h3 id="pvPName"></h3><div class="pv-psub" id="pvPSub"></div>
       <dl class="pv-dl" id="pvPDl"></dl>
-      <div id="pvCadInfoBody" hidden></div>
+      <details class="pv-cad-docinfo" id="pvCadInfoDisclosure">
+        <summary>도면 정보</summary>
+        <div id="pvCadInfoBody" hidden></div>
+      </details>
       <p class="pv-note">가구와 그림자는 고정되어 있어요. 선택하면 확대해서 정보만 보여줘요.</p>
     </aside>
     <div class="pv-fixed">${'<i></i>'}고정된 3D 모델</div>
@@ -3398,7 +3468,10 @@ await (async function presentation() {
   const cadDetails = el('pvCadDetails');
   const cadFile = 'plan.svg', cadEditKey = 'scene-bake:cad:' + new URL(cadFile, location.href).pathname;
   let cadData = null, cadDocument = null, cadImageUrl = null, dimLayer = null;
-  let cadInfoOpen = innerWidth >= 1060;
+  let cadInfoOpen = false, cadPanelOpen = innerWidth > 760;
+  let cadScheduleData = [];
+  const cadScheduleByNumber = new Map(), cadScheduleByPlacement = new Map();
+  const cadHitByNumber = new Map(), cadHitByPlacement = new Map();
   let cadEdits = {};
   const cadFields = new Map();
   const cadLogoKey = cadEditKey + ':logo';
@@ -3476,15 +3549,19 @@ await (async function presentation() {
   }
   const svgNode = name => document.createElementNS(SVGNS, name);
   cadDetails.onclick = () => {
-    if (selected || cadSelection) {
-      cadInfoOpen = true;
-      clearSel();
-    } else {
-      cadInfoOpen = !cadInfoOpen;
-      renderInfo();
+    cadPanelOpen = !cadPanelOpen;
+    if (cad.on && !viewMenu.hidden && viewMenu.value !== planLabel) {
+      cadInfoOpen = cadPanelOpen;
+      el('pvCadInfoDisclosure').open = cadInfoOpen;
     }
+    renderInfo();
     cad.fit(active);
   };
+  el('pvCadInfoDisclosure').addEventListener('toggle', () => {
+    cadInfoOpen = el('pvCadInfoDisclosure').open;
+    if (cadInfoOpen) cadPanelOpen = true;
+    renderInfo(); cad.fit(active);
+  });
   let selectNumber = () => {};
   const cadBadgePieces = new WeakMap();
   const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
@@ -3498,22 +3575,13 @@ await (async function presentation() {
     const [x, y, w, h] = viewBox;
     const inset = [(y - vy) / vh, (vx + vw - x - w) / vw, (vy + vh - y - h) / vh, (x - vx) / vw];
     sheet.style.clipPath = viewBox === cad.vb ? '' : 'inset(' + inset.map(n => Math.max(0, n) * 100 + '%').join(' ') + ')';
-    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 760 ? 136 : 132;
-    const schedule = el('pvCadFurniture'), scheduleShown = !schedule.hidden;
-    const scheduleHeight = scheduleShown ? schedule.offsetHeight : 0;
-    const scheduleBottom = W0 < 760 ? 70 : 80;
-    const bottom = scheduleShown ? scheduleHeight + scheduleBottom + 48 : (W0 < 760 ? 170 : 96);
-    el('pvCadBar').style.bottom = scheduleShown ? `${scheduleHeight + scheduleBottom + 8}px` : '';
-    const L = W0 >= 760 && rooms.length && !DASH ? 268 : 0;
+    const W0 = cadBox.clientWidth, H = cadBox.clientHeight, top = W0 < 761 ? 136 : 132;
     const panel = el('pvInfo');
-    const R = W0 >= 1060 && panel.classList.contains('show') ? panel.offsetWidth + 24 : 0;
-    if (scheduleShown && W0 >= 760) {
-      schedule.style.left = `${L + 18}px`;
-      schedule.style.right = `${R + 18}px`;
-    } else {
-      schedule.style.left = '';
-      schedule.style.right = '';
-    }
+    const sidePanel = el('pvSide');
+    const sideHidden = W0 < 761 || (W0 <= 960 && !sidePanel.classList.contains('open'));
+    const L = !sideHidden && rooms.length && !DASH ? sidePanel.getBoundingClientRect().width + 16 : 0;
+    const R = W0 >= 761 && panel.classList.contains('show') ? panel.getBoundingClientRect().width + 24 : 0;
+    const bottom = W0 < 761 ? (panel.classList.contains('show') ? panel.offsetHeight + 120 : 170) : 96;
     const W = W0 - L - R;
     const Hv = Math.max(60, H - top - bottom);
     cad.rot = (viewMenu.hidden || viewMenu.value === planLabel) && (W < Hv) !== (box[2] < box[3]) ? 90 : 0;
@@ -3533,6 +3601,8 @@ await (async function presentation() {
     if (toCad !== cad.on) {
       resetSelection();
       cad.on = toCad;
+      root.classList.toggle('pv-cad-mode', toCad);
+      cadPanelOpen = toCad && !isPhone();
       refreshUi();
       cadBox.classList.toggle('show', toCad); el('pvCadBar').classList.toggle('hide', !toCad);
       el('pvLayerBtn').style.visibility = toCad ? 'hidden' : '';
@@ -3607,29 +3677,53 @@ await (async function presentation() {
       const { number, placement } = badge.dataset;
       const row = rows.get(number);
       if (!row) return;
+      const scheduleKey = cadScheduleByPlacement.get(placement) || cadScheduleByNumber.get(number) || number;
       if (badge.getAttribute('aria-pressed') === 'true') return clearSel();      // tapping the same number again lets go
       resetSelection();
       drawDims(badge);
       const match = cadBadgePieces.get(badge) || (placement && pieces.find(piece => String(piece.p.placement || '') === placement))
         || (placement && pieces.find(piece => String(piece.p.id) === placement));
       const sameName = placement ? [] : pieces.filter(piece => piece.p.name === row.dataset.name);
-      cadSelection = { number, name: row.dataset.name, count: row.dataset.count, size: row.dataset.size };
+      const roomName = match?.room?.name || row.dataset.room || '미분류';
+      const filter = el('pvCadRoom');
+      if (filter.value && filter.value !== roomName) filter.value = roomName;
+      const item = cadScheduleData.find(entry => entry.key === scheduleKey);
+      const count = filter.value ? item?.roomCounts?.[filter.value] : item?.quantity;
+      cadSelection = { number, name: row.dataset.name, count: count || Number(row.dataset.count) || 1,
+        size: row.dataset.size, room: roomName, scheduleKey, placement };
+      cadPanelOpen = true;
       const box = row.querySelector('rect');
       for (const attr of ['x', 'y', 'width', 'height']) highlight.setAttribute(attr, box.getAttribute(attr));
       badge.setAttribute('aria-pressed', 'true');
-      hits.querySelectorAll('circle[data-number]').forEach(hit => hit.classList.toggle('group-hit', hit.dataset.number === number));
+      hits.querySelectorAll('[data-number]').forEach(hit => {
+        const key = cadScheduleByPlacement.get(hit.dataset.placement) || cadScheduleByNumber.get(hit.dataset.number) || hit.dataset.number;
+        hit.classList.toggle('group-hit', key === scheduleKey);
+      });
       const piece = match || (sameName.length === 1 && sameName[0]);
       if (piece) { selectPiece(piece, false, true); cad.fit(piece.p); }
       else refreshUi();
     };
+    cadHitByNumber.clear(); cadHitByPlacement.clear();
     for (const src of doc.querySelectorAll('circle[data-piece]')) {
       const number = src.dataset.piece, row = rows.get(number);
       if (!row) continue;
+      const placement = src.dataset.placement || '';
+      if (src.dataset.obb) {
+        const body = svgNode('polygon');
+        body.setAttribute('points', src.dataset.obb);
+        body.dataset.number = number; body.dataset.placement = placement;
+        body.setAttribute('tabindex', '0'); body.setAttribute('role', 'button');
+        body.setAttribute('aria-label', number + '번 ' + row.dataset.name + ' 가구 본체');
+        body.onkeydown = e => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNumber(body); }
+        };
+        hits.append(body);
+      }
       const badge = svgNode('circle');
       for (const attr of ['cx','cy','r']) badge.setAttribute(attr, src.getAttribute(attr));
       badge.dataset.number = number;
       badge.setAttribute('fill','transparent');
-      badge.dataset.placement = src.dataset.placement || '';
+      badge.dataset.placement = placement;
       badge.setAttribute('aria-pressed', 'false');
       badge.setAttribute('tabindex','0');
       badge.setAttribute('role','button');
@@ -3638,6 +3732,8 @@ await (async function presentation() {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNumber(badge); }
       };
       hits.append(badge);
+      if (!cadHitByNumber.has(number)) cadHitByNumber.set(number, badge);
+      if (placement) cadHitByPlacement.set(placement, badge);
       for (const attr of ['obb', 'ext', 'dim']) if (src.dataset[attr]) badge.dataset[attr] = src.dataset[attr];
     }
     hits.append(dimLayer);
@@ -3720,6 +3816,8 @@ await (async function presentation() {
   function editField(key) {
     cadFocus = key;
     cadInfoOpen = true;
+    cadPanelOpen = true;
+    el('pvCadInfoDisclosure').open = true;
     resetSelection();
     refreshUi();
   }
@@ -3822,35 +3920,53 @@ await (async function presentation() {
       pieceById.get(key).push(s);
     }
     const used = new Set(), grouped = new Map();
+    cadScheduleByNumber.clear(); cadScheduleByPlacement.clear();
     for (const row of cadDocument.querySelectorAll('[data-row]')) {
       const number = row.dataset.row;
       const badges = [...cadDocument.querySelectorAll('circle[data-piece]')].filter(b => b.dataset.piece === number);
-      const members = [];
-      for (const badge of badges) {
+      const members = badges.map(badge => {
         const placement = badge.dataset.placement || '';
         let piece = pieceByPlacement.get(placement);
         if (!piece && placement) piece = (pieceById.get(placement) || []).find(s => !used.has(s.key));
-        if (piece) { members.push({ badge, piece }); used.add(piece.key); cadBadgePieces.set(badge, piece); }
+        if (piece) { used.add(piece.key); cadBadgePieces.set(badge, piece); }
+        return { badge, piece, room:piece?.room?.name || row.dataset.room || '미분류' };
+      });
+      const ids = new Set(members.map(member => member.piece?.p.id).filter(Boolean).map(String));
+      const materials = [...new Set(members.flatMap(member => member.piece?.p.materials || []))].sort().join('|');
+      const modelId = row.dataset.spec || (ids.size === 1 ? [...ids][0] : '');
+      const key = modelId ? `model:${modelId}|${row.dataset.name || ''}|${row.dataset.size || ''}|${materials}` : `row:${number}`;
+      let item = grouped.get(key);
+      if (!item) {
+        item = { key, number, row, roomName:'', targets:[], count:0, roomCounts:{}, numbers:new Set(),
+          name:row.dataset.name || '가구', size:row.dataset.size || '—' };
+        grouped.set(key, item);
       }
-      const roomGroups = new Map();
-      for (const member of members) {
-        const roomName = member.piece.room?.name || row.dataset.room || '미분류';
-        if (!roomGroups.has(roomName)) roomGroups.set(roomName, []);
-        roomGroups.get(roomName).push(member);
-      }
-      if (!roomGroups.size) roomGroups.set(row.dataset.room || '미분류', []);
-      for (const [roomName, targets] of roomGroups) {
-        grouped.set(`${roomName}\u0000${number}`, {
-          number, row, roomName, targets, count: targets.length || Number(row.dataset.count) || 1,
-        });
-      }
+      item.numbers.add(number); item.targets.push(...members);
+      let roomCounts = {};
+      try { roomCounts = JSON.parse(row.dataset.roomCounts || '{}'); } catch {}
+      if (!Object.keys(roomCounts).length) roomCounts[row.dataset.room || '미분류'] = Number(row.dataset.count) || members.length || 1;
+      for (const [room, count] of Object.entries(roomCounts)) item.roomCounts[room] = (item.roomCounts[room] || 0) + Number(count || 0);
+      cadScheduleByNumber.set(number, key);
+      for (const member of members) if (member.badge.dataset.placement) cadScheduleByPlacement.set(member.badge.dataset.placement, key);
     }
-    const roomNames = [...new Set([...rooms.map(r => r.name), ...[...grouped.values()].map(g => g.roomName)])];
+    for (const item of grouped.values()) {
+      item.count = Object.values(item.roomCounts).reduce((sum, count) => sum + count, 0) || Number(item.row.dataset.count) || 1;
+      item.roomNames = Object.keys(item.roomCounts);
+      item.roomName = filter.value || '전체 공간';
+    }
+    const roomNames = [...new Set([...rooms.map(r => r.name), ...[...grouped.values()].flatMap(item => item.roomNames)])];
     filter.replaceChildren(new Option('전체 공간', ''));
     for (const name of roomNames) filter.add(new Option(name, name));
     if (roomNames.includes(selectedRoom)) filter.value = selectedRoom;
-    filter.onchange = renderCadFurniture;
-    const visibleGroups = [...grouped.values()].filter(g => !filter.value || g.roomName === filter.value);
+    for (const item of grouped.values()) {
+      item.roomName = filter.value || '전체 공간';
+      item.count = filter.value ? item.roomCounts[filter.value] || 0 : item.count;
+    }
+    filter.onchange = () => {
+      if (cadSelection && filter.value && !grouped.get(cadSelection.scheduleKey)?.roomCounts[filter.value]) resetSelection();
+      renderCadFurniture(); renderInfo(); cad.fit(active);
+    };
+    const visibleGroups = [...grouped.values()].filter(item => !filter.value || item.roomCounts[filter.value]);
     const byRoom = new Map();
     for (const item of visibleGroups) {
       if (!byRoom.has(item.roomName)) byRoom.set(item.roomName, []);
@@ -3858,40 +3974,193 @@ await (async function presentation() {
     }
     body.replaceChildren();
     const roomOrder = new Map(roomNames.map((name, i) => [name, i]));
-    const orderedRooms = [...byRoom].sort(([a], [b]) => roomOrder.get(a) - roomOrder.get(b));
+    const roomRank = name => name === '전체 공간' ? -1 : roomOrder.get(name) ?? Number.MAX_SAFE_INTEGER;
+    const orderedRooms = [...byRoom].sort(([a], [b]) => roomRank(a) - roomRank(b));
     for (const [roomName, items] of orderedRooms) {
       items.sort((a, b) => Number(a.number) - Number(b.number));
       const heading = h('tr', 'schedule-room');
-      const title = txt('td', '', `${roomName} · ${items.reduce((n, item) => n + item.count, 0)}개`);
-      title.colSpan = 5;
+      const title = txt('td', '', `${roomName} · ${items.reduce((n, item) => n + item.count, 0)} EA`);
+      title.colSpan = 3;
       heading.append(title);
       body.append(heading);
       for (const item of items) {
         const tr = h('tr');
-        tr.dataset.schedule = item.number;
+        tr.dataset.schedule = item.key;
         tr.tabIndex = 0;
         tr.setAttribute('role', 'button');
-        tr.classList.toggle('selected', cadSelection?.number === item.number);
-        const nameCell = txt('td', '', item.row.dataset.name || '가구');
-        const sizeCell = txt('td', '', item.row.dataset.size || '—');
-        nameCell.title = nameCell.textContent;
-        sizeCell.title = sizeCell.textContent;
-        tr.append(txt('td', 'schedule-symbol', item.number), nameCell, sizeCell,
-          txt('td', 'schedule-count', `× ${item.count}`), txt('td', '', item.roomName));
+        tr.setAttribute('aria-pressed', String(cadSelection?.scheduleKey === item.key));
+        tr.classList.toggle('selected', cadSelection?.scheduleKey === item.key);
+        const roomText = filter.value || item.roomNames.map(room => room + ' · x ' + item.roomCounts[room] + ' EA').join(' / ');
+        const nameCell = h('td');
+        nameCell.append(txt('span', 'schedule-item-name', item.name),
+          txt('small', 'schedule-item-meta', item.size + ' · ' + roomText));
+        nameCell.title = item.name + ' · ' + item.size;
+        tr.append(txt('td', 'schedule-symbol', item.number), nameCell,
+          txt('td', 'schedule-count', 'x ' + item.count + ' EA'));
         const focus = () => {
-          const target = item.targets[0];
-          if (!target) return;
-          if (cadSelection?.number !== item.number) selectNumber(target.badge);
-          else cad.fit(target.piece.p);
+          const target = item.targets.find(member => !filter.value || member.room === filter.value) || item.targets[0];
+          const placement = target?.badge.dataset.placement || '';
+          const hit = cadHitByPlacement.get(placement) || cadHitByNumber.get(target?.badge.dataset.piece || '');
+          if (cadSelection?.scheduleKey === item.key && cadSelection?.placement === placement) {
+            if (target?.piece) cad.fit(target.piece.p);
+            return;
+          }
+          if (hit) selectNumber(hit);
+          else {
+            resetSelection(); cadPanelOpen = true;
+            cadSelection = { scheduleKey:item.key, number:item.number, name:item.name, count:item.count,
+              size:item.size, room:filter.value || roomText, placement };
+            refreshUi(); cad.fit(target?.piece?.p || active);
+          }
         };
         tr.onclick = focus;
         tr.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focus(); } };
         body.append(tr);
+        if (cadSelection?.scheduleKey === item.key) {
+          const detailRow = h('tr', 'schedule-detail'), cell = h('td');
+          cell.colSpan = 3;
+          const content = h('div', 'schedule-detail-content'), stats = h('dl', 'schedule-detail-stats');
+          const addStat = (label, value) => {
+            const row = h('div');
+            row.append(txt('dt', '', label), txt('dd', '', value));
+            stats.append(row);
+          };
+          addStat('규격', item.size);
+          addStat('수량', 'x ' + item.count + ' EA');
+          addStat('배치 공간', roomText);
+          content.append(stats, txt('p', 'schedule-view-title', '정면 · 측면 보기'));
+          const views = h('div', 'schedule-view-list');
+          const dims = [...item.size.matchAll(/[\d,]+(?:\.\d+)?/g)].map(match => Number(match[0].replaceAll(',', '')));
+          const viewSize = (title, widthIndex) => {
+            const entries = (cadData?.elevations?.[title]?.items || [])
+              .filter(entry => item.numbers.has(String(entry.id)));
+            const sizes = [...new Set(entries.map(entry => fmt(entry.width) + ' × ' + fmt(entry.height) + ' mm'))];
+            if (sizes.length) return sizes.join(' · ');
+            const width = dims[widthIndex], height = dims[2];
+            return Number.isFinite(width) && Number.isFinite(height)
+              ? fmt(width) + ' × ' + fmt(height) + ' mm' : '정보 없음';
+          };
+          for (const [label, title, widthIndex] of [
+            ['정면', '실내 정면도', 0], ['측면', '실내 우측면도', 1],
+          ]) {
+            const view = h('div', 'schedule-view');
+            view.append(txt('b', '', label), txt('span', '', viewSize(title, widthIndex)));
+            views.append(view);
+          }
+          content.append(views); cell.append(content); detailRow.append(cell); body.append(detailRow);
+        }
       }
     }
-    const total = [...grouped.values()].reduce((n, item) => n + item.count, 0);
-    el('pvCadFurnitureCount').textContent = `${grouped.size}종 · ${total}개`;
+    cadScheduleData = visibleGroups.map(item => ({
+      key:item.key, number:item.number, code:[...item.numbers].join(', '), name:item.name,
+      dimensions:item.size, quantity:item.count, roomCounts:{ ...item.roomCounts },
+      room:filter.value || item.roomNames.map(room => room + ' · x ' + item.roomCounts[room] + ' EA').join(' / '),
+    }));
+    const total = cadScheduleData.reduce((sum, item) => sum + item.quantity, 0);
+    el('pvCadFurnitureCount').textContent = cadScheduleData.length + '종 · ' + total + ' EA';
+    if (cadSelection) requestAnimationFrame(() => {
+      [...body.querySelectorAll('[data-schedule]')].find(row => row.dataset.schedule === cadSelection.scheduleKey)
+        ?.scrollIntoView({ block:'nearest', inline:'nearest' });
+    });
   }
+  const escapeExportText = value => String(value ?? '').replace(/[<>&"]/g, character =>
+    ({ '<':'&lt;', '>':'&gt;', '&':'&amp;', '"':'&quot;' }[character]));
+  const currentScheduleExport = () => ({
+    rows:cadScheduleData,
+    room:el('pvCadRoom').value || '전체 공간',
+    project:cadData?.project || manifest.project_name || manifest.project_id || '프로젝트',
+  });
+  const downloadScheduleBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob), link = document.createElement('a');
+    link.href = url; link.download = filename; document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+  el('pvCadPdf').onclick = () => {
+    const data = currentScheduleExport();
+    if (!data.rows.length) { showToast('내보낼 가구가 없습니다.'); return; }
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) { showToast('팝업을 허용한 뒤 다시 눌러 주세요.'); return; }
+    const bodyRows = data.rows.map((row, index) =>
+      '<tr><td>' + (index + 1) + '</td><td>' + escapeExportText(row.code) + '</td><td>' +
+      escapeExportText(row.name) + '</td><td>' + escapeExportText(row.dimensions) + '</td><td>x ' +
+      escapeExportText(row.quantity) + ' EA</td><td>' + escapeExportText(row.room) + '</td></tr>').join('');
+    printWindow.document.open();
+    printWindow.document.write('<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>가구 산출 내역서</title>' +
+      '<style>*{box-sizing:border-box}body{margin:0;padding:24px;color:#20212a;font-family:Pretendard,\"Apple SD Gothic Neo\",\"Noto Sans KR\",sans-serif;font-size:12px}' +
+      'header{display:flex;justify-content:space-between;align-items:end;border-bottom:2px solid #5b3be8;padding-bottom:14px;margin-bottom:18px}' +
+      'h1{margin:0 0 7px;font-size:22px}p{margin:0;color:#6f7280}.meta{text-align:right;line-height:1.8}' +
+      'table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #dfe1e8;padding:9px 8px;text-align:left;overflow-wrap:anywhere}' +
+      'th{color:#fff;background:#5b3be8}tfoot td{font-weight:700;background:#f4f2ff}' +
+      '@page{size:A4 landscape;margin:14mm}@media print{body{padding:0}tr{break-inside:avoid}thead{display:table-header-group}}' +
+      '</style></head><body><header><div><h1>가구 산출 내역서</h1><p>' + escapeExportText(data.room) +
+      '</p></div><div class=\"meta\">프로젝트: ' + escapeExportText(data.project) + '<br>작성일: ' +
+      escapeExportText(new Date().toLocaleDateString('ko-KR')) + '<br>품목 ' + data.rows.length +
+      '종 · 총 ' + data.rows.reduce((sum, row) => sum + row.quantity, 0) + ' EA</div></header>' +
+      '<table><thead><tr><th>No.</th><th>기호</th><th>품목 / 모델</th><th>규격</th><th>수량</th><th>배치 공간</th></tr></thead>' +
+      '<tbody>' + bodyRows + '</tbody></table></body></html>');
+    printWindow.document.close();
+    setTimeout(() => { printWindow.focus(); printWindow.print(); }, 250);
+  };
+  el('pvCadXlsx').onclick = () => {
+    const data = currentScheduleExport();
+    if (!data.rows.length) { showToast('내보낼 가구가 없습니다.'); return; }
+    const columns = ['No.', '기호', '품목 / 모델', '규격', '수량', '배치 공간'];
+    const stringCell = (ref, value) => '<c r=\"' + ref + '\" t=\"inlineStr\"><is><t xml:space=\"preserve\">' +
+      escapeExportText(value) + '</t></is></c>';
+    const numberCell = (ref, value) => '<c r=\"' + ref + '\"><v>' + Number(value) + '</v></c>';
+    const refs = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const header = '<row r=\"1\">' + columns.map((value, index) => stringCell(refs[index] + '1', value)).join('') + '</row>';
+    const rows = data.rows.map((row, index) => {
+      const number = index + 2;
+      return '<row r=\"' + number + '\">' +
+        numberCell('A' + number, index + 1) + stringCell('B' + number, row.code) +
+        stringCell('C' + number, row.name) + stringCell('D' + number, row.dimensions) +
+        numberCell('E' + number, row.quantity) + stringCell('F' + number, row.room) + '</row>';
+    }).join('');
+    const sheet = '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>' +
+      '<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><dimension ref=\"A1:F' +
+      (data.rows.length + 1) + '\"/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetFormatPr defaultRowHeight=\"18\"/>' +
+      '<sheetData>' + header + rows + '</sheetData><autoFilter ref=\"A1:F' + (data.rows.length + 1) + '\"/></worksheet>';
+    const files = [
+      ['[Content_Types].xml', '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>'],
+      ['_rels/.rels', '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>'],
+      ['xl/workbook.xml', '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"가구 산출\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>'],
+      ['xl/_rels/workbook.xml.rels', '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>'],
+      ['xl/worksheets/sheet1.xml', sheet],
+    ];
+    const encoder = new TextEncoder(), crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let bit = 0; bit < 8; bit++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcTable[n] = c >>> 0; }
+    const crc32 = bytes => { let crc = 0xffffffff; for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8); return (crc ^ 0xffffffff) >>> 0; };
+    const local = [], central = [];
+    let localOffset = 0;
+    for (const [name, content] of files) {
+      const nameBytes = encoder.encode(name), bytes = encoder.encode(content), crc = crc32(bytes);
+      const localHeader = new Uint8Array(30), lv = new DataView(localHeader.buffer);
+      lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true);
+      lv.setUint16(8, 0, true); lv.setUint16(10, 0, true); lv.setUint16(12, 0x21, true);
+      lv.setUint32(14, crc, true); lv.setUint32(18, bytes.length, true); lv.setUint32(22, bytes.length, true);
+      lv.setUint16(26, nameBytes.length, true); lv.setUint16(28, 0, true);
+      local.push(localHeader, nameBytes, bytes);
+      const centralHeader = new Uint8Array(46), cv = new DataView(centralHeader.buffer);
+      cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true); cv.setUint16(10, 0, true); cv.setUint16(12, 0, true); cv.setUint16(14, 0x21, true);
+      cv.setUint32(16, crc, true); cv.setUint32(20, bytes.length, true); cv.setUint32(24, bytes.length, true);
+      cv.setUint16(28, nameBytes.length, true); cv.setUint16(30, 0, true); cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true); cv.setUint16(36, 0, true); cv.setUint32(38, 0, true); cv.setUint32(42, localOffset, true);
+      central.push(centralHeader, nameBytes);
+      localOffset += localHeader.length + nameBytes.length + bytes.length;
+    }
+    const centralSize = central.reduce((sum, part) => sum + part.length, 0);
+    const end = new Uint8Array(22), ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true);
+    ev.setUint32(12, centralSize, true); ev.setUint32(16, localOffset, true);
+    const parts = [...local, ...central, end], size = parts.reduce((sum, part) => sum + part.length, 0);
+    const zip = new Uint8Array(size);
+    let offset = 0;
+    for (const part of parts) { zip.set(part, offset); offset += part.length; }
+    downloadScheduleBlob(new Blob([zip], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), '가구-산출-내역서.xlsx');
+    showToast('XLSX 내역서를 저장했습니다.');
+  };
   const h = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
   const txt = (tag, cls, text) => { const n = h(tag, cls); n.textContent = text; return n; };
   const side = el('pvSide'), isPhone = () => matchMedia('(max-width:760px)').matches;
@@ -4111,20 +4380,24 @@ await (async function presentation() {
   function renderInfo() {
     const box = el('pvInfo');
     const hasSelection = !!(selected || cadSelection);
+    const onCadPlan = cad.on && !!cadDocument && (viewMenu.hidden || viewMenu.value === planLabel);
     const showCad = cad.on && !!cadData && cadInfoOpen && !hasSelection;
-    const shown = hasSelection || showCad;
+    const shown = onCadPlan ? cadPanelOpen : hasSelection || showCad;
     box.classList.toggle('show', shown);
-    box.classList.toggle('pv-info-cad', !!cadSelection || showCad);
+    box.classList.toggle('pv-info-cad', onCadPlan || !!cadSelection || showCad);
     root.classList.toggle('pv-has-sel', hasSelection);
-    cadDetails.setAttribute('aria-expanded', String(showCad));
+    cadDetails.setAttribute('aria-expanded', String(shown));
+    el('pvCadFurniture').hidden = !onCadPlan;
     const body = el('pvCadInfoBody'), sub = el('pvPSub'), dl = el('pvPDl');
     body.hidden = !showCad;
-    sub.hidden = dl.hidden = showCad;
-    el('pvInfoTitle').textContent = showCad ? '도면 정보' : '선택한 가구';
-    el('pvDesel').textContent = showCad ? '닫기' : '선택 해제';
-    box.setAttribute('aria-label', showCad ? '도면 정보' : '선택한 가구');
+    const showSelection = hasSelection && !onCadPlan;
+    sub.hidden = dl.hidden = showCad || onCadPlan || !!cadSelection;
+    el('pvPName').hidden = !(showSelection || showCad) || !!cadSelection;
+    el('pvInfoTitle').textContent = onCadPlan ? '가구 일람표' : showCad ? '도면 정보' : cadSelection ? '가구 상세' : '선택한 가구';
+    el('pvDesel').textContent = hasSelection ? '선택 해제' : onCadPlan ? '접기' : '닫기';
+    box.setAttribute('aria-label', onCadPlan ? '가구 일람표' : showCad ? '도면 정보' : '선택한 가구');
     if (showCad) renderCadInfo(body);
-    if (hasSelection) {
+    if (showSelection) {
       const s = selected;
       el('pvPName').textContent = cadSelection ? cadSelection.number + '. ' + cadSelection.name : s.label;
       el('pvPSub').textContent = s ? [s.room.name, s.p.category].filter(Boolean).join(' · ') : '';
