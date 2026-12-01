@@ -2832,7 +2832,8 @@ await (async function presentation() {
   .schedule-item-name { display:block; font-weight:650; }
   .schedule-item-meta { display:block; margin-top:3px; color:var(--sub); font-size:11px; font-weight:400; }
   .schedule-count { white-space:nowrap; color:var(--brand); font-weight:700; }
-  .pv-cad-selected-detail { flex:none; max-height:min(38vh,260px); overflow:auto; overscroll-behavior:contain; padding:10px;
+  .pv-cad-selected-detail-slot { display:contents; }
+  .pv-cad-selected-detail { flex:none; max-height:min(46vh,340px); overflow:auto; overscroll-behavior:contain; padding:10px;
     border:1px solid var(--line); border-radius:10px; background:#fff; }
   .pv-cad-selected-detail[hidden] { display:none !important; }
   .pv-cad-selected-title { margin:0 0 8px; font-size:13px; font-weight:700; overflow-wrap:anywhere; }
@@ -2996,7 +2997,9 @@ await (async function presentation() {
           <label>공간 <select id="pvCadRoom"><option value="">전체 공간</option></select></label>
           <div class="pv-cad-export"><button class="pv-btn" id="pvCadPdf">PDF 저장</button><button class="pv-btn" id="pvCadXlsx">XLSX 저장</button></div>
         </div>
-        <div class="pv-cad-selected-detail" id="pvCadSelectedDetail" hidden></div>
+        <div class="pv-cad-selected-detail-slot" id="pvCadSelectedDetailSlot">
+          <div class="pv-cad-selected-detail" id="pvCadSelectedDetail" hidden></div>
+        </div>
         <div class="pv-cad-table-wrap"><table class="pv-cad-table">
           <thead><tr><th>기호</th><th>품목 · 규격 · 공간</th><th>수량</th></tr></thead>
           <tbody id="pvCadFurnitureRows"></tbody>
@@ -3934,6 +3937,8 @@ await (async function presentation() {
       panel.dataset.bound = 'true';
     }
     const filter = el('pvCadRoom'), body = el('pvCadFurnitureRows');
+    const selectedDetailSlot = el('pvCadSelectedDetailSlot'), selectedDetail = el('pvCadSelectedDetail');
+    selectedDetailSlot.append(selectedDetail);
     const selectedRoom = filter.value;
     const pieceByPlacement = new Map(pieces.filter(s => s.p.placement).map(s => [String(s.p.placement), s]));
     const pieceById = new Map();
@@ -4038,7 +4043,6 @@ await (async function presentation() {
         body.append(tr);
       }
     }
-    const selectedDetail = el('pvCadSelectedDetail');
     const selectedItem = cadSelection && visibleGroups.find(item => item.key === cadSelection.scheduleKey);
     selectedDetail.hidden = !selectedItem;
     selectedDetail.replaceChildren();
@@ -4102,6 +4106,16 @@ await (async function presentation() {
       miniView('실내 정면도', '정면');
       miniView('실내 우측면도', '측면');
       selectedDetail.append(views);
+    }
+    const selectedRow = selectedItem && [...body.querySelectorAll('[data-schedule]')]
+      .find(row => row.dataset.schedule === selectedItem.key);
+    if (selectedRow) {
+      const detailRow = h('tr', 'schedule-detail-row');
+      const detailCell = h('td');
+      detailCell.colSpan = 3;
+      detailCell.append(selectedDetail);
+      detailRow.append(detailCell);
+      selectedRow.after(detailRow);
     }
     cadScheduleData = visibleGroups.map(item => ({
       key:item.key, number:item.number, code:[...item.numbers].join(', '), name:item.name,
