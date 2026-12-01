@@ -188,9 +188,12 @@ cut_z = z0 + CUT_M * 1000 / MM
 
 # names from the room tour (scene_info.json, written just before) where the editor has no label
 try:
-    tour = {r['id']: r['name'] for r in json.loads((WEB / 'scene_info.json').read_text())['rooms']}
+    scene_info = json.loads((WEB / 'scene_info.json').read_text())
+    tour = {r['id']: r['name'] for r in scene_info['rooms']}
+    room_for_placement = {str(item['placement']): r['name'] for r in scene_info['rooms']
+                          for item in r.get('pieces', []) if item.get('placement')}
 except (OSError, ValueError, KeyError):
-    tour = {}
+    tour, room_for_placement = {}, {}
 
 # ---------------------------------------------------------------- walls (section at 1 m)
 # The render engine builds a wall from loose faces: edge_<wallId>_<side> (the two sides, idprop 'wall') and
@@ -446,6 +449,7 @@ block_geometry = {}
 
 
 def place(cls, name, placement, M, key, local_geometry):
+    spec = key
     rz, shape, xf = frame(M)
     key = (key, shape)
     if key not in blocks_by_key:
@@ -470,7 +474,8 @@ def place(cls, name, placement, M, key, local_geometry):
     poly = hull(xf_apply(xf, blk['hull']))
     if len(poly) >= 3 and area_mm2(poly) > 2500:       # skip specks under 5 x 5 cm
         shapes.append({'kind': 'opening' if cls in OPENING else 'furniture', 'name': name, 'poly': poly,
-                       'xf': xf, 'block': blk, 'placement': placement, 'z': M[2, 3] * MM,
+                       'xf': xf, 'block': blk, 'placement': placement, 'spec': spec,
+                       'room': room_for_placement.get(str(placement), ''), 'z': M[2, 3] * MM,
                        'top': blk['zmax'] / MM + M[2, 3]})
 
 
@@ -484,6 +489,11 @@ def gather(meshes, to_local=None):
         tris.append(tri + n)
         n += len(co)
     return (np.concatenate(cos), np.concatenate(tris)) if cos else (np.zeros((0, 3)), np.zeros((0, 3), np.int64))
+
+
+def material_signature(meshes):
+    return tuple(sorted({slot.material.name for obj in meshes
+                         for slot in obj.material_slots if slot.material}))
 
 
 SWING_DOOR = 51                       # editorType.code of the planner's swing door (render-package-fast swing_door.py)
@@ -559,7 +569,7 @@ for top in (items.children if items else []):
             sym['id'] = openings[-1]['id'] if len(openings) > known else ''
             symbols.append(sym)
             continue
-    place(cls, name, prop(top, 'id'), M, ('item', top.name),
+    place(cls, name, top.name, M, ('item', prop(top, 'id') or name.strip(), cls, material_signature(meshes)),
           lambda meshes=meshes, M=M: gather(meshes, np.linalg.inv(M)))
 for inst in bpy.context.scene.objects:
     if inst.instance_type != 'COLLECTION' or not inst.instance_collection or inst.hide_render:
@@ -578,21 +588,34 @@ for inst in bpy.context.scene.objects:
     if cls in ('door', 'window'):
         local, triangles = gather(meshes)
         record_opening(cls, name, M, local @ M[:3, :3].T + M[:3, 3], triangles)
-    place(cls, name, prop(inst, 'id'), M, ('col', col.name), lambda meshes=meshes: gather(meshes))
+    placement = inst.name
+    product = (prop(src, 'id') if src else '') or col.name
+    place(cls, name, placement, M, ('col', product, cls, material_signature(meshes)), lambda meshes=meshes: gather(meshes))
 
-# one number per product name (most placed first), shown on the plan and in the furniture list
+# One number per product name and size, shown on the plan and in the furniture schedule.
 # drawn low to high: a rug first, the armchair standing on it over the rug
 furn = sorted((sh for sh in shapes if sh['kind'] == 'furniture'), key=lambda sh: sh['top'])
+
+
+def furniture_key(sh):
+    name = sh['name'].strip() or '가구'
+    block = sh['block']
+    size = (round(block['w']), round(block['d']), round(block['zmax'] - block['zmin']))
+    room = sh['room'] or f'미분류:{sh["placement"]}'
+    return (sh['spec'], name, room, *size)
+
+
 kinds = {}
 for sh in furn:
-    key = (sh['name'].strip() or '가구', sh['block']['id'])
-    k = kinds.setdefault(key, {'count': 0, **sh['block']})
+    key = furniture_key(sh)
+    k = kinds.setdefault(key, {'count': 0, 'name': sh['name'], 'room': sh['room'], **sh['block']})
     k['count'] += 1
-order = sorted(kinds, key=lambda n: (-kinds[n]['count'], -kinds[n]['w'] * kinds[n]['d']))
+order = sorted(kinds, key=lambda n: (-kinds[n]['count'], -kinds[n]['w'] * kinds[n]['d'],
+                                     kinds[n]['name'], kinds[n]['room'], n[0], n[3:]))
 for i, n in enumerate(order, 1):
     kinds[n]['num'] = i
 for sh in furn:
-    sh['num'] = kinds[(sh['name'].strip() or '가구', sh['block']['id'])]['num']
+    sh['num'] = kinds[furniture_key(sh)]['num']
 
 # ---------------------------------------------------------------- extents and SVG
 allpts = [p for l in walls + loops + c_loops for p in l] + [p for l in open_lines + c_lines for p in l] + [p for r in rooms for p in r['poly']]
@@ -602,15 +625,15 @@ W, H = x1 - x0, y1 - y0
 unit = max(W, H) / 100                 # text and line sizes follow the plan size (≈ 1 % of the long side)
 pad = unit * 9.5                       # room for three dimension strings on every side
 fs, sw = unit * 1.3, unit * 0.08
-# furniture list to the right of the plan: number, name, count, size
+# Furniture schedule below the plan: repeated products share one row.
 lfs = fs * 0.62
-row = lfs * 7.5
-per_col = max(1, int(H // row))
-cols_n = math.ceil(len(order) / per_col) if order else 0
-col_w = lfs * 28
-legend_w = (unit + cols_n * col_w) if cols_n else 0
 info_w = max(unit * 29, 1500)
-plan_w = W + 2 * pad + legend_w + info_w
+furniture_cols = min(4, math.ceil(len(order) / 14)) if order else 0
+furniture_rows = math.ceil(len(order) / furniture_cols) if furniture_cols else 0
+furniture_row_h = lfs * 1.9
+furniture_col_w = (W + 2 * pad) / furniture_cols if furniture_cols else 0
+furniture_table_h = (lfs * 3.6 + furniture_rows * furniture_row_h + unit) if order else 0
+furniture_extra_h = (unit * 10 + furniture_table_h) if order else 0
 cad_data = {
     'project': TITLE, 'scale': '1:100', 'unit': 'mm',
     'plan': {'width': round(W), 'depth': round(H), 'cut': round(CUT_M * 1000),
@@ -674,10 +697,19 @@ FRAME = EDGE_IN + unit * 2                           # sheet edge to the drawing
 TC_W = info_w                                        # title column on the right
 SHEET_GAP = unit * 6
 TODAY = __import__('datetime').date.today().isoformat()
-SCHED_W = unit * 28 if openings else 0               # door / window schedule, right of the furniture list
+def text_w(text, size):
+    return sum(size * (1.0 if ord(ch) > 0x2e80 else 0.6) for ch in text)
+
+
+opening_fs = fs * .52
+opening_size_w = max([text_w('폭 × 높이', opening_fs)] +
+                     [text_w(f'{fmt(item["width"])} × {fmt(item["height"])}', opening_fs) for item in openings])
+opening_base_w = max([text_w('하단', opening_fs)] + [text_w(fmt(item['base']), opening_fs) for item in openings])
+opening_cols = (unit * .6, unit * 3.0, unit * 5.4, unit * 5.4 + opening_size_w + unit * .6)
+SCHED_W = opening_cols[3] + opening_base_w + unit if openings else 0  # content-sized opening schedule
 sched_h = (pad - lfs * 1.6 + unit * (6.2 + len(openings) * 2.1)) if openings else 0
-plan_cw = W + 2 * pad + legend_w + ((unit * 2 + SCHED_W) if openings else 0)
-plan_ch = max(H + 2 * pad + unit * 9, sched_h)
+plan_cw = W + 2 * pad + ((unit * 2 + SCHED_W) if openings else 0)
+plan_ch = max(H + 2 * pad + unit * 9, H + 2 * pad + furniture_extra_h, sched_h)
 KF = min(unit * 34 / W, unit * 20 / H)               # key plan scale
 KBOX_W, KBOX_H = W * KF + unit * 6, H * KF + unit * 9
 BAND_H = max(KBOX_H + unit, unit * 8)                # caption + key plan strip under an elevation
@@ -694,18 +726,15 @@ sheet_pos = [(sheet_x, sheet_y0 + i * (sheet_h + SHEET_GAP)) for i in range(n_sh
 vb = (sheet_x, sheet_y0, sheet_w, n_sheets * sheet_h + (n_sheets - 1) * SHEET_GAP)
 
 
-def text_w(text, size):
-    return sum(size * (1.0 if ord(ch) > 0x2e80 else 0.6) for ch in text)
-
-
 def short(text, n):
     return text if len(text) <= n else text[:n - 1] + '…'
 
 
+plan_box = (x0 - pad, y0 - pad, W + 2 * pad, H + 2 * pad + unit * 9)
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
        f'data-mm-per-meter="{MM * 10:.8f}" data-unit="{unit:.2f}" data-sw="{sw:.2f}" data-fs="{fs:.2f}" '
-       f'data-plan-box="{sheet_x:.1f} {sheet_y0:.1f} {sheet_w:.1f} {sheet_h:.1f}" '
+       f'data-plan-box="{plan_box[0]:.1f} {plan_box[1]:.1f} {plan_box[2]:.1f} {plan_box[3]:.1f}" '
        f'width="{vb[2] / 100:.2f}mm" height="{vb[3] / 100:.2f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
        '<title>인테리어 도면</title>',
@@ -888,8 +917,8 @@ for sh in sorted(furn, key=lambda sh: -sh['top']):
     obb = xf_apply(sh['xf'], [(blk['xmin'], blk['ymin']), (blk['xmin'] + blk['w'], blk['ymin']),
                               (blk['xmin'] + blk['w'], blk['ymin'] + blk['d']), (blk['xmin'], blk['ymin'] + blk['d'])])
     obb_attr = ' '.join(f'{px_:.0f},{py_:.0f}' for px_, py_ in obb)
-    kind_ = kinds[(sh['name'].strip() or '가구', blk['id'])]   # the same width and depth as the furniture list
-    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{placement}" data-obb="{obb_attr}" data-dim="{kind_['w']:.0f} {kind_['d']:.0f}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
+    kind_ = kinds[furniture_key(sh)]   # the same width and depth as the furniture list
+    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{placement}" data-obb="{obb_attr}" data-dim="{kind_["w"]:.0f} {kind_["d"]:.0f}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
                f'<text x="{cx:.0f}" y="{by:.0f}" font-size="{rb * 1.1:.0f}" fill="#fff" '
                f'dominant-baseline="central">{sh["num"]}</text>')
     if with_name:
@@ -1011,38 +1040,42 @@ out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<text data-edit="P:범례:축척 막대" x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
            f'<text data-edit="P:범례:도면 설명" x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m · '
            f'바닥 면적 {cad_data["plan"]["area"]:g} ㎡ · 공간 {len(rooms)}개 · 문 · 창 {len(openings)}개</text></g>')
-# furniture list (legend): number, name, count, size of the product
+# Furniture schedule beneath the plan: number, name, count, and dimensions.
 if order:
-    lx0 = x1 + pad + unit
-    out.append(f'<g id="furniture-list" font-size="{lfs:.0f}" fill="#1b1d22">'
-               f'<text data-edit="P:가구 목록:제목" x="{lx0:.0f}" y="{y0 - lfs * 1.6:.0f}" font-size="{lfs * 1.15:.0f}" font-weight="700">가구 목록 · 수량 · 폭 × 깊이 × 높이</text>')
+    table_x = x0 - pad
+    table_y = y1 + pad + unit * 10
+    table_view = (table_x, table_y, W + 2 * pad, furniture_table_h)
+    out.append(f'<g id="furniture-list" '
+               f'data-box="{table_view[0]:.1f} {table_view[1]:.1f} {table_view[2]:.1f} {table_view[3]:.1f}" '
+               f'font-size="{lfs:.0f}" fill="#1b1d22">'
+               f'<text data-edit="P:가구 목록:제목" x="{table_x:.0f}" y="{table_y + lfs * 1.1:.0f}" '
+               f'font-size="{lfs * 1.15:.0f}" font-weight="700">가구 일람표 · 같은 가구는 수량으로 묶음</text>')
+    for col in range(furniture_cols):
+        x = table_x + col * furniture_col_w
+        header_y = table_y + lfs * 2.7
+        out.append(f'<path d="M{x:.0f},{header_y-lfs*.8:.0f} H{x+furniture_col_w:.0f}" stroke="#758196" stroke-width="{sw:.1f}"/>'
+                   f'<text x="{x+lfs*.15:.0f}" y="{header_y:.0f}" font-size="{lfs*.68:.0f}" fill="#4a596a">기호 · 품목 × 수량 · 규격 · 공간</text>'
+                   f'<path d="M{x:.0f},{header_y+lfs*.45:.0f} H{x+furniture_col_w:.0f}" stroke="#cbd2dd" stroke-width="{sw*.7:.1f}"/>')
     for i, n in enumerate(order):
         k = kinds[n]
-        x = lx0 + (i // per_col) * col_w
-        y = y0 + (i % per_col) * row + lfs
-        out.append(f'<g data-row="{k["num"]}" data-name="{html.escape(n[0], quote=True)}" '
-                   f'data-size="{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm" data-count="{k["count"]}">'
-                   f'<rect x="{x:.0f}" y="{y-lfs:.0f}" width="{col_w-lfs:.0f}" height="{row:.0f}" fill="none"/>'
-                   f'<circle cx="{x + lfs * 0.8:.0f}" cy="{y:.0f}" r="{lfs * 0.8:.0f}" fill="#2b3240"/>'
-                   f'<text x="{x + lfs * 0.8:.0f}" y="{y:.0f}" fill="#fff" font-size="{lfs * 0.85:.0f}" font-weight="700" '
+        col = i // furniture_rows
+        row = i % furniture_rows
+        x = table_x + col * furniture_col_w
+        y = table_y + lfs * 3.2 + row * furniture_row_h
+        size = f'{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm'
+        out.append(f'<g data-row="{k["num"]}" data-name="{html.escape(k["name"], quote=True)}" '
+                   f'data-room="{html.escape(k["room"], quote=True)}" '
+                   f'data-size="{html.escape(size, quote=True)}" data-count="{k["count"]}">'
+                   f'<title>{html.escape(k["name"])} × {k["count"]} · {html.escape(size)}</title>'
+                   f'<rect x="{x:.0f}" y="{y:.0f}" width="{furniture_col_w:.0f}" height="{furniture_row_h:.0f}" '
+                   f'rx="{lfs * .12:.1f}" fill="#fff" stroke="#cbd2dd" stroke-width="{sw * .7:.1f}"/>'
+                   f'<circle cx="{x + lfs * .75:.0f}" cy="{y + furniture_row_h / 2:.0f}" r="{lfs * .6:.0f}" fill="#2b3240"/>'
+                   f'<text x="{x + lfs * .75:.0f}" y="{y + furniture_row_h / 2:.0f}" fill="#fff" font-size="{lfs * .7:.0f}" font-weight="700" '
                    f'text-anchor="middle" dominant-baseline="central">{k["num"]}</text>'
-                   f'<text x="{x + lfs * 2.1:.0f}" y="{y:.0f}" dominant-baseline="central" font-weight="500">'
-                   f'{html.escape(short(n[0], 20))} <tspan fill="#6b7079">× {k["count"]}</tspan></text>'
-                   f'<text x="{x + lfs * 2.1:.0f}" y="{y + lfs * 1.05:.0f}" font-size="{lfs * 0.75:.0f}" fill="#6b7079" '
-                   f'dominant-baseline="central">{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm</text>')
-        for j, (label, view) in enumerate(zip(('정면', '측면'), k['views'])):
-            points = [pt for loop in view['loops'] for pt in loop]
-            if not points:
-                continue
-            vx, vy = np.min(points, axis=0)
-            vw, vh = np.ptp(points, axis=0)
-            margin = max(vw, vh) * .04 + 1
-            sx = x + lfs * (2 + 12 * j)
-            out.append(f'<text x="{sx:.1f}" y="{y + lfs * 2.5:.1f}" font-size="{lfs * .75:.1f}">{label}</text>'
-                       f'<svg x="{sx:.1f}" y="{y + lfs * 3:.1f}" width="{lfs * 10:.1f}" height="{lfs * 3:.1f}" '
-                       f'viewBox="{vx-margin} {vy-margin} {vw+2*margin} {vh+2*margin}" preserveAspectRatio="xMinYMid meet">'
-                       f'<path fill="none" stroke="#4b5160" stroke-linejoin="round" stroke-width="{margin * .3}" '
-                       f'd="{" ".join(path(l) for l in view["loops"])} {" ".join(path(l, False) for l in view["lines"])}"/></svg>')
+                   f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * .8:.0f}" font-size="{lfs * .78:.0f}" dominant-baseline="central" font-weight="500">'
+                   f'{html.escape(short(k["name"], 28))} <tspan fill="#344b7a" font-weight="700">× {k["count"]}</tspan></text>'
+                   f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * 1.55:.0f}" font-size="{lfs * .62:.0f}" fill="#6b7079" '
+                   f'dominant-baseline="central">{html.escape(size)} · {html.escape(short(k["room"] or "미분류", 20))}</text>')
         out.append('</g>')
     out.append('</g>')
 if elevation_blocks:
@@ -1168,12 +1201,15 @@ def key_plan(bx, by, axis, code):
                f'font-weight="700" fill="{INK}">KEYPLAN</text></g>')
 
 
-# door / window schedule (right of the furniture list, inside the plan sheet)
+# Door / window schedule to the right of the plan.
 if openings:
-    tx, ty = x1 + pad + legend_w + unit * 2, y0 - lfs * 1.6
+    tx, ty = x1 + pad + unit * 2, y0 - lfs * 1.6
     w_ = SCHED_W
-    cols = (unit * .8, unit * 5.2, unit * 12.5, unit * 22)
-    out.append(f'<g id="opening-schedule" fill="{INK}" font-size="{fs*.62:.0f}"><text data-edit="P:일람표:제목" x="{tx:.1f}" y="{ty:.1f}" font-weight="700" '
+    cols = opening_cols
+    opening_view = (tx - unit, ty - lfs * 1.2, w_ + unit * 2, unit * (7 + len(openings) * 2.1))
+    out.append(f'<g id="opening-schedule" data-view-name="문 · 창 일람표" '
+               f'data-box="{opening_view[0]:.1f} {opening_view[1]:.1f} {opening_view[2]:.1f} {opening_view[3]:.1f}" '
+               f'fill="{INK}" font-size="{opening_fs:.0f}"><text data-edit="P:일람표:제목" x="{tx:.1f}" y="{ty:.1f}" font-weight="700" '
                f'font-size="{fs*.74:.0f}">문 · 창 일람표</text>')
     for c, label_ in zip(cols, ('번호', '종류', '폭 × 높이', '하단')):
         out.append(f'<text data-edit="P:일람표:머리글:{label_}" x="{tx+c:.1f}" y="{ty+unit*2.6:.1f}" fill="#4a596a">{label_}</text>')

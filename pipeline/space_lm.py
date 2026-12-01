@@ -1,6 +1,6 @@
 """Space lightmap per the user's recipe (stage 'unwrap' or 'bake').
 
-unwrap: roof/floor/edge (no Node / edge_filter) -> join -> new UV -> merge 0.001
+unwrap: roofs, floors, walls and finish surfaces -> join -> new UV -> merge 0.001
         -> Smart UV Project -> UVPackmaster Tiles (8 x 1, rotation step 45)
 bake  : SimpleBake CyclesBake on that UV, 4K per UDIM tile, 32bit float,
         compositor denoise, export. Two passes: light (diffuse direct+indirect,
@@ -32,6 +32,8 @@ TIME_LIMIT = float(os.environ.get('LM_TIME_LIMIT', 10))
 import numpy as np
 UV = 'SimpleBake'  # SimpleBake bakes onto a UV map with this name
 CEILING = 'bake_ceiling'  # face attribute: 0 = other, 1 = flat roof, 2 = edited ceiling
+CONSTRUCTION_FINISHES = ('molecule-', 'tile-')
+SPACE_PARTS = ('roof', 'floor', 'edge', 'scheme', *CONSTRUCTION_FINISHES)
 t0 = time.perf_counter()
 report_path = OUT / f'report_{stage}.json'
 report = {'stage': stage, 'timings': {}}
@@ -54,6 +56,16 @@ def gpu(scene):
     scene.cycles.device = 'GPU'
 
 
+def is_floor_part(obj):
+    return obj.name.startswith('floor_') or (obj.name.startswith('scheme') and obj.get('type') == 'floor')
+
+
+def ceiling_kind(obj):
+    if obj.name.startswith('roof-'):
+        return 2
+    return int(obj.name.startswith('roof') or (obj.name.startswith('scheme') and obj.get('type') == 'ceiling'))
+
+
 def orient_into_rooms(parts):
     """Make every single-sided plane face into its room; a bake shades the normal side.
 
@@ -66,17 +78,16 @@ def orient_into_rooms(parts):
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
 
-    def room_of(name):
-        return name.split('_')[1] if '_' in name else None
-
-    floors = {}
+    floors = []
     for o in parts:
-        if o.name.startswith('floor_'):
-            mw = o.matrix_world
-            verts = [mw @ v.co for v in o.data.vertices]
-            floors[room_of(o.name)] = BVHTree.FromPolygons(verts, [p.vertices[:] for p in o.data.polygons])
+        if is_floor_part(o):
+            verts = [o.matrix_world @ v.co for v in o.data.vertices]
+            floors.append(BVHTree.FromPolygons(verts, [p.vertices[:] for p in o.data.polygons]))
     all_verts, all_faces = [], []
     for o in parts:
+        # Finish overlays sit close to the base walls and would look like the opposite wall face.
+        if o.name.startswith(('scheme', *CONSTRUCTION_FINISHES)):
+            continue
         base = len(all_verts)
         all_verts += [o.matrix_world @ v.co for v in o.data.vertices]
         all_faces += [[base + i for i in p.vertices] for p in o.data.polygons]
@@ -91,9 +102,11 @@ def orient_into_rooms(parts):
                 twin_centre[o.name] = sum(pts, Vector()) / len(pts)
     stats = {'floor': 0, 'roof': 0, 'wall': 0, 'wall_unknown': 0, 'faces': 0}
     for o in parts:
-        # Edited ceilings already have wound faces on the molded and sloped parts.
-        if o.name.startswith('roof-'):
+        ceiling = ceiling_kind(o)
+        # Edited ceilings and construction finishes already define their own front faces.
+        if ceiling == 2 or o.name.startswith(CONSTRUCTION_FINISHES):
             continue
+        floor = is_floor_part(o)
         mw = o.matrix_world
         bm = bmesh.new()
         bm.from_mesh(o.data)
@@ -108,10 +121,10 @@ def orient_into_rooms(parts):
             n.normalize()
             c = sum(pts, Vector()) / len(pts)
             stats['faces'] += 1
-            if o.name.startswith('floor_'):
+            if floor:
                 if n.z < 0:
                     flip.append(f); stats['floor'] += 1
-            elif o.name.startswith('roof_'):
+            elif ceiling:
                 if n.z > 0:
                     flip.append(f); stats['roof'] += 1
             else:
@@ -135,7 +148,7 @@ def orient_into_rooms(parts):
                     def over_floor(side):
                         q = c + side * h * 5.0
                         return any(t.ray_cast(Vector((q.x, q.y, 1000.0)), Vector((0, 0, -1)), 5000.0)[0] is not None
-                                   for t in floors.values())
+                                   for t in floors)
                     front, back = not over_floor(1), not over_floor(-1)
                 if front and not back:
                     flip.append(f); stats['wall'] += 1
@@ -154,7 +167,7 @@ def unwrap():
     tick('open')
     parts = [o for o in scene.objects
              if o.type == 'MESH' and not o.hide_render
-             and o.name.startswith(('roof', 'floor', 'edge'))
+             and o.name.startswith(SPACE_PARTS)
              and 'Node' not in o.name and 'edge_filter' not in o.name]
     report['source'] = {'objects': len(parts), 'faces': sum(len(o.data.polygons) for o in parts)}
     if bpy.context.object and bpy.context.object.mode != 'OBJECT':
@@ -166,7 +179,7 @@ def unwrap():
         # Keep the source type after joining. Ceiling-editor areas, moldings and
         # light troughs have the roof- prefix, including their vertical faces.
         ceiling = o.data.attributes.new(CEILING, 'INT', 'FACE')
-        kind = 2 if o.name.startswith('roof-') else int(o.name.startswith('roof'))
+        kind = ceiling_kind(o)
         ceiling.data.foreach_set('value', np.full(len(o.data.polygons), kind, dtype=np.int32))
         o.select_set(True)
     bpy.context.view_layer.objects.active = parts[0]

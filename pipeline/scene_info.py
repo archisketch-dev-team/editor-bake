@@ -69,6 +69,12 @@ def world_box(o):
     return lo, hi
 
 
+def material_names(o):
+    objects = o.instance_collection.all_objects if o.instance_type == 'COLLECTION' and o.instance_collection else [o, *o.children_recursive]
+    return sorted({slot.material.name for obj in objects if obj.type == 'MESH'
+                   for slot in obj.material_slots if slot.material})
+
+
 def prop(o, key, default=''):
     try:
         v = o[key]
@@ -109,7 +115,8 @@ for o in [*(items_root.children if items_root else []), *instances]:
                key=lambda r: (r['hi'].x - r['lo'].x) * (r['hi'].y - r['lo'].y), default=None)
     if room is None:
         continue
-    room['items'].append({'id': prop(o, 'id'), 'name': prop(o, 'productName'), 'class': kind(o, cls),
+    room['items'].append({'id': prop(o, 'id'), 'placement': o.name, 'materials': material_names(o),
+                          'name': prop(o, 'productName'), 'class': kind(o, cls),
                           'category': prop(o, 'categoryLabelKo'), 'area': (hi.x - lo.x) * (hi.y - lo.y),
                           'tall': (hi.z - lo.z) * SCALE > 0.3, 'lo': lo, 'hi': hi,
                           'grounded': (lo.z - room['lo'].z) * SCALE < 0.4,
@@ -146,7 +153,8 @@ for r in sorted(rooms, key=lambda r: -(r['hi'].x - r['lo'].x) * (r['hi'].y - r['
     plist = []
     for i in listed:
         pmin, pmax = web_box(i['lo'], i['hi'])
-        plist.append({'id': i['id'], 'name': i['name'] or i['category'], 'category': i['category'], 'class': i['class'],
+        plist.append({'id': i['id'], 'placement': i['placement'], 'materials': i['materials'],
+                      'name': i['name'] or i['category'], 'category': i['category'], 'class': i['class'],
                       'min': pmin, 'max': pmax,
                       'size_mm': [round((pmax[0] - pmin[0]) * 1000 * REAL), round((pmax[2] - pmin[2]) * 1000 * REAL), round((pmax[1] - pmin[1]) * 1000 * REAL)]})
     out.append({
