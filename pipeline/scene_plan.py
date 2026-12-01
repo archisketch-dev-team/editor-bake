@@ -601,17 +601,18 @@ def furniture_key(sh):
     name = sh['name'].strip() or '가구'
     block = sh['block']
     size = (round(block['w']), round(block['d']), round(block['zmax'] - block['zmin']))
-    room = sh['room'] or f'미분류:{sh["placement"]}'
-    return (sh['spec'], name, room, *size)
+    return (sh['spec'], name, *size)
 
 
 kinds = {}
 for sh in furn:
     key = furniture_key(sh)
-    k = kinds.setdefault(key, {'count': 0, 'name': sh['name'], 'room': sh['room'], **sh['block']})
+    k = kinds.setdefault(key, {'count': 0, 'name': sh['name'], 'rooms': {}, **sh['block']})
     k['count'] += 1
+    room = sh['room'] or '미분류'
+    k['rooms'][room] = k['rooms'].get(room, 0) + 1
 order = sorted(kinds, key=lambda n: (-kinds[n]['count'], -kinds[n]['w'] * kinds[n]['d'],
-                                     kinds[n]['name'], kinds[n]['room'], n[0], n[3:]))
+                                     kinds[n]['name'], min(kinds[n]['rooms']), n[0], n[2:]))
 for i, n in enumerate(order, 1):
     kinds[n]['num'] = i
 for sh in furn:
@@ -1063,8 +1064,14 @@ if order:
         x = table_x + col * furniture_col_w
         y = table_y + lfs * 3.2 + row * furniture_row_h
         size = f'{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm'
-        out.append(f'<g data-row="{k["num"]}" data-name="{html.escape(k["name"], quote=True)}" '
-                   f'data-room="{html.escape(k["room"], quote=True)}" '
+        room_counts = json.dumps(k['rooms'], ensure_ascii=False, separators=(',', ':'))
+        room_names = list(k['rooms'])
+        room_label = room_names[0] + (f' 외 {len(room_names) - 1}개 공간' if len(room_names) > 1 else '')
+        spec = '' if n[0] is None else str(n[0])
+        out.append(f'<g data-row="{k["num"]}" data-spec="{html.escape(spec, quote=True)}" '
+                   f'data-name="{html.escape(k["name"], quote=True)}" '
+                   f'data-room="{html.escape(room_names[0], quote=True)}" '
+                   f'data-room-counts="{html.escape(room_counts, quote=True)}" '
                    f'data-size="{html.escape(size, quote=True)}" data-count="{k["count"]}">'
                    f'<title>{html.escape(k["name"])} × {k["count"]} · {html.escape(size)}</title>'
                    f'<rect x="{x:.0f}" y="{y:.0f}" width="{furniture_col_w:.0f}" height="{furniture_row_h:.0f}" '
@@ -1075,7 +1082,7 @@ if order:
                    f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * .8:.0f}" font-size="{lfs * .78:.0f}" dominant-baseline="central" font-weight="500">'
                    f'{html.escape(short(k["name"], 28))} <tspan fill="#344b7a" font-weight="700">× {k["count"]}</tspan></text>'
                    f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * 1.55:.0f}" font-size="{lfs * .62:.0f}" fill="#6b7079" '
-                   f'dominant-baseline="central">{html.escape(size)} · {html.escape(short(k["room"] or "미분류", 20))}</text>')
+                   f'dominant-baseline="central">{html.escape(size)} · {html.escape(short(room_label, 20))}</text>')
         out.append('</g>')
     out.append('</g>')
 if elevation_blocks:
