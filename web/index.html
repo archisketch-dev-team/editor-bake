@@ -2884,20 +2884,25 @@ await (async function presentation() {
     .pv.pv-cad-mode #pvCadView { flex:1 1 0; min-width:0; width:0; }
     .pv.pv-cad-mode #pvCadFit svg, .pv.pv-cad-mode #pvCadDl { display:none; }
     .pv.pv-cad-mode .pv-info { left:8px; right:8px; top:auto; bottom:var(--cad-sheet-bottom, 78px);
-      width:auto; height:116px; max-height:var(--cad-sheet-limit, 50dvh); padding:8px 10px;
+      width:auto; height:100px; max-height:var(--cad-sheet-limit, 50dvh); padding:8px 10px;
       gap:6px; border-radius:16px; }
     .pv.pv-cad-mode .pv-info[data-cad-height="middle"] { height:min(42dvh, 340px); }
     .pv.pv-cad-mode .pv-info h3.pv-cad-selected-title { font-size:14px; line-height:1.4; }
     .pv.pv-cad-mode .pv-info[data-cad-height="full"] { height:min(60dvh, 520px); }
     .pv.pv-cad-mode .pv-info .pv-ih, .pv.pv-cad-mode .pv-info .pv-handle,
     .pv.pv-cad-mode .pv-cad-schedule > summary, .pv.pv-cad-mode .pv-cad-docinfo > summary { display:none; }
+    .pv.pv-cad-mode .pv-info[data-cad-height="compact"] .pv-handle {
+      display:block; flex:none; width:36px; height:4px; margin:0 auto; border-radius:4px; background:#c9c9d4;
+    }
     .pv-info-cad .pv-cad-sheet-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) auto;
       gap:3px; flex:none; }
     .pv-cad-sheet-tabs .pv-btn, .pv-cad-sheet-summary .pv-btn { min-width:0; height:36px; padding:0 6px;
       white-space:nowrap; font-size:12px; }
     .pv-cad-sheet-tabs button[aria-pressed=true] { color:var(--brand); background:#efedff; }
     .pv-info-cad .pv-cad-sheet-summary:not([hidden]) { display:flex; align-items:center; gap:6px; flex:1; min-height:0; }
-    .pv-cad-sheet-summary > div { flex:1; min-width:0; }
+    .pv-cad-sheet-summary > div:first-child { flex:1; min-width:0; }
+    .pv-cad-summary-actions { display:grid; gap:4px; }
+    .pv-cad-summary-actions .pv-btn { height:34px; padding:0 10px; }
     .pv-cad-sheet-summary b, .pv-cad-sheet-summary small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
     .pv-cad-sheet-summary small { color:var(--sub); margin-top:3px; }
     .pv.pv-cad-mode .pv-info .pv-cad-docinfo { flex:1; min-height:0; max-height:none; overflow:auto; }
@@ -3037,7 +3042,10 @@ await (async function presentation() {
         <button class="pv-btn" data-pane="info">도면 정보</button><button class="pv-btn" id="pvCadCollapse" aria-label="시트 접기">−</button>
       </div>
       <div class="pv-cad-sheet-summary" id="pvCadSummary" hidden><div><b id="pvCadSummaryName"></b><small id="pvCadSummarySize"></small></div>
-        <button class="pv-btn" id="pvCadSummaryExpand">상세 보기</button></div>
+        <div class="pv-cad-summary-actions">
+          <button class="pv-btn" id="pvCadSummaryList">가구 목록</button>
+          <button class="pv-btn" id="pvCadSummaryExpand">상세 보기</button>
+        </div></div>
       <div id="pvCadMobileDetail" class="pv-cad-selected-detail-slot"></div>
       <details class="pv-cad-schedule" id="pvCadFurniture" open hidden>
         <summary>가구 일람표 <small id="pvCadFurnitureCount"></small></summary>
@@ -3532,6 +3540,7 @@ await (async function presentation() {
     button.onclick = () => setCadPane(button.dataset.pane);
   }
   el('pvCadSummaryExpand').onclick = () => setCadPane('selection');
+  el('pvCadSummaryList').onclick = () => setCadPane('list');
   el('pvCadCollapse').onclick = () => {
     if (cadHeight === 'compact' || !cadSelection) { cadPanelOpen = false; renderInfo(); }
     else setCadPane('selection', 'compact');
@@ -3762,7 +3771,7 @@ await (async function presentation() {
     if (isPhone()) {
       if (bar.height) o.T = Math.max(o.T, bar.bottom + 8);
       if (panel.height) o.B = Math.min(o.B, panel.top - 8);
-      o.B = Math.min(o.B, el('pvDock').getBoundingClientRect().top - 130);
+      o.B = Math.min(o.B, el('pvDock').getBoundingClientRect().top - 114);
     } else {
       if (panel.width) o.R = Math.min(o.R, panel.left - 8);
       if (bar.height) o.B = Math.min(o.B, bar.top - 8);
@@ -4788,7 +4797,7 @@ await (async function presentation() {
     disclosure.hidden = phoneCad && !showCad;
     if (phoneCad) disclosure.open = showCad;
     else if (!isPhone()) disclosure.open = cadInfoOpen;
-    el('pvCadSheetTabs').hidden = !phoneCad;
+    el('pvCadSheetTabs').hidden = !phoneCad || cadHeight === 'compact';
     for (const button of el('pvCadSheetTabs').querySelectorAll('[data-pane]'))
       button.setAttribute('aria-pressed', String(button.dataset.pane === cadPane));
     el('pvCadSummary').hidden = !(phoneCad && cadPane === 'selection' && (cadHeight === 'compact' || !cadSelection));
