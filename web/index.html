@@ -2175,7 +2175,7 @@ await (async function presentation() {
   #pvCadSheet { position:absolute;left:0;top:0;transform-origin:0 0;width:max-content; }
   #pvCadHits { position:absolute;inset:0;width:100%;height:100%;pointer-events:none; }
   #pvCadHits circle { pointer-events:all;cursor:pointer;stroke:transparent;vector-effect:non-scaling-stroke;stroke-width:8px; }
-  #pvCadHits circle[aria-pressed=true] { fill:#3030dc33;stroke:#3030dc;stroke-width:2px; }
+  #pvCadHits circle[aria-pressed=true] { fill:transparent;stroke:transparent; }
   #pvCadHits circle:focus { stroke:#3030dc; }
   #pvCadHits .ed { pointer-events:all;cursor:text;fill:transparent;stroke:transparent;vector-effect:non-scaling-stroke;stroke-width:1.5px; }
   #pvCadHits .ed:hover { fill:rgba(55,65,225,.1); }
@@ -2775,7 +2775,6 @@ await (async function presentation() {
       overflow:hidden; text-overflow:ellipsis;
     }
   }
-  #pvCadHits .group-hit { fill:rgba(91,72,220,.2) !important; stroke:#5b48dc; stroke-width:16; }
   @media (max-width:760px) {
     .pv-dash .pv { --dtop:108px; }
     .pv-dash .pv-dcard { top:calc(12px + env(safe-area-inset-top)); left:12px; right:12px; max-width:none; min-height:44px; }
@@ -2827,12 +2826,18 @@ await (async function presentation() {
   .pv-cad-table th, .pv-cad-table td { padding:8px 7px; white-space:normal; line-height:1.45; overflow-wrap:anywhere; }
   .pv-cad-table th:nth-child(1), .pv-cad-table td:nth-child(1) { width:38px; }
   .pv-cad-table th:nth-child(2), .pv-cad-table td:nth-child(2) { width:auto; }
-  .pv-cad-table th:nth-child(3), .pv-cad-table td:nth-child(3) { width:78px; text-align:right; }
+  .pv-cad-table th:nth-child(3), .pv-cad-table td:nth-child(3) { width:70px; text-align:right; }
+  .pv-cad-table th:nth-child(4), .pv-cad-table td:nth-child(4) { width:30px; padding-left:0; text-align:center; }
   .pv-cad-table tr[data-schedule] { cursor:pointer; }
   .pv-cad-table tr[data-schedule]:hover, .pv-cad-table tr[data-schedule].selected { background:#efedff; }
   .schedule-item-name { display:block; font-weight:650; }
   .schedule-item-meta { display:block; margin-top:3px; color:var(--sub); font-size:11px; font-weight:400; }
   .schedule-count { white-space:nowrap; color:var(--brand); font-weight:700; }
+  .schedule-toggle { width:22px; height:22px; padding:0; border:1px solid var(--line); border-radius:6px;
+    background:#fff; color:var(--sub); display:grid; place-items:center; cursor:pointer; }
+  .schedule-toggle svg { width:13px; height:13px; transition:transform .16s; }
+  .schedule-toggle[aria-expanded=true] { color:var(--brand); border-color:var(--brand); }
+  .schedule-toggle[aria-expanded=true] svg { transform:rotate(180deg); }
   .pv-cad-selected-detail-slot { display:contents; }
   .pv-cad-selected-detail { flex:none; max-height:min(46vh,340px); overflow:auto; overscroll-behavior:contain; padding:10px;
     border:1px solid var(--line); border-radius:10px; background:#fff; }
@@ -3002,7 +3007,7 @@ await (async function presentation() {
           <div class="pv-cad-selected-detail" id="pvCadSelectedDetail" hidden></div>
         </div>
         <div class="pv-cad-table-wrap"><table class="pv-cad-table">
-          <thead><tr><th>기호</th><th>품목 · 규격 · 공간</th><th>수량</th></tr></thead>
+          <thead><tr><th>기호</th><th>품목 · 규격 · 공간</th><th>수량</th><th aria-label="상세 정보"></th></tr></thead>
           <tbody id="pvCadFurnitureRows"></tbody>
         </table></div>
       </details>
@@ -3260,7 +3265,7 @@ await (async function presentation() {
     const target = best.eye.clone().addScaledVector(best.look, best.L * 0.75).setY(0.9);
     return { eye: best.eye, target };
   }
-  let active = null, selected = null, cadSelection = null, layerOn = true, pickOn = true;
+  let active = null, selected = null, cadSelection = null, cadExpandedKey = null, layerOn = true, pickOn = true;
   function show(r, done = null, fromTour = false, keepSel = false) {
     if (touring && !fromTour) setTour(false);            // a room pick ends the tour
     active = r;
@@ -3677,7 +3682,11 @@ await (async function presentation() {
     hits.setAttribute('viewBox', cad.vb.join(' '));
     const rows = new Map([...doc.querySelectorAll('[data-row]')].map(g => [g.dataset.row, g]));
     const highlight = svgNode('rect');
-    highlight.setAttribute('fill', 'rgba(55,65,225,.15)');
+    highlight.setAttribute('fill', 'rgba(48,48,220,.05)');
+    highlight.setAttribute('stroke', '#3030dc');
+    highlight.setAttribute('stroke-width', '1.5');
+    highlight.setAttribute('vector-effect', 'non-scaling-stroke');
+    highlight.setAttribute('pointer-events', 'none');
     hits.append(highlight);
     textHits = svgNode('g'); logoRects = svgNode('g'); dimLayer = svgNode('g');
     dimLayer.setAttribute('class', 'cad-dim');
@@ -3700,6 +3709,7 @@ await (async function presentation() {
       const count = filter.value ? item?.roomCounts?.[filter.value] : item?.quantity;
       cadSelection = { number, name: row.dataset.name, count: count || Number(row.dataset.count) || 1,
         size: row.dataset.size, room: roomName, scheduleKey, placement };
+      cadExpandedKey = scheduleKey;
       cadPanelOpen = true;
       const box = row.querySelector('rect');
       for (const attr of ['x', 'y', 'width', 'height']) highlight.setAttribute(attr, box.getAttribute(attr));
@@ -3996,6 +4006,7 @@ await (async function presentation() {
       renderCadFurniture(); renderInfo();
     };
     const visibleGroups = [...grouped.values()].filter(item => !filter.value || item.roomCounts[filter.value]);
+    if (cadExpandedKey && !visibleGroups.some(item => item.key === cadExpandedKey)) cadExpandedKey = null;
     const byRoom = new Map();
     for (const item of visibleGroups) {
       if (!byRoom.has(item.roomName)) byRoom.set(item.roomName, []);
@@ -4009,7 +4020,7 @@ await (async function presentation() {
       items.sort((a, b) => Number(a.number) - Number(b.number));
       const heading = h('tr', 'schedule-room');
       const title = txt('td', '', `${roomName} · ${items.reduce((n, item) => n + item.count, 0)} EA`);
-      title.colSpan = 3;
+      title.colSpan = 4;
       heading.append(title);
       body.append(heading);
       for (const item of items) {
@@ -4019,63 +4030,86 @@ await (async function presentation() {
         tr.setAttribute('role', 'button');
         tr.setAttribute('aria-pressed', String(cadSelection?.scheduleKey === item.key));
         tr.classList.toggle('selected', cadSelection?.scheduleKey === item.key);
+        const open = cadExpandedKey === item.key;
         const roomText = filter.value || item.roomNames.map(room => room + ' · x ' + item.roomCounts[room] + ' EA').join(' / ');
         const nameCell = h('td');
         nameCell.append(txt('span', 'schedule-item-name', item.name),
           txt('small', 'schedule-item-meta', item.size + ' · ' + roomText));
         nameCell.title = item.name + ' · ' + item.size;
+        const toggle = h('button', 'schedule-toggle');
+        toggle.type = 'button';
+        toggle.innerHTML = I.chev;
+        toggle.setAttribute('aria-expanded', String(open));
+        toggle.setAttribute('aria-label', item.name + ' 상세 ' + (open ? '접기' : '펼치기'));
+        const toggleCell = h('td');
+        toggleCell.append(toggle);
         tr.append(txt('td', 'schedule-symbol', item.number), nameCell,
-          txt('td', 'schedule-count', 'x ' + item.count + ' EA'));
+          txt('td', 'schedule-count', 'x ' + item.count + ' EA'), toggleCell);
         const focus = () => {
           const target = item.targets.find(member => !filter.value || member.room === filter.value) || item.targets[0];
           const placement = target?.badge.dataset.placement || '';
           const hit = cadHitByPlacement.get(placement) || cadHitByNumber.get(target?.badge.dataset.piece || '');
-          if (cadSelection?.scheduleKey === item.key && cadSelection?.placement === placement) return;
+          if (cadSelection?.scheduleKey === item.key && cadSelection?.placement === placement) {
+            if (cadExpandedKey !== item.key) { cadExpandedKey = item.key; refreshUi(); }
+            return;
+          }
           if (hit) selectNumber(hit);
           else {
             resetSelection(); cadPanelOpen = true;
             cadSelection = { scheduleKey:item.key, number:item.number, name:item.name, count:item.count,
               size:item.size, room:filter.value || roomText, placement };
+            cadExpandedKey = item.key;
             refreshUi();
           }
         };
+        toggle.onclick = event => {
+          event.stopPropagation();
+          if (cadSelection?.scheduleKey !== item.key) { focus(); return; }
+          cadExpandedKey = cadExpandedKey === item.key ? null : item.key;
+          refreshUi();
+        };
         tr.onclick = focus;
-        tr.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focus(); } };
+        tr.onkeydown = e => {
+          if (e.target !== tr) return;
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focus(); }
+        };
         body.append(tr);
       }
     }
-    const selectedItem = cadSelection && visibleGroups.find(item => item.key === cadSelection.scheduleKey);
-    selectedDetail.hidden = !selectedItem;
+    const expandedItem = cadExpandedKey && visibleGroups.find(item => item.key === cadExpandedKey);
+    selectedDetail.hidden = !expandedItem;
     selectedDetail.replaceChildren();
-    if (selectedItem) {
-      const roomText = filter.value || selectedItem.roomNames
-        .map(room => room + ' · x ' + selectedItem.roomCounts[room] + ' EA').join(' / ');
-      const heading = txt('h3', 'pv-cad-selected-title', selectedItem.number + '. ' + selectedItem.name);
+    if (expandedItem) {
+      const roomText = filter.value || expandedItem.roomNames
+        .map(room => room + ' · x ' + expandedItem.roomCounts[room] + ' EA').join(' / ');
+      const heading = txt('h3', 'pv-cad-selected-title', expandedItem.number + '. ' + expandedItem.name);
       const stats = h('dl', 'schedule-detail-stats');
       const addStat = (label, value) => {
         const row = h('div');
         row.append(txt('dt', '', label), txt('dd', '', value));
         stats.append(row);
       };
-      addStat('규격', selectedItem.size);
-      addStat('수량', 'x ' + selectedItem.count + ' EA');
+      addStat('규격', expandedItem.size);
+      addStat('수량', 'x ' + expandedItem.count + ' EA');
       addStat('배치 공간', roomText);
       selectedDetail.append(heading, stats, txt('p', 'schedule-view-title', '정면 · 측면 보기'));
       const views = h('div', 'schedule-view-list');
       const miniView = (title, label) => {
         const card = h('div', 'schedule-view');
         card.append(txt('b', '', label));
-        const placement = cadSelection.placement || '';
+        const placement = cadSelection?.scheduleKey === expandedItem.key
+          ? (cadSelection.placement || '')
+          : (expandedItem.targets[0]?.badge.dataset.placement || '');
         const viewGroup = [...cadDocument.querySelectorAll('[data-elevation]')]
           .find(group => group.dataset.elevation === title);
         const use = viewGroup && [...viewGroup.querySelectorAll('use[data-placement]')]
-          .find(node => node.dataset.placement === placement && selectedItem.numbers.has(node.dataset.piece))
+          .find(node => node.dataset.placement === placement && expandedItem.numbers.has(node.dataset.piece))
           || viewGroup && [...viewGroup.querySelectorAll('use[data-placement]')]
-            .find(node => selectedItem.numbers.has(node.dataset.piece));
+            .find(node => expandedItem.numbers.has(node.dataset.piece));
         const marker = [...cadDocument.querySelectorAll('circle[data-elevation][data-ext]')]
           .find(node => node.dataset.elevation === title && node.dataset.placement === (use?.dataset.placement || placement))
           || [...cadDocument.querySelectorAll('circle[data-elevation][data-ext]')]
-            .find(node => node.dataset.elevation === title && selectedItem.numbers.has(node.dataset.piece));
+            .find(node => node.dataset.elevation === title && expandedItem.numbers.has(node.dataset.piece));
         const box = marker?.dataset.ext?.split(/\s+/).map(Number);
         const href = use?.getAttribute('href') || use?.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
         const definition = href?.startsWith('#') ? cadDocument.getElementById(href.slice(1)) : null;
@@ -4085,7 +4119,7 @@ await (async function presentation() {
           const svg = svgNode('svg');
           svg.setAttribute('viewBox', `${box[0] - px} ${box[2] - py} ${width + px * 2} ${height + py * 2}`);
           svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', label + ' 가구 보기');
-          const localId = `pv-cad-${selectedItem.number}-${label === '정면' ? 'front' : 'side'}`;
+          const localId = `pv-cad-${expandedItem.number}-${label === '정면' ? 'front' : 'side'}`;
           const definitionCopy = definition.cloneNode(true);
           definitionCopy.setAttribute('id', localId);
           const defs = svgNode('defs'); defs.append(definitionCopy);
@@ -4099,7 +4133,7 @@ await (async function presentation() {
           svg.append(defs, group); card.append(svg);
         } else card.append(txt('div', 'schedule-view-empty', '도면에 표시된 가구 본체가 없습니다.'));
         const measured = (cadData?.elevations?.[title]?.items || [])
-          .filter(entry => selectedItem.numbers.has(String(entry.id)))
+          .filter(entry => expandedItem.numbers.has(String(entry.id)))
           .map(entry => fmt(entry.width) + ' × ' + fmt(entry.height) + ' mm');
         card.append(txt('span', '', [...new Set(measured)].join(' · ') || '크기 정보 없음'));
         views.append(card);
@@ -4108,15 +4142,15 @@ await (async function presentation() {
       miniView('실내 우측면도', '측면');
       selectedDetail.append(views);
     }
-    const selectedRow = selectedItem && [...body.querySelectorAll('[data-schedule]')]
-      .find(row => row.dataset.schedule === selectedItem.key);
-    if (selectedRow) {
+    const expandedRow = expandedItem && [...body.querySelectorAll('[data-schedule]')]
+      .find(row => row.dataset.schedule === expandedItem.key);
+    if (expandedRow) {
       const detailRow = h('tr', 'schedule-detail-row');
       const detailCell = h('td');
-      detailCell.colSpan = 3;
+      detailCell.colSpan = 4;
       detailCell.append(selectedDetail);
       detailRow.append(detailCell);
-      selectedRow.after(detailRow);
+      expandedRow.after(detailRow);
     }
     cadScheduleData = visibleGroups.map(item => ({
       key:item.key, number:item.number, code:[...item.numbers].join(', '), name:item.name,
@@ -4125,8 +4159,9 @@ await (async function presentation() {
     }));
     const total = cadScheduleData.reduce((sum, item) => sum + item.quantity, 0);
     el('pvCadFurnitureCount').textContent = cadScheduleData.length + '종 · ' + total + ' EA';
-    if (cadSelection) requestAnimationFrame(() => {
-      [...body.querySelectorAll('[data-schedule]')].find(row => row.dataset.schedule === cadSelection.scheduleKey)
+    const scrollKey = cadExpandedKey || cadSelection?.scheduleKey;
+    if (scrollKey) requestAnimationFrame(() => {
+      [...body.querySelectorAll('[data-schedule]')].find(row => row.dataset.schedule === scrollKey)
         ?.scrollIntoView({ block:'start', inline:'nearest' });
     });
   }
@@ -4525,6 +4560,7 @@ await (async function presentation() {
   function resetSelection() {
     selected = null;
     cadSelection = null;
+    cadExpandedKey = null;
     hits.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
     hits.querySelectorAll('.group-hit').forEach(hit => hit.classList.remove('group-hit'));
     hits.querySelector('rect')?.removeAttribute('width');
