@@ -677,7 +677,8 @@ if elevation_parts:
                 if block['loops']:
                     offset = (x, -y)[axis]
                     placements.append((sign * centre[depth], draw_id, offset, -sh['z'],
-                                      str(sh['placement']), str(sh['num'])))
+                                       str(sh['placement']), str(sh['num']),
+                                       block['xmin'] + offset, block['ymin'] - sh['z'], block['w'], block['d']))
                     left = block['xmin'] + offset
                     measures.append((str(sh['num']), left, left + block['w'],
                                      sh['z'] + sh['block']['zmin'], sh['z'] + sh['block']['zmax'], sh['placement']))
@@ -766,7 +767,15 @@ out.append('</defs>')
 out.append('<g id="furniture" stroke-linejoin="round" stroke-linecap="round">')
 for sh in furn:
     xf = ' '.join(f'{v:.4f}' if i < 4 else f'{v:.1f}' for i, v in enumerate(sh['xf']))
-    out.append(f'<use xlink:href="#{sh["block"]["id"]}" href="#{sh["block"]["id"]}" transform="matrix({xf})">'
+    blk = sh['block']
+    obb = xf_apply(sh['xf'], [(blk['xmin'], blk['ymin']), (blk['xmin'] + blk['w'], blk['ymin']),
+                              (blk['xmin'] + blk['w'], blk['ymin'] + blk['d']), (blk['xmin'], blk['ymin'] + blk['d'])])
+    obb_attr = ' '.join(f'{px_:.0f},{py_:.0f}' for px_, py_ in obb)
+    kind_ = kinds[furniture_key(sh)]
+    placement = html.escape(str(sh['placement']), quote=True)
+    out.append(f'<use data-piece="{sh["num"]}" data-placement="{placement}" '
+               f'data-obb="{obb_attr}" data-dim="{kind_["w"]:.0f} {kind_["d"]:.0f}" '
+               f'xlink:href="#{blk["id"]}" href="#{blk["id"]}" transform="matrix({xf})">'
                f'<title>{sh["num"]}. {html.escape(sh["name"])}</title></use>')
 out.append('</g>')
 out.append(f'<g id="openings" fill="#fff" stroke="#3d6fd8" stroke-width="{sw * 1.4:.1f}">')
@@ -913,17 +922,13 @@ for sh in sorted(furn, key=lambda sh: -sh['top']):
     cx, cy, box = spot
     taken.append(box)
     by = cy - (nfs * 0.75 if with_name else 0)
-    placement = html.escape(str(sh['placement']), quote=True)
-    blk = sh['block']                                  # the product's own rectangle (width x depth), turned as placed
-    obb = xf_apply(sh['xf'], [(blk['xmin'], blk['ymin']), (blk['xmin'] + blk['w'], blk['ymin']),
-                              (blk['xmin'] + blk['w'], blk['ymin'] + blk['d']), (blk['xmin'], blk['ymin'] + blk['d'])])
-    obb_attr = ' '.join(f'{px_:.0f},{py_:.0f}' for px_, py_ in obb)
-    kind_ = kinds[furniture_key(sh)]   # the same width and depth as the furniture list
-    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{placement}" data-obb="{obb_attr}" data-dim="{kind_["w"]:.0f} {kind_["d"]:.0f}" cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
+    out.append(f'<circle data-piece="{sh["num"]}" data-placement="{html.escape(str(sh["placement"]), quote=True)}" '
+               f'cx="{cx:.0f}" cy="{by:.0f}" r="{rb:.0f}" fill="#2b3240"/>'
                f'<text x="{cx:.0f}" y="{by:.0f}" font-size="{rb * 1.1:.0f}" fill="#fff" '
                f'dominant-baseline="central">{sh["num"]}</text>')
     if with_name:
-        out.append(f'<text x="{cx:.0f}" y="{by + rb + nfs * 0.8:.0f}" font-size="{nfs:.0f}" font-weight="500" '
+        out.append(f'<text data-edit="P:가구 이름:{sh["num"]}" x="{cx:.0f}" y="{by + rb + nfs * 0.8:.0f}" '
+                   f'font-size="{nfs:.0f}" font-weight="500" '
                    f'fill="#4b5160" dominant-baseline="central">{html.escape(name)}</text>')
 out.append('</g>')
 
@@ -1079,7 +1084,7 @@ if order:
                    f'<circle cx="{x + lfs * .75:.0f}" cy="{y + furniture_row_h / 2:.0f}" r="{lfs * .6:.0f}" fill="#2b3240"/>'
                    f'<text x="{x + lfs * .75:.0f}" y="{y + furniture_row_h / 2:.0f}" fill="#fff" font-size="{lfs * .7:.0f}" font-weight="700" '
                    f'text-anchor="middle" dominant-baseline="central">{k["num"]}</text>'
-                   f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * .8:.0f}" font-size="{lfs * .78:.0f}" dominant-baseline="central" font-weight="500">'
+                   f'<text data-edit="P:가구 이름:{k["num"]}" x="{x + lfs * 1.7:.0f}" y="{y + lfs * .8:.0f}" font-size="{lfs * .78:.0f}" dominant-baseline="central" font-weight="500">'
                    f'{html.escape(short(k["name"], 28))} <tspan fill="#344b7a" font-weight="700">× {k["count"]}</tspan></text>'
                    f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * 1.55:.0f}" font-size="{lfs * .62:.0f}" fill="#6b7079" '
                    f'dominant-baseline="central">{html.escape(size)} · {html.escape(short(room_label, 20))}</text>')
@@ -1248,8 +1253,9 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
                f'transform="translate({dx:.2f} {dy:.2f})" stroke-linejoin="round">'
                f'<path fill="none" stroke="#838e9e" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
                f'<path fill="none" stroke="#b1bac7" stroke-width="{sw*.7:.1f}" d="{" ".join(path(l,False) for l in view["lines"])}"/>')
-    for _, draw_id, x, y, placement, number in placements:
+    for _, draw_id, x, y, placement, number, bx, by, bw, bh in placements:
         out.append(f'<use data-piece="{number}" data-placement="{html.escape(placement, quote=True)}" '
+                   f'data-view-box="{bx:.2f} {by:.2f} {bw:.2f} {bh:.2f}" '
                    f'href="#{draw_id}" xlink:href="#{draw_id}" x="{x:.1f}" y="{y:.1f}"/>')
     out.append('</g>')
     tags = []
