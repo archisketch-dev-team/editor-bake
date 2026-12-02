@@ -732,11 +732,10 @@ def short(text, n):
     return text if len(text) <= n else text[:n - 1] + '…'
 
 
-plan_box = (x0 - pad, y0 - pad, W + 2 * pad, H + 2 * pad + unit * 9)
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
        f'viewBox="{vb[0]:.0f} {vb[1]:.0f} {vb[2]:.0f} {vb[3]:.0f}" '
        f'data-mm-per-meter="{MM * 10:.8f}" data-unit="{unit:.2f}" data-sw="{sw:.2f}" data-fs="{fs:.2f}" '
-       f'data-plan-box="{plan_box[0]:.1f} {plan_box[1]:.1f} {plan_box[2]:.1f} {plan_box[3]:.1f}" '
+       f'data-plan-box="{sheet_x:.1f} {sheet_y0:.1f} {sheet_w:.1f} {sheet_h:.1f}" '
        f'width="{vb[2] / 100:.2f}mm" height="{vb[3] / 100:.2f}mm" '          # printed at 1:100
        f'font-family="Pretendard, Apple SD Gothic Neo, Noto Sans KR, sans-serif">',
        '<title>인테리어 도면</title>',

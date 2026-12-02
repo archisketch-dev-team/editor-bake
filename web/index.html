@@ -2822,6 +2822,9 @@ await (async function presentation() {
   .pv-cad-export { display:flex; gap:6px; margin-left:auto; }
   .pv-cad-export .pv-btn { height:30px; padding:0 9px; font-size:12px; }
   .pv-cad-table-wrap { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
+  /* <details> children live in an anonymous ::details-content box, so the wrap never
+     becomes a flex item of the schedule. Release it when the schedule is open. */
+  .pv.pv-cad-mode .pv-info .pv-cad-schedule[open]::details-content { display:contents; }
   .pv-cad-table { table-layout:fixed; width:100%; font-size:12px; }
   .pv-cad-table th, .pv-cad-table td { padding:8px 7px; white-space:normal; line-height:1.45; overflow-wrap:anywhere; }
   .pv-cad-table th:nth-child(1), .pv-cad-table td:nth-child(1) { width:38px; }
@@ -2871,6 +2874,8 @@ await (async function presentation() {
       height:min(46dvh,calc(100% - var(--top) - 160px)); max-height:none; padding:8px 12px calc(10px + env(safe-area-inset-bottom)); border-radius:18px; }
     .pv.pv-cad-mode .pv-info .pv-ih h2 { font-size:13px; }
     .pv.pv-cad-mode .pv-info .pv-cad-schedule > summary { min-height:36px; }
+    .pv.pv-cad-mode .pv-info .pv-cad-docinfo[open] { flex:0 1 30%; }
+    .pv.pv-cad-mode .pv-info .pv-cad-selected-detail { max-height:80px; }
     .pv-cad-export { margin-left:0; }
     .pv-cad-export .pv-btn { height:32px; }
   }
@@ -3270,8 +3275,9 @@ await (async function presentation() {
     if (touring && !fromTour) setTour(false);            // a room pick ends the tour
     active = r;
     if (!keepSel) resetSelection();
+    if (cad.on && !viewMenu.hidden) viewMenu.value = planLabel;
     refreshUi();
-    if (cad.on) { if (!viewMenu.hidden) viewMenu.value = planLabel; cad.fit(r); return; }
+    if (cad.on) { cad.fit(r); return; }
     if (mode === 'plan') {
       const p = planPose(r ? V(r.min) : planBox.min, r ? V(r.max) : planBox.max, r ? 1.15 : 1.04);
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();   // planClip() again on arrival
@@ -3474,10 +3480,11 @@ await (async function presentation() {
   // ---- 도면 (CAD): web/plan.svg from pipeline/scene_plan.py (walls cut at 1 m, doors, furniture, area, size,
   // dimensions; 1 unit = 1 mm, x = viewer X, y = viewer Z). Drag pans, wheel / pinch zooms, room chips zoom in.
   // a wide plan on a tall phone screen (or the other way) is turned 90° so it fills the screen
-  const cad = { on: false, s: 1, x: 0, y: 0, rot: 0, vb: null, mmPerMeter: 1000 };
+  const cad = { on: false, s: 1, x: 0, y: 0, rot: 0, vb: null, mmPerMeter: 1000, room: null };
   const cadBox = el('pvCad'), cadImg = el('pvCadImg');
   const sheet = el('pvCadSheet'), hits = el('pvCadHits');
   const planLabel = '가구 배치 평면도';
+  const allLabel = '전체 도면';
   const viewMenu = el('pvCadView'), viewBoxes = new Map();
   const cadDetails = el('pvCadDetails');
   const cadFile = 'plan.svg', cadEditKey = 'scene-bake:cad:' + new URL(cadFile, location.href).pathname;
@@ -3485,7 +3492,7 @@ await (async function presentation() {
   let cadInfoOpen = false, cadPanelOpen = innerWidth > 760;
   let cadScheduleData = [];
   const cadScheduleByNumber = new Map(), cadScheduleByPlacement = new Map();
-  const cadHitByNumber = new Map(), cadHitByPlacement = new Map();
+  const cadHitByBadge = new WeakMap();
   let cadEdits = {};
   const cadFields = new Map();
   const cadLogoKey = cadEditKey + ':logo';
@@ -3564,22 +3571,28 @@ await (async function presentation() {
   const svgNode = name => document.createElementNS(SVGNS, name);
   cadDetails.onclick = () => {
     cadPanelOpen = !cadPanelOpen;
-    if (cad.on && !viewMenu.hidden && viewMenu.value !== planLabel) {
+    if (cad.on && !viewMenu.hidden && viewMenu.value !== planLabel && viewMenu.value !== allLabel) {
       cadInfoOpen = cadPanelOpen;
       el('pvCadInfoDisclosure').open = cadInfoOpen;
     }
     renderInfo();
-    cad.fit(active);
+    cad.fit();
   };
-  el('pvCadInfoDisclosure').addEventListener('toggle', () => {
-    cadInfoOpen = el('pvCadInfoDisclosure').open;
-    if (cadInfoOpen) cadPanelOpen = true;
-    renderInfo(); cad.fit(active);
+  el('pvCadInfoDisclosure').addEventListener('toggle', event => {
+    const open = event.currentTarget.open;
+    // A drawing tap has already opened the editor on the chosen field.
+    if (cadInfoOpen !== open) {
+      cadInfoOpen = open;
+      if (open) cadPanelOpen = true;
+      renderInfo();
+    }
+    cad.fit();
   });
   let selectNumber = () => {};
   const cadBadgePieces = new WeakMap();
   const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
-  cad.fit = r => {
+  cad.fit = (r = cad.room) => {
+    cad.room = r;
     if (!cad.vb || !cadImg.naturalWidth) return;
     const [vx, vy, vw, vh] = cad.vb;
     const viewBox = viewBoxes.get(viewMenu.value) || cad.vb;
@@ -3625,7 +3638,7 @@ await (async function presentation() {
         const hint = el('pvHint');
         hint.textContent = matchMedia('(pointer:coarse)').matches ? '드래그로 이동 · 두 손가락으로 확대' : '드래그로 이동 · 휠로 확대';
         hint.style.opacity = '1'; clearTimeout(hint._t); hint._t = setTimeout(() => { hint.style.opacity = '0'; }, 3000);
-        cad.fit(active);
+        cad.fit(null);
       }
     }
     if (!toCad) setPlan(view === 'plan');
@@ -3670,10 +3683,14 @@ await (async function presentation() {
     cad.sw = Number(doc.documentElement.getAttribute('data-sw')) || cad.unit * .08;
     const planBox = doc.documentElement.getAttribute('data-plan-box');
     if (planBox) {
-      viewBoxes.set(planLabel, planBox.split(' ').map(Number));
+      // Compact plan boxes in existing bakes omit the tables and title block.
+      const planSheet = doc.documentElement.querySelector(':scope > rect[fill="#fff"]');
+      const sheetBox = ['x', 'y', 'width', 'height'].map(attr => Number(planSheet?.getAttribute(attr)));
+      const hasFullSheet = sheetBox[3] > 0 && sheetBox.slice(0, 3).every((n, i) => Math.abs(n - cad.vb[i]) < 1);
+      viewBoxes.set(planLabel, hasFullSheet ? sheetBox : planBox.split(' ').map(Number));
       for (const item of doc.querySelectorAll('[data-view-name]'))
         viewBoxes.set(item.dataset.viewName, item.dataset.box.split(' ').map(Number));
-      viewBoxes.set('전체 도면', cad.vb);
+      viewBoxes.set(allLabel, cad.vb);
       for (const label of viewBoxes.keys()) viewMenu.add(new Option(label, label));
       viewMenu.hidden = false;
       viewMenu.onchange = () => { clearSel(); renderCadFurniture(); cad.fit(null); dashSync(); };
@@ -3710,6 +3727,7 @@ await (async function presentation() {
       cadSelection = { number, name: row.dataset.name, count: count || Number(row.dataset.count) || 1,
         size: row.dataset.size, room: roomName, scheduleKey, placement };
       cadExpandedKey = scheduleKey;
+      const panelWasClosed = !cadPanelOpen;
       cadPanelOpen = true;
       const box = row.querySelector('rect');
       for (const attr of ['x', 'y', 'width', 'height']) highlight.setAttribute(attr, box.getAttribute(attr));
@@ -3721,8 +3739,8 @@ await (async function presentation() {
       const piece = match || (sameName.length === 1 && sameName[0]);
       if (piece) selectPiece(piece, false, true);
       else refreshUi();
+      if (panelWasClosed) cad.fit();
     };
-    cadHitByNumber.clear(); cadHitByPlacement.clear();
     for (const src of doc.querySelectorAll('circle[data-piece]')) {
       const number = src.dataset.piece, row = rows.get(number);
       if (!row) continue;
@@ -3730,6 +3748,8 @@ await (async function presentation() {
       if (src.dataset.obb) {
         const body = svgNode('polygon');
         body.setAttribute('points', src.dataset.obb);
+        body.dataset.obb = src.dataset.obb;
+        if (src.dataset.dim) body.dataset.dim = src.dataset.dim;
         body.dataset.number = number; body.dataset.placement = placement;
         body.setAttribute('tabindex', '0'); body.setAttribute('role', 'button');
         body.setAttribute('aria-label', number + '번 ' + row.dataset.name + ' 가구 본체');
@@ -3769,8 +3789,7 @@ await (async function presentation() {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNumber(badge); }
       };
       hits.append(badge);
-      if (!cadHitByNumber.has(number)) cadHitByNumber.set(number, badge);
-      if (placement) cadHitByPlacement.set(placement, badge);
+      cadHitByBadge.set(src, badge);
       for (const attr of ['obb', 'ext', 'dim']) if (src.dataset[attr]) badge.dataset[attr] = src.dataset[attr];
     }
     hits.append(dimLayer);
@@ -3786,7 +3805,7 @@ await (async function presentation() {
     }
     cadImg.onload = () => {
       cadImg.onload = null;
-      if (cad.on) cad.fit(active);
+      if (cad.on) cad.fit();
     };
     applyCadEdits();
   }).catch(noPlan);
@@ -3915,7 +3934,7 @@ await (async function presentation() {
     cad.x = x - (x - cad.x) * f + dx; cad.y = y - (y - cad.y) * f + dy; cad.s = s; cadApply();
   }
   cadBox.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
-  addEventListener('resize', () => { if (cad.on) cad.fit(active); });
+  addEventListener('resize', () => { if (cad.on) cad.fit(); });
   el('pvCadFit').onclick = () => cad.fit(null);
 
   chip('3D 보기', () => setView('3d'), { view: '3d' }, I.cube).classList.add('on');
@@ -3944,7 +3963,7 @@ await (async function presentation() {
     panel.hidden = !onCadView;
     if (!onCadView) return;
     if (!panel.dataset.bound) {
-      panel.addEventListener('toggle', () => { if (cad.on) cad.fit(null); });
+      panel.addEventListener('toggle', () => { if (cad.on) cad.fit(); });
       panel.dataset.bound = 'true';
     }
     const filter = el('pvCadRoom'), body = el('pvCadFurnitureRows');
@@ -4046,9 +4065,12 @@ await (async function presentation() {
         tr.append(txt('td', 'schedule-symbol', item.number), nameCell,
           txt('td', 'schedule-count', 'x ' + item.count + ' EA'), toggleCell);
         const focus = () => {
-          const target = item.targets.find(member => !filter.value || member.room === filter.value) || item.targets[0];
+          const inRoom = item.targets.filter(member => !filter.value || member.room === filter.value);
+          const targets = inRoom.length ? inRoom : item.targets;
+          const elevation = cadData?.elevations?.[viewMenu.value] ? viewMenu.value : undefined;
+          const target = targets.find(member => member.badge.dataset.elevation === elevation) || targets[0];
           const placement = target?.badge.dataset.placement || '';
-          const hit = cadHitByPlacement.get(placement) || cadHitByNumber.get(target?.badge.dataset.piece || '');
+          const hit = target && cadHitByBadge.get(target.badge);
           if (cadSelection?.scheduleKey === item.key && cadSelection?.placement === placement) {
             if (cadExpandedKey !== item.key) { cadExpandedKey = item.key; refreshUi(); }
             return;
@@ -4328,13 +4350,14 @@ await (async function presentation() {
     if (!active) list.scrollTop = 0;
   }
   function renderCadInfo(body) {
-    const elevation = cadData.elevations?.[viewMenu.value];
+    const view = viewMenu.value;
+    const elevation = cadData.elevations?.[view];
     const plan = cadData.plan;
     const code = elevation?.code || 'P';
     const mm = value => fmt(value) + ' mm';
     const size = values => values.map(fmt).join(' × ') + ' mm';
-    const heading = elevation ? cadEdits[code + ':도면 제목'] || viewMenu.value
-      : viewMenu.value === '전체 도면' ? viewMenu.value : '가구 배치 평면도';
+    const heading = elevation ? cadEdits[code + ':도면 제목'] || view
+      : view === allLabel ? view : planLabel;
     const summary = h('dl');
     const rows = elevation
       ? [['도면 번호', 'E-0' + (code === 'A' ? 1 : 2)], ['모델 폭', mm(elevation.width)],
@@ -4378,7 +4401,13 @@ await (async function presentation() {
       list('가구 치수', [...cadDocument.querySelectorAll('[data-row]')].map(row =>
         row.dataset.row + '. ' + row.dataset.name + ' · ' + row.dataset.size + ' · ' + row.dataset.count + '개'));
     }
-    const fields = [...cadFields].filter(([key]) => key.startsWith(code + ':') || viewMenu.value === '전체 도면');
+    const openingSchedule = cadDocument.getElementById('opening-schedule');
+    const fields = [...cadFields].filter(([key, { node }]) => {
+      if (viewMenu.hidden || view === allLabel || key === cadFocus) return true;
+      const inOpeningSchedule = openingSchedule?.contains(node);
+      if (view === openingSchedule?.dataset.viewName) return inOpeningSchedule;
+      return key.startsWith(code + ':') || key === 'P:프로젝트' || (!elevation && inOpeningSchedule);
+    });
     const logoBox = h('details'), logoBody = h('div'), logoFile = h('input'), logoStatus = txt('small', '', ''), logoRemove = txt('button', 'pv-btn', '로고 삭제');
     const logoPreview = h('img', 'pv-logo-prev');
     logoBody.style.display = 'grid'; logoBody.style.gap = '8px'; logoBody.style.marginTop = '8px';
@@ -4434,7 +4463,8 @@ await (async function presentation() {
     const sheetName = { P:'D-01', A:'E-01', B:'E-02' };
     for (const [key, field] of fields) {
       const parts = key.split(':');
-      const label = (viewMenu.value === '전체 도면' ? [sheetName[parts[0]] || parts[0]] : []).concat(parts.slice(1)).map(k => sideName[k] || k).join(' · ');
+      const sheetLabel = openingSchedule?.contains(field.node) ? openingSchedule.dataset.viewName : sheetName[parts[0]] || parts[0];
+      const label = (view === allLabel ? [sheetLabel] : []).concat(parts.slice(1)).map(k => sideName[k] || k).join(' · ');
       select.add(new Option(label.endsWith(field.original) ? label : label + ' (' + field.original + ')', key));
     }
     const loadField = () => {
@@ -4483,7 +4513,7 @@ await (async function presentation() {
     const box = el('pvInfo');
     const hasSelection = !!(selected || cadSelection);
     const onCadView = cad.on && !!cadDocument;
-    const showCad = cad.on && !!cadData && cadInfoOpen && !hasSelection;
+    const showCad = cad.on && !!cadData && cadInfoOpen;
     const shown = onCadView ? cadPanelOpen : hasSelection || showCad;
     box.classList.toggle('show', shown);
     box.classList.toggle('pv-info-cad', onCadView || !!cadSelection || showCad);
