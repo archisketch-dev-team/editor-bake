@@ -2873,7 +2873,7 @@ await (async function presentation() {
   .pv .pv-edit-actions .pv-btn { flex:1 1 max-content; min-height:36px; height:auto; padding:7px 10px;
     white-space:normal; line-height:1.35; font-size:12px; }
   .schedule-rename.pv-btn { min-height:28px; height:auto; font-size:11px; padding:3px 6px; margin-top:4px; }
-  .pv-cad-sheet-tabs, .pv-cad-sheet-summary, .pv-cad-more > summary, #pvCadMobileDl { display:none; }
+  .pv-cad-sheet-tabs, .pv-cad-sheet-summary, .pv-cad-thumb, .pv-cad-more > summary, #pvCadMobileDl { display:none; }
   #pvCad .group-hit[data-number] { stroke:#3030dc; stroke-width:2px; fill:#3030dc12; }
   @media (max-width:760px) {
     .pv.pv-cad-mode .pv-cadbar, .pv-dash .pv.pv-cad-mode .pv-cadbar {
@@ -2884,20 +2884,32 @@ await (async function presentation() {
     .pv.pv-cad-mode #pvCadView { flex:1 1 0; min-width:0; width:0; }
     .pv.pv-cad-mode #pvCadFit svg, .pv.pv-cad-mode #pvCadDl { display:none; }
     .pv.pv-cad-mode .pv-info { left:8px; right:8px; top:auto; bottom:var(--cad-sheet-bottom, 78px);
-      width:auto; height:116px; max-height:var(--cad-sheet-limit, 50dvh); padding:8px 10px;
+      width:auto; height:100px; max-height:var(--cad-sheet-limit, 50dvh); padding:8px 10px;
       gap:6px; border-radius:16px; }
     .pv.pv-cad-mode .pv-info[data-cad-height="middle"] { height:min(42dvh, 340px); }
     .pv.pv-cad-mode .pv-info h3.pv-cad-selected-title { font-size:14px; line-height:1.4; }
     .pv.pv-cad-mode .pv-info[data-cad-height="full"] { height:min(60dvh, 520px); }
     .pv.pv-cad-mode .pv-info .pv-ih, .pv.pv-cad-mode .pv-info .pv-handle,
     .pv.pv-cad-mode .pv-cad-schedule > summary, .pv.pv-cad-mode .pv-cad-docinfo > summary { display:none; }
+    .pv.pv-cad-mode .pv-info[data-cad-height="compact"] .pv-handle {
+      display:block; flex:none; width:36px; height:4px; margin:0 auto; border-radius:4px; background:#c9c9d4;
+    }
     .pv-info-cad .pv-cad-sheet-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) auto;
       gap:3px; flex:none; }
     .pv-cad-sheet-tabs .pv-btn, .pv-cad-sheet-summary .pv-btn { min-width:0; height:36px; padding:0 6px;
       white-space:nowrap; font-size:12px; }
     .pv-cad-sheet-tabs button[aria-pressed=true] { color:var(--brand); background:#efedff; }
     .pv-info-cad .pv-cad-sheet-summary:not([hidden]) { display:flex; align-items:center; gap:6px; flex:1; min-height:0; }
-    .pv-cad-sheet-summary > div { flex:1; min-width:0; }
+    .pv-cad-sheet-summary > div:first-child { flex:1; min-width:0; }
+    .pv-cad-sheet-summary b { color:var(--brand); }
+    .pv-cad-thumb:not(:empty) { display:grid; place-items:center; width:70px; height:32px;
+      margin-top:4px; background:#f5f4f8; border:1px solid var(--line); border-radius:6px; }
+    .pv-cad-thumb svg { display:block; width:100%; height:100%; }
+    .pv-cad-detail-summary { display:flex; align-items:start; gap:8px; }
+    .pv-cad-detail-summary > div:last-child { flex:1; min-width:0; }
+    .pv-cad-detail-summary .pv-cad-thumb { width:66px; height:59px; margin-top:0; }
+    .pv-cad-summary-actions { display:grid; gap:4px; }
+    .pv-cad-summary-actions .pv-btn { height:34px; padding:0 10px; }
     .pv-cad-sheet-summary b, .pv-cad-sheet-summary small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
     .pv-cad-sheet-summary small { color:var(--sub); margin-top:3px; }
     .pv.pv-cad-mode .pv-info .pv-cad-docinfo { flex:1; min-height:0; max-height:none; overflow:auto; }
@@ -3036,8 +3048,12 @@ await (async function presentation() {
         <button class="pv-btn" data-pane="selection">선택 가구</button><button class="pv-btn" data-pane="list">가구 목록</button>
         <button class="pv-btn" data-pane="info">도면 정보</button><button class="pv-btn" id="pvCadCollapse" aria-label="시트 접기">−</button>
       </div>
-      <div class="pv-cad-sheet-summary" id="pvCadSummary" hidden><div><b id="pvCadSummaryName"></b><small id="pvCadSummarySize"></small></div>
-        <button class="pv-btn" id="pvCadSummaryExpand">상세 보기</button></div>
+      <div class="pv-cad-sheet-summary" id="pvCadSummary" hidden><div><b id="pvCadSummaryName"></b><small id="pvCadSummarySize"></small>
+        <div class="pv-cad-thumb" id="pvCadSummaryThumb" aria-hidden="true"></div></div>
+        <div class="pv-cad-summary-actions">
+          <button class="pv-btn" id="pvCadSummaryList">가구 목록</button>
+          <button class="pv-btn" id="pvCadSummaryExpand">상세 보기</button>
+        </div></div>
       <div id="pvCadMobileDetail" class="pv-cad-selected-detail-slot"></div>
       <details class="pv-cad-schedule" id="pvCadFurniture" open hidden>
         <summary>가구 일람표 <small id="pvCadFurnitureCount"></small></summary>
@@ -3532,6 +3548,7 @@ await (async function presentation() {
     button.onclick = () => setCadPane(button.dataset.pane);
   }
   el('pvCadSummaryExpand').onclick = () => setCadPane('selection');
+  el('pvCadSummaryList').onclick = () => setCadPane('list');
   el('pvCadCollapse').onclick = () => {
     if (cadHeight === 'compact' || !cadSelection) { cadPanelOpen = false; renderInfo(); }
     else setCadPane('selection', 'compact');
@@ -3762,7 +3779,7 @@ await (async function presentation() {
     if (isPhone()) {
       if (bar.height) o.T = Math.max(o.T, bar.bottom + 8);
       if (panel.height) o.B = Math.min(o.B, panel.top - 8);
-      o.B = Math.min(o.B, el('pvDock').getBoundingClientRect().top - 130);
+      o.B = Math.min(o.B, el('pvDock').getBoundingClientRect().top - 114);
     } else {
       if (panel.width) o.R = Math.min(o.R, panel.left - 8);
       if (bar.height) o.B = Math.min(o.B, bar.top - 8);
@@ -4335,6 +4352,81 @@ await (async function presentation() {
     const expandedItem = detailKey && grouped.get(detailKey);
     selectedDetail.hidden = !expandedItem;
     selectedDetail.replaceChildren();
+    const miniView = (item, title, label) => {
+      const card = h('div', 'schedule-view');
+      card.append(txt('b', '', label));
+      const placement = cadSelection?.placement || item.targets[0]?.badge.dataset.placement;
+      const group = title
+        ? [...cadDocument.querySelectorAll('g[data-elevation]')].find(node => node.dataset.elevation === title)
+        : cadDocument.getElementById('furniture');
+      const candidates = [...(group?.querySelectorAll('use') || [])].filter(node =>
+        item.numbers.has(node.dataset.piece || node.querySelector('title')?.textContent.split('.')[0]));
+      const use = candidates.find(node => node.dataset.placement === placement) || candidates[0];
+      const href = use?.getAttribute('href') || use?.getAttributeNS(XLINK, 'href');
+      const definition = href?.startsWith('#') ? cadDocument.getElementById(href.slice(1)) : null;
+      const svg = svgNode('svg');
+      let bounds, sizePrefix = '';
+      if (definition?.localName === 'g') {
+        const geometry = svgNode('g');
+        geometry.setAttribute('stroke-linejoin', 'round');
+        const paths = definition.querySelectorAll(':scope > path[d]');
+        for (const source of paths) {
+          const path = svgNode('path');
+          for (const key of ['d', 'fill', 'fill-rule', 'stroke', 'stroke-width'])
+            if (source.hasAttribute(key)) path.setAttribute(key, source.getAttribute(key));
+          geometry.append(path);
+        }
+        if (paths.length) {
+          svg.append(geometry);
+          const generated = use.dataset.viewBox?.split(/\s+/).map(Number);
+          if (generated?.length === 4) {
+            bounds = [generated[0] - Number(use.getAttribute('x')), generated[1] - Number(use.getAttribute('y')), generated[2], generated[3]];
+          } else {
+            // Older plans already have the paths even when their number marker was suppressed.
+            svg.style.cssText = 'position:fixed;visibility:hidden;width:100px;height:100px';
+            document.body.append(svg);
+            try {
+              const bb = geometry.getBBox();
+              bounds = [bb.x, bb.y, bb.width, bb.height];
+            } finally { svg.remove(); svg.removeAttribute('style'); }
+          }
+        }
+      }
+      if (!bounds?.every(Number.isFinite) || !(bounds[2] > 0 && bounds[3] > 0)) {
+        if (!title) return card;
+        const matched = item.targets.find(member => member.piece && member.badge.dataset.placement === placement)?.piece;
+        const size = (matched ? sizeOf(matched) : item.size).replaceAll(',', '').match(/\d+(?:\.\d+)?/g)?.map(Number);
+        const w = size?.[label === '정면' ? 0 : 1], height = size?.[2];
+        svg.replaceChildren();
+        if (w > 0 && height > 0) {
+          bounds = [0, 0, w, height];
+          const rect = svgNode('rect');
+          rect.setAttribute('width', w); rect.setAttribute('height', height);
+          rect.setAttribute('fill', '#fff'); rect.setAttribute('stroke', '#303846');
+          rect.setAttribute('stroke-width', Math.max(w, height) * .012);
+          svg.append(rect);
+          sizePrefix = '규격 기준 · ';
+        } else bounds = null;
+      }
+      if (bounds) {
+        const [x, y, w, height] = bounds, pad = Math.max(w, height) * .1;
+        svg.setAttribute('viewBox', [x-pad, y-pad, w+pad*2, height+pad*2].join(' '));
+        svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', label + ' 가구 보기');
+        card.append(svg, txt('span', '', sizePrefix + fmt(w) + ' × ' + fmt(height) + ' mm'));
+      } else card.append(txt('div', 'schedule-view-empty', '가구 도형과 규격이 없습니다.'));
+      return card;
+    };
+    const previewImage = (item, front) => {
+      const svg = front.querySelector('svg');
+      const [, , width, height] = svg?.getAttribute('viewBox').split(' ').map(Number) || [];
+      // A rug's elevation is almost a line. Use its plan footprint for the thumbnail.
+      const image = width > height * 4 ? miniView(item, null, '평면').querySelector('svg') || svg : svg;
+      return image?.cloneNode(true);
+    };
+    const summaryThumb = el('pvCadSummaryThumb');
+    const compactItem = phone && cadPane === 'selection' && cadHeight === 'compact' && grouped.get(cadSelection?.scheduleKey);
+    const compactImage = compactItem && previewImage(compactItem, miniView(compactItem, '실내 정면도', '정면'));
+    summaryThumb.replaceChildren(...(compactImage ? [compactImage] : []));
     if (expandedItem) {
       const roomText = filter.value || expandedItem.roomNames
         .map(room => room + ' · x ' + expandedItem.roomCounts[room] + ' EA').join(' / ');
@@ -4348,72 +4440,21 @@ await (async function presentation() {
       addStat('규격', expandedItem.size);
       addStat('수량', 'x ' + expandedItem.count + ' EA');
       addStat('배치 공간', roomText);
-      selectedDetail.append(heading, stats, txt('p', 'schedule-view-title', '정면 · 측면 보기'));
+      const front = miniView(expandedItem, '실내 정면도', '정면');
+      if (phone) {
+        const summary = h('div', 'pv-cad-detail-summary');
+        const thumb = h('div', 'pv-cad-thumb');
+        thumb.setAttribute('aria-hidden', 'true');
+        const image = previewImage(expandedItem, front);
+        if (image) thumb.append(image);
+        const copy = h('div');
+        copy.append(heading, stats);
+        summary.append(thumb, copy);
+        selectedDetail.append(summary);
+      } else selectedDetail.append(heading, stats);
       const views = h('div', 'schedule-view-list');
-      const miniView = (title, label) => {
-        const card = h('div', 'schedule-view');
-        card.append(txt('b', '', label));
-        const placement = cadSelection?.placement || expandedItem.targets[0]?.badge.dataset.placement;
-        const group = [...cadDocument.querySelectorAll('g[data-elevation]')].find(node => node.dataset.elevation === title);
-        const candidates = [...(group?.querySelectorAll('use[data-piece]') || [])]
-          .filter(node => expandedItem.numbers.has(node.dataset.piece));
-        const use = candidates.find(node => node.dataset.placement === placement) || candidates[0];
-        const href = use?.getAttribute('href') || use?.getAttributeNS(XLINK, 'href');
-        const definition = href?.startsWith('#') ? cadDocument.getElementById(href.slice(1)) : null;
-        const svg = svgNode('svg');
-        let bounds, sizePrefix = '';
-        if (definition?.localName === 'g') {
-          const geometry = svgNode('g');
-          geometry.setAttribute('stroke-linejoin', 'round');
-          const paths = definition.querySelectorAll(':scope > path[d]');
-          for (const source of paths) {
-            const path = svgNode('path');
-            for (const key of ['d', 'fill', 'fill-rule', 'stroke', 'stroke-width'])
-              if (source.hasAttribute(key)) path.setAttribute(key, source.getAttribute(key));
-            geometry.append(path);
-          }
-          if (paths.length) {
-            svg.append(geometry);
-            const generated = use.dataset.viewBox?.split(/\s+/).map(Number);
-            if (generated?.length === 4) {
-              bounds = [generated[0] - Number(use.getAttribute('x')), generated[1] - Number(use.getAttribute('y')), generated[2], generated[3]];
-            } else {
-              // Older plans already have the paths even when their number marker was suppressed.
-              svg.style.cssText = 'position:fixed;visibility:hidden;width:100px;height:100px';
-              document.body.append(svg);
-              try {
-                const bb = geometry.getBBox();
-                bounds = [bb.x, bb.y, bb.width, bb.height];
-              } finally { svg.remove(); svg.removeAttribute('style'); }
-            }
-          }
-        }
-        if (!bounds?.every(Number.isFinite) || !(bounds[2] > 0 && bounds[3] > 0)) {
-          const matched = expandedItem.targets.find(member => member.piece && member.badge.dataset.placement === placement)?.piece;
-          const size = (matched ? sizeOf(matched) : expandedItem.size).replaceAll(',', '').match(/\d+(?:\.\d+)?/g)?.map(Number);
-          const w = size?.[label === '정면' ? 0 : 1], height = size?.[2];
-          svg.replaceChildren();
-          if (w > 0 && height > 0) {
-            bounds = [0, 0, w, height];
-            const rect = svgNode('rect');
-            rect.setAttribute('width', w); rect.setAttribute('height', height);
-            rect.setAttribute('fill', '#fff'); rect.setAttribute('stroke', '#303846');
-            rect.setAttribute('stroke-width', Math.max(w, height) * .012);
-            svg.append(rect);
-            sizePrefix = '규격 기준 · ';
-          } else bounds = null;
-        }
-        if (bounds) {
-          const [x, y, w, height] = bounds, pad = Math.max(w, height) * .1;
-          svg.setAttribute('viewBox', [x-pad, y-pad, w+pad*2, height+pad*2].join(' '));
-          svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', label + ' 가구 보기');
-          card.append(svg, txt('span', '', sizePrefix + fmt(w) + ' × ' + fmt(height) + ' mm'));
-        } else card.append(txt('div', 'schedule-view-empty', '가구 도형과 규격이 없습니다.'));
-        views.append(card);
-      };
-      miniView('실내 정면도', '정면');
-      miniView('실내 우측면도', '측면');
-      selectedDetail.append(views);
+      views.append(front, miniView(expandedItem, '실내 우측면도', '측면'));
+      selectedDetail.append(txt('p', 'schedule-view-title', '정면 · 측면 보기'), views);
     }
     const expandedRow = expandedItem && [...body.querySelectorAll('[data-schedule]')]
       .find(row => row.dataset.schedule === expandedItem.key);
@@ -4788,7 +4829,7 @@ await (async function presentation() {
     disclosure.hidden = phoneCad && !showCad;
     if (phoneCad) disclosure.open = showCad;
     else if (!isPhone()) disclosure.open = cadInfoOpen;
-    el('pvCadSheetTabs').hidden = !phoneCad;
+    el('pvCadSheetTabs').hidden = !phoneCad || cadHeight === 'compact';
     for (const button of el('pvCadSheetTabs').querySelectorAll('[data-pane]'))
       button.setAttribute('aria-pressed', String(button.dataset.pane === cadPane));
     el('pvCadSummary').hidden = !(phoneCad && cadPane === 'selection' && (cadHeight === 'compact' || !cadSelection));
