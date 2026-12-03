@@ -398,7 +398,18 @@ const mergeCore = /* glsl */`
   varying vec2 vUv0; varying vec2 vUv1; varying vec3 vPosW; varying vec3 vNrmW;
   #include <common>
   #include <logdepthbuf_pars_fragment>
-  vec3 envAt(vec3 R, float rough) {
+  // GGX lobe -> level of the box-filtered capture cube (three.js PMREM roughnessToMip; its mip m is a face of 2^m px,
+  // here level = log2(size) - m). rough * 6 kept a roughness-0.6 sofa at level 3.6 (21 px faces): the room showed as a
+  // sharp image on every piece of furniture, as if its roughness were 0 (BDCG 2026-12-03). Now 0.6 -> level 7.5.
+  float ggxLod(float r) {
+    float m = r >= 0.8 ? mix(-1.0, -2.0, (r - 0.8) / 0.2)
+            : r >= 0.4 ? mix(2.0, -1.0, (r - 0.4) / 0.4)
+            : r >= 0.305 ? mix(3.0, 2.0, (r - 0.305) / 0.095)
+            : r >= 0.21 ? mix(4.0, 3.0, (r - 0.21) / 0.095)
+            : -2.0 * log2(1.16 * max(r, 1e-3));
+    return log2(float(textureSize(uEnvCube, 0).x)) - m;
+  }
+  vec3 envAt(vec3 R, float lod) {
     if (uEnvRoom < 0.5) return vec3(0.0);
     // Box projection: the cube was captured at the room centre; the ray from THIS point
     // is cut at the room's walls and that wall point is looked up from the probe, so a
@@ -412,7 +423,7 @@ const mergeCore = /* glsl */`
       Rb = vPosW + R * d - uProbePos;
       if (dot(Rb, Rb) < 1e-8) Rb = R;
     }
-    return textureLod(uEnvCube, Rb, rough * 6.0).rgb;   // render-target cube: no x flip
+    return textureLod(uEnvCube, Rb, lod).rgb;   // render-target cube: no x flip
   }
   // normal map in the reflection (screen-derivative tangent frame, no tangents in the glb)
   vec3 bumped(vec3 N, vec2 uv) {
@@ -428,7 +439,8 @@ const mergeCore = /* glsl */`
   }
   // Environment specular (split-sum, Karis mobile env BRDF). Every surface gets a little:
   // roughness is capped at 0.8 for the lobe so matte walls / floors still show a soft sheen.
-  vec3 envSpec(vec3 base, float rough, float metal, vec2 t, bool useNormal) {
+  // ggx: furniture (material roughness -> GGX blur); space keeps rough * 6 (floor / wall sliders were tuned on it)
+  vec3 envSpec(vec3 base, float rough, float metal, vec2 t, bool useNormal, bool ggx) {
     vec3 N = normalize(vNrmW); vec3 V = normalize(cameraPosition - vPosW);
     if (dot(N, V) < 0.0) N = -N;
     // mirror-like (polished metal): the normal map only adds noise to a reflection that
@@ -441,7 +453,7 @@ const mergeCore = /* glsl */`
     float a004 = min(rr.x * rr.x, exp2(-9.28 * NoV)) * rr.x + rr.y;
     vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
     vec3 F0 = mix(vec3(0.04), base, metal);
-    return envAt(R, rough) * (F0 * ab.x + ab.y);
+    return envAt(R, ggx ? ggxLod(rough) : rough * 6.0) * (F0 * ab.x + ab.y);
   }
   vec3 overlay(vec3 a, vec3 b) {   // Blender MIX OVERLAY, factor 1
     return mix(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(0.5, a));
@@ -570,7 +582,7 @@ const fragment = mergeCore + /* glsl */`
     vec3 c = uBaseOnly > 0.5 ? base : merge(base, t, 1.0);
     // space (floor / wall / ceiling) has no roughness in the export: a dielectric with
     // uSpaceRough gives every surface a faint sheen of the room (기본 반사 slider)
-    if (uBaseOnly < 0.5) c += envSpec(base, uSpaceRough, 0.0, t, true) * uBaseRefl * shadeAt(vUv1);
+    if (uBaseOnly < 0.5) c += envSpec(base, uSpaceRough, 0.0, t, true, false) * uBaseRefl * shadeAt(vUv1);
     c += emission * uEmitGain;
     gl_FragColor = vec4(c, 1.0);
     #include <colorspace_fragment>
@@ -622,7 +634,7 @@ const fragmentHigh = mergeCore + /* glsl */`
       vec3 diffuse = merge(base, t, 1.0 - blendHere);                     // no AO on glass / blend
       // furniture roughness = mix(material roughness, 'roughness' slider, 0.5); mirrors / polished metal keep theirs
       float roughR = (metal > 0.9 && rough < 0.1) ? rough : mix(rough, uRoughGain, 0.5);
-      vec3 es = envSpec(base, roughR, metal, t, uSheet < 0.5);
+      vec3 es = envSpec(base, roughR, metal, t, uSheet < 0.5, true);
       // Mirrors / polished metal: the reflection is what the surface shows, so the baked
       // shadow must not black it out (a mirror read shadow ~0.1, x3 strength = black).
       float specShade = mix(shadeAt(vUv1), 1.0, clamp(metal * (1.0 - rough * 4.0), 0.0, 1.0));
@@ -631,7 +643,7 @@ const fragmentHigh = mergeCore + /* glsl */`
       // behind the surface (room capture seen through it, blurred) shines through.
       float tmask = uBlend * step(0.8, rough) * (1.0 - step(0.1, metal)) * step(0.2, alpha) * (1.0 - step(0.95, alpha));
       vec3 Vt = normalize(cameraPosition - vPosW);
-      c += base * envAt(-Vt, 1.0) * uTransGain * uUseTrans * tmask;
+      c += base * envAt(-Vt, 6.0) * uTransGain * uUseTrans * tmask;
     }
     c += (emission * min(uEmitStrength, 1.0) + lamp) * uEmitGain;
     gl_FragColor = vec4(c, alpha);
