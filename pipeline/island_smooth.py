@@ -28,6 +28,7 @@ from zipfile import BadZipFile
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from island_rim import repair_bright_rims
 from texel_flood import grow_neighbours
 
 args = sys.argv[sys.argv.index('--') + 1:]
@@ -575,6 +576,8 @@ for p in paths:
         stats[tile] = {'texels_weighted': int((wgt > 0).sum()), 'face_texels': int(inside.sum()),
                        'mean_weight': round(float(wgt[inside].mean()) if inside.any() else 0, 3),
                        'filter_s': round(time.perf_counter() - tf, 1)}
+        if obj_name == 'Furniture_High':
+            stats[tile]['bright_rim_texels'] = repair_bright_rims(out, ids)
     if SEAM:
         imgs[tile], insides[tile], handles[tile] = out, inside, (p, im, a)
     else:
