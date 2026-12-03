@@ -10,6 +10,7 @@ Ray tests were tried first (orient_parts.decide): self-enclosure found 49 % of t
 inside-out area at 4 % wrong flips; a sofa back cushion is closed on both sides
 (cushion interior / 20 cm gap to the backrest), so geometry alone cannot tell.
 """
+import contextlib
 import time
 import bpy
 import numpy as np
@@ -18,6 +19,7 @@ PROBE_PX = int(__import__('os').environ.get('LM_PROBE_PX', 256))
 PROBE_SPP = 4
 B_ROWS = 3
 FLIP_GAP = 0.002
+_SOURCE = {}   # mesh pointer -> layers of that mesh read once (source_arrays)
 
 
 def _mem(tag):
@@ -56,46 +58,77 @@ def _face_uv(me, uvname):
     return np.add.reduceat(uv[:, 0], ls) / lt, np.add.reduceat(uv[:, 1], ls) / lt
 
 
-def _copy(me, sel, uvname, name, back, attrs=False):
+@contextlib.contextmanager
+def source_arrays(me):
+    """Inside the block, _copy reads each layer of me once and keeps the numpy copy for the next copies.
+    A heavy furniture mesh is copied 3 times per orient group and twice per atlas page; every copy read all
+    of its layers again (corner normals included) and re-evaluated the mesh (_release). me must not change
+    inside the block."""
+    key = me.as_pointer()
+    _SOURCE[key] = {}
+    try:
+        yield
+    finally:
+        held = _SOURCE.pop(key, {})
+        print('SOURCE_ARRAYS', len(held), 'layers', round(sum(a.nbytes for a in held.values()) / 2 ** 30, 2), 'GB',
+              flush=True)
+        held.clear()
+        _trim()
+
+
+def _copy(me, sel, uvname, name, back, attrs=False, flip=None):
     """Copy of the faces sel (indices). back=True: flipped, FLIP_GAP behind the surface, its bake UV B_ROWS UDIM
     rows up (the back side of those faces). back=False: the faces as they are (front side, or a shadow caster).
+    flip (default: back) reverses the winding only, as Mesh.flip_normals() would.
     attrs=True also carries the other point / face / corner attributes (colour attributes a material reads).
     Built with foreach_get/set on the selected faces only: a full me.copy() of a 5 M-face office mesh plus a
-    bmesh delete costs several GB."""
-    nf = len(me.polygons)
-    ls = np.empty(nf, np.int32); me.polygons.foreach_get('loop_start', ls)
-    lt = np.empty(nf, np.int32); me.polygons.foreach_get('loop_total', lt)
+    bmesh delete costs several GB. Inside source_arrays(me) the layers of me are read only once.
+    The corner normals of an unflipped copy go in as free custom normals (a float 'custom_normal' corner
+    attribute): exactly the source's, where normals_split_custom_set() re-encoded them (up to 0.8 deg off) and
+    took 77 % of a copy (5.5 s per 1 M faces, BDCG 2026-12-03). A flipped copy keeps split normals plus
+    flip_normals(), see below."""
+    flip = back if flip is None else flip
+    nf, nl, nv = len(me.polygons), len(me.loops), len(me.vertices)
+    held = _SOURCE.get(me.as_pointer())
+    read_now = []
+
+    def layer(key, coll, field, n, dt, width=1):
+        if held is not None and key in held:
+            return held[key]
+        buf = np.empty(n * width, dt)
+        coll.foreach_get(field, buf)
+        if width > 1:
+            buf = buf.reshape(n, width)
+        if held is not None:
+            held[key] = buf
+        read_now.append(key)
+        return buf
+
+    ls = layer('loop_start', me.polygons, 'loop_start', nf, np.int32)
+    lt = layer('loop_total', me.polygons, 'loop_total', nf, np.int32)
     tots = lt[sel]
     offs = np.cumsum(tots) - tots
     lidx = np.arange(int(tots.sum())) - np.repeat(offs, tots) + np.repeat(ls[sel], tots)
     del ls, lt
-    lv = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', lv)
+    lv = layer('vertex_index', me.loops, 'vertex_index', nl, np.int32)
     uverts, inv = np.unique(lv[lidx], return_inverse=True)
     del lv
-    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
-    co = co.reshape(-1, 3)[uverts]
+    co = layer('co', me.vertices, 'co', nv, np.float32, 3)[uverts]
     if back:
-        vn = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('normal', vn)
-        co = co - vn.reshape(-1, 3)[uverts] * FLIP_GAP
-        del vn
+        co = co - layer('normal', me.vertices, 'normal', nv, np.float32, 3)[uverts] * FLIP_GAP
     dme = bpy.data.meshes.new(name)
     dme.vertices.add(len(uverts)); dme.vertices.foreach_set('co', co.ravel())
     dme.loops.add(len(lidx)); dme.loops.foreach_set('vertex_index', inv.astype(np.int32).ravel())
     dme.polygons.add(len(sel)); dme.polygons.foreach_set('loop_start', offs.astype(np.int32))
-    mi = np.empty(nf, np.int32); me.polygons.foreach_get('material_index', mi)
-    dme.polygons.foreach_set('material_index', mi[sel])
-    sm = np.empty(nf, bool); me.polygons.foreach_get('use_smooth', sm)
-    dme.polygons.foreach_set('use_smooth', sm[sel])
-    del mi, sm
+    dme.polygons.foreach_set('material_index', layer('material_index', me.polygons, 'material_index', nf, np.int32)[sel])
+    dme.polygons.foreach_set('use_smooth', layer('use_smooth', me.polygons, 'use_smooth', nf, bool)[sel])
     for m in me.materials:
         dme.materials.append(m)
-    for layer in me.uv_layers:
-        uv = np.empty(len(me.loops) * 2, np.float32); layer.data.foreach_get('uv', uv)
-        uv = uv.reshape(-1, 2)[lidx]
-        if back and layer.name == uvname:
+    for uv_layer in me.uv_layers:
+        uv = layer('uv:' + uv_layer.name, uv_layer.data, 'uv', nl, np.float32, 2)[lidx]
+        if back and uv_layer.name == uvname:
             uv[:, 1] += B_ROWS
-        dme.uv_layers.new(name=layer.name).data.foreach_set('uv', uv.ravel())
-    del uv
+        dme.uv_layers.new(name=uv_layer.name).data.foreach_set('uv', uv.ravel())
     if attrs:
         import orient_parts
         index = {'POINT': uverts, 'FACE': sel, 'CORNER': lidx}
@@ -104,21 +137,27 @@ def _copy(me, sel, uvname, name, back, attrs=False):
                     or a.name in ('position', 'custom_normal') or a.data_type not in orient_parts.CORNER_FIELD):
                 continue
             field, width, dt = orient_parts.CORNER_FIELD[a.data_type]
-            n = len(me.vertices) if a.domain == 'POINT' else nf if a.domain == 'FACE' else len(me.loops)
-            buf = np.empty(n * width, dt); a.data.foreach_get(field, buf)
-            dme.attributes.new(a.name, a.data_type, a.domain).data.foreach_set(
-                field, buf.reshape(n, width)[index[a.domain]].ravel())
+            n = nv if a.domain == 'POINT' else nf if a.domain == 'FACE' else nl
+            buf = layer(f'attr:{a.domain}:{a.data_type}:{a.name}', a.data, field, n, dt, width).reshape(n, width)
+            dme.attributes.new(a.name, a.data_type, a.domain).data.foreach_set(field, buf[index[a.domain]].ravel())
             del buf
     dme.update(calc_edges=True)
     # the mesh's own corner normals (custom normals), as the old full me.copy() carried them:
     # without them the copy shades with plain vertex normals and the back side reads other light
-    cn = np.empty(len(me.loops) * 3, np.float32); me.corner_normals.foreach_get('vector', cn)
-    dme.normals_split_custom_set(cn.reshape(-1, 3)[lidx])
+    cn = layer('corner_normals', me.corner_normals, 'vector', nl, np.float32, 3)[lidx]
+    if flip:
+        # winding reversed: the copy faces the other way. Kept as before (split normals, then flip_normals()):
+        # flip_normals() moves the encoded normals with their corners, so the copy shades with the normals a
+        # face reversed by orient_parts.reverse_faces gets in the final mesh (5-10 deg off -n on smooth
+        # normals). Exact -n changed the orient vote on 25 k BDCG faces (2026-12-03).
+        dme.normals_split_custom_set(cn)
+        dme.flip_normals()
+    else:
+        dme.attributes.new('custom_normal', 'FLOAT_VECTOR', 'CORNER').data.foreach_set('vector', cn.ravel())
     del cn
-    if back:
-        dme.flip_normals()                 # winding reversed: the copy faces the other way
     dme.update()
-    _release(me)
+    if read_now:                           # only a copy that read layers through RNA un-shared them
+        _release(me)
     return dme
 
 
@@ -272,52 +311,54 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     hide_keep = obj.hide_render
     fa = np.zeros(nf, np.float32); fb = np.zeros(nf, np.float32)
     sizes = []
-    for gi, (gfaces, occ) in enumerate(groups):
-        temp = []
-        if gfaces is None:                         # light scene: the bake mesh itself is the front side
-            gfaces = np.arange(nf)
-            front = obj
-        else:
-            obj.hide_render = True
-            front = bpy.data.objects.new('ORIENT_PROBE_F', _copy(me, gfaces, uvname, 'ORIENT_PROBE_F', back=False, attrs=True))
-            temp.append(front)
-            if len(occ):
-                temp.append(bpy.data.objects.new('ORIENT_PROBE_O', _copy(me, occ, uvname, 'ORIENT_PROBE_O', back=False, attrs=True)))
-        gt = tile[gfaces]
-        # Include interior corners as well as centroids so a face that crosses a page keeps both targets.
-        group_tiles = tiles if front is obj else atlas_tiles(front.data, uvname)
-        allt = list(group_tiles) + [t + 10 * B_ROWS for t in group_tiles]
-        probe_tile_count += len(allt)
-        img = _probe_image(allt)
-        for m in mats:
-            m.node_tree.nodes['BAKE_TARGET'].image = img
-        do = bpy.data.objects.new('ORIENT_PROBE_B', _copy(me, gfaces, uvname, 'ORIENT_PROBE_B', back=True))
-        temp.append(do)
-        for o in temp:
-            o.matrix_world = obj.matrix_world
-            scene.collection.objects.link(o)
-            o.data.uv_layers.active = o.data.uv_layers[uvname]
-        for o in scene.objects:
-            o.select_set(False)
-        front.select_set(True); do.select_set(True)
-        vl.objects.active = front
-        sizes.append((len(gfaces), int(len(occ)) if occ is not None else 0))
-        _mem(f'group{gi}_before_bake')
-        tb = time.perf_counter()
-        bpy.ops.object.bake(type='COMBINED')
-        t_bake += time.perf_counter() - tb
-        _mem(f'group{gi}_after_bake')
-        px = _read_tiles(img, allt)
-        for t in np.unique(gt):
-            s = gfaces[gt == t]
-            fa[s] = px[t][y[s], x[s]]; fb[s] = px[t + 10 * B_ROWS][y[s], x[s]]
-        for o in temp:
-            d = o.data
-            bpy.data.objects.remove(o)
-            bpy.data.meshes.remove(d)
-        bpy.data.images.remove(img)
-        obj.hide_render = hide_keep
-        _trim()
+    # heavy scenes copy the mesh 3 times per group: read its layers once (source_arrays)
+    with source_arrays(me) if len(groups) > 1 else contextlib.nullcontext():
+        for gi, (gfaces, occ) in enumerate(groups):
+            temp = []
+            if gfaces is None:                         # light scene: the bake mesh itself is the front side
+                gfaces = np.arange(nf)
+                front = obj
+            else:
+                obj.hide_render = True
+                front = bpy.data.objects.new('ORIENT_PROBE_F', _copy(me, gfaces, uvname, 'ORIENT_PROBE_F', back=False, attrs=True))
+                temp.append(front)
+                if len(occ):
+                    temp.append(bpy.data.objects.new('ORIENT_PROBE_O', _copy(me, occ, uvname, 'ORIENT_PROBE_O', back=False, attrs=True)))
+            gt = tile[gfaces]
+            # Include interior corners as well as centroids so a face that crosses a page keeps both targets.
+            group_tiles = tiles if front is obj else atlas_tiles(front.data, uvname)
+            allt = list(group_tiles) + [t + 10 * B_ROWS for t in group_tiles]
+            probe_tile_count += len(allt)
+            img = _probe_image(allt)
+            for m in mats:
+                m.node_tree.nodes['BAKE_TARGET'].image = img
+            do = bpy.data.objects.new('ORIENT_PROBE_B', _copy(me, gfaces, uvname, 'ORIENT_PROBE_B', back=True))
+            temp.append(do)
+            for o in temp:
+                o.matrix_world = obj.matrix_world
+                scene.collection.objects.link(o)
+                o.data.uv_layers.active = o.data.uv_layers[uvname]
+            for o in scene.objects:
+                o.select_set(False)
+            front.select_set(True); do.select_set(True)
+            vl.objects.active = front
+            sizes.append((len(gfaces), int(len(occ)) if occ is not None else 0))
+            _mem(f'group{gi}_before_bake')
+            tb = time.perf_counter()
+            bpy.ops.object.bake(type='COMBINED')
+            t_bake += time.perf_counter() - tb
+            _mem(f'group{gi}_after_bake')
+            px = _read_tiles(img, allt)
+            for t in np.unique(gt):
+                s = gfaces[gt == t]
+                fa[s] = px[t][y[s], x[s]]; fb[s] = px[t + 10 * B_ROWS][y[s], x[s]]
+            for o in temp:
+                d = o.data
+                bpy.data.objects.remove(o)
+                bpy.data.meshes.remove(d)
+            bpy.data.images.remove(img)
+            obj.hide_render = hide_keep
+            _trim()
     print('ORIENT_PROBE_GROUPS', len(groups), 'faces / shadow casters', sizes, flush=True)
     print('ORIENT_PROBE_TILES', probe_tile_count, 'of', len(groups) * full_tile_count, flush=True)
     scene.cycles.samples = spp

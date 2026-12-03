@@ -7,7 +7,7 @@ Run: blender -b --python combined_setup.py -- <in.blend> <out.blend> <object> <t
 With bake_dir the bake also runs and the image is saved there as <object>_combined.<UDIM>.exr
 (the saved blend stays unbaked).
 """
-import json, os, sys, time
+import contextlib, json, os, sys, time
 from pathlib import Path
 import bpy
 import numpy as np
@@ -413,9 +413,8 @@ def add_back_faces(obj):
     vl.objects.active = obj
     if not len(sel):
         return
-    dme = orient_probe._copy(me, sel, UV, obj.name + '_B', back=False, attrs=True)
-    dme.flip_normals()
-    dme.update()
+    # flip=True: reversed winding (flip_normals() on a copy with free custom normals would not move them)
+    dme = orient_probe._copy(me, sel, UV, obj.name + '_B', back=False, attrs=True, flip=True)
     co = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('co', co)
     vn = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('normal', vn)
     dme.vertices.foreach_set('co', co + vn * FLIP_GAP)
@@ -511,6 +510,27 @@ if bake_dir:
         scene.cycles.samples = 1
         bake_device_line('alpha')
         os.makedirs(bake_dir, exist_ok=True)
+        # Heavy furniture (more than LM_PAGE_HEAVY_FACES): each call bakes a copy of only the faces whose
+        # UV lies in its tiles. EMIT reads no other geometry, so the texels are the same, but Cycles no
+        # longer loads the whole mesh per call: 12 calls over 13.8 M faces took 518 s and were the bake's
+        # memory peak (21.2 GB, BDCG 2026-12-03).
+        alpha_parts = len(me.polygons) > int(os.environ.get('LM_PAGE_HEAVY_FACES', '8000000'))
+        alpha_stack = contextlib.ExitStack()
+        if alpha_parts:
+            import orient_probe
+            alpha_stack.enter_context(orient_probe.source_arrays(me))
+            luv = np.empty(len(me.loops) * 2, np.float32)
+            me.uv_layers[UV].data.foreach_get('uv', luv)
+            luv = luv.reshape(-1, 2)
+            corner_tile = (1001 + np.floor(luv[:, 0]) + 10 * np.floor(luv[:, 1])).astype(np.int32)
+            loop_start = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_start', loop_start)
+            loop_total = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', loop_total)
+            centre = np.add.reduceat(luv, loop_start, axis=0) / loop_total[:, None]
+            face_tile = (1001 + np.floor(centre[:, 0]) + 10 * np.floor(centre[:, 1])).astype(np.int32)
+            del luv, centre, loop_total
+            orient_probe._release(me)
+            selected = [o for o in scene.objects if o.select_get()]
+            active, hide_keep = vl.objects.active, obj.hide_render
         for g0 in range(0, len(tiles), per_bake):
             group = tiles[g0:g0 + per_bake]
             aimg = bpy.data.images.new(f'{obj_name}_alpha', tile_px, tile_px, alpha=False, float_buffer=False, tiled=True)
@@ -525,12 +545,40 @@ if bake_dir:
             for _tree, _outn, _old, _em, tex, _im0 in undo_a:
                 tex.image = aimg
             tg = time.perf_counter()
-            bpy.ops.object.bake(type='EMIT')
+            part = None
+            if alpha_parts:
+                # a face that crosses into these tiles counts too (centre or any corner)
+                sel = np.flatnonzero(np.isin(face_tile, group)
+                                     | np.logical_or.reduceat(np.isin(corner_tile, group), loop_start))
+                if len(sel):
+                    pme = orient_probe._copy(me, sel, UV, f'{obj_name}_ALPHA', back=False, attrs=True)
+                    pme.use_auto_texspace = False       # Generated coordinates of the whole mesh
+                    pme.texspace_location, pme.texspace_size = me.texspace_location[:], me.texspace_size[:]
+                    part = bpy.data.objects.new(f'{obj_name}_ALPHA', pme)
+                    part.matrix_world = obj.matrix_world
+                    scene.collection.objects.link(part)
+                    pme.uv_layers.active = pme.uv_layers[UV]
+                    for o in scene.objects:
+                        o.select_set(False)
+                    part.select_set(True)
+                    vl.objects.active = part
+                    obj.hide_render = True
+            if part is not None or not alpha_parts:
+                bpy.ops.object.bake(type='EMIT')
+            if part is not None:
+                bpy.data.objects.remove(part)
+                bpy.data.meshes.remove(pme)
+                obj.hide_render = hide_keep
+                for o in selected:
+                    o.select_set(True)
+                vl.objects.active = active
             aimg.filepath_raw = os.path.join(bake_dir, f'{obj_name}_alpha.<UDIM>.png')
             aimg.file_format = 'PNG'
             aimg.save()
-            print('ALPHA_GROUP', group, round(time.perf_counter() - tg, 1), flush=True)
+            print('ALPHA_GROUP', group, round(time.perf_counter() - tg, 1),
+                  'faces', len(sel) if alpha_parts else len(me.polygons), flush=True)
             bpy.data.images.remove(aimg)
+        alpha_stack.close()
         scene.cycles.samples = spp_keep
         scene.cycles.bake_type = 'COMBINED'
         for tree, outn, old, em, tex, im0 in undo_a:
@@ -558,48 +606,51 @@ if bake_dir:
     if checkpoint_dir:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import page_checkpoint
-    for index, group in enumerate(groups):
-        back = [t + 10 * B_ROWS for t in group] if two_sided else []
-        if index:
-            # Drop the previous buffers before allocating the next 4K pages.
-            bpy.data.images.remove(img)
-            img = target_image(group + back, tile_px)
-            for material in mats:
-                material.node_tree.nodes['BAKE_TARGET'].image = img
-        else:
-            for number in back:
-                tile = img.tiles.new(tile_number=number)
-                img.tiles.active = tile
-                with bpy.context.temp_override(edit_image=img):
-                    bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
-        if page_worker is None:
-            print('BAKE_GROUP', group, 'faces', len(obj.data.polygons), flush=True)
-            bake_group(img, replace_files=bool(checkpoint_dir))
-        else:
-            front_faces, caster_faces = page_worker.faces(group[0], reach=15.0)
-            print('BAKE_PAGE_FACES', group, len(front_faces), 'casters', len(caster_faces), flush=True)
-            previous_hide = obj.hide_render
-            copies = []
-            obj.hide_render = True
-            try:
-                front = page_worker.link(scene, front_faces, 'BAKE_PAGE_FRONT')
-                copies.append(front)
-                if len(caster_faces):
-                    copies.extend(page_worker.link_casters(scene, caster_faces))
-                obj.select_set(False)
-                front.data.uv_layers.active = front.data.uv_layers[UV]
-                front.select_set(True)
-                vl.objects.active = front
-                if two_sided:
-                    back_obj = add_back_faces(front)
-                    if back_obj is not None:
-                        copies.append(back_obj)
+    # page workers copy the heavy mesh twice per page: read its layers once (orient_probe.source_arrays)
+    import orient_probe
+    with orient_probe.source_arrays(me) if page_worker is not None else contextlib.nullcontext():
+        for index, group in enumerate(groups):
+            back = [t + 10 * B_ROWS for t in group] if two_sided else []
+            if index:
+                # Drop the previous buffers before allocating the next 4K pages.
+                bpy.data.images.remove(img)
+                img = target_image(group + back, tile_px)
+                for material in mats:
+                    material.node_tree.nodes['BAKE_TARGET'].image = img
+            else:
+                for number in back:
+                    tile = img.tiles.new(tile_number=number)
+                    img.tiles.active = tile
+                    with bpy.context.temp_override(edit_image=img):
+                        bpy.ops.image.tile_fill(color=(0, 0, 0, 0), width=tile_px, height=tile_px, float=True, alpha=True)
+            if page_worker is None:
+                print('BAKE_GROUP', group, 'faces', len(obj.data.polygons), flush=True)
                 bake_group(img, replace_files=bool(checkpoint_dir))
-            finally:
-                page_worker.clear(copies)
-                obj.hide_render = previous_hide
-        if checkpoint_dir:
-            marker, files = page_checkpoint.group_files(Path(checkpoint_dir), Path(src), Path(bake_dir), group)
-            page_checkpoint.save(marker, os.environ['LM_PAGE_KEY'], files)
-        report(progress_stage, tiles=group)
+            else:
+                front_faces, caster_faces = page_worker.faces(group[0], reach=15.0)
+                print('BAKE_PAGE_FACES', group, len(front_faces), 'casters', len(caster_faces), flush=True)
+                previous_hide = obj.hide_render
+                copies = []
+                obj.hide_render = True
+                try:
+                    front = page_worker.link(scene, front_faces, 'BAKE_PAGE_FRONT')
+                    copies.append(front)
+                    if len(caster_faces):
+                        copies.extend(page_worker.link_casters(scene, caster_faces))
+                    obj.select_set(False)
+                    front.data.uv_layers.active = front.data.uv_layers[UV]
+                    front.select_set(True)
+                    vl.objects.active = front
+                    if two_sided:
+                        back_obj = add_back_faces(front)
+                        if back_obj is not None:
+                            copies.append(back_obj)
+                    bake_group(img, replace_files=bool(checkpoint_dir))
+                finally:
+                    page_worker.clear(copies)
+                    obj.hide_render = previous_hide
+            if checkpoint_dir:
+                marker, files = page_checkpoint.group_files(Path(checkpoint_dir), Path(src), Path(bake_dir), group)
+                page_checkpoint.save(marker, os.environ['LM_PAGE_KEY'], files)
+            report(progress_stage, tiles=group)
 print('TOTAL', f'{time.perf_counter() - T_START:.1f}', flush=True)
