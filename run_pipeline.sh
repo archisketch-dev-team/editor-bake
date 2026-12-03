@@ -457,7 +457,7 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   step post par "${CMDS[@]}"
   done_stage post "$K_PO"
 fi
-K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
+K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py island_rim.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
   "${EB_DENOISE_FILTER:-rt}" "${COMP_DEVICE:-CPU}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
   "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}" \
   "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}")
