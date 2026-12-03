@@ -53,6 +53,10 @@ SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
 # now cross an island gap, which reads the filled gap (combined_post.py fill, EB_FURN_LM_ZERO=classify) instead of
 # the black buried texels of 2026-11-22; a little darkening is accepted at this distance.
 MODES = {'lod1': '--lightmap-lock', 'lod2': os.environ.get('EB_LOD2_MODE', '--lightmap-lock')}
+# Same normal weight as the LOD0 reduction (glb-lod-optimizer REDUCE_NORMAL_WEIGHT): the tool's 0.01 under
+# --lightmap-lock spread bevel normals over big flat triangles. Residential: area > 25 deg off its faces
+# LOD1 2.03 -> 1.08 %, LOD2 8.15 -> 2.21 %, for +5 % triangles / +4-7 % bytes (2026-12-04).
+NORMAL_WEIGHT = '--normal-weight=' + os.environ.get('REDUCE_NORMAL_WEIGHT', '0.25')
 # LOD2 triangle target as a share of LOD0 (EB_LOD2_RATIO), LOD1 stays LOD0 x EB_LOD_RATIO.
 LOD2_RATIO = float(os.environ.get('EB_LOD2_RATIO', '0.125'))
 # EB_LOD2_MERGE=1 (default): LOD2 is merged into few draw calls (furn_far.py); super cell = EB_LOD2_SUPER_CELLS^3 cells.
@@ -194,7 +198,7 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 9, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'inst_far': [INST_FAR_ERROR, INST_FAR_RATIO, INST_FAR_DROP_M, INST_FAR_MODE], 'source_level': SOURCE, 'modes': MODES, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+SETTINGS = {'version': 9, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'inst_far': [INST_FAR_ERROR, INST_FAR_RATIO, INST_FAR_DROP_M, INST_FAR_MODE], 'source_level': SOURCE, 'modes': MODES, 'normal_weight': NORMAL_WEIGHT, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
             'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns],
             # web_opt.py reuses the LODs while these settings match: a furn_far.py change must rebuild LOD2
             'far_code': __import__('hashlib').sha1(Path(__file__).with_name('furn_far.py').read_bytes()).hexdigest()[:12],
@@ -232,7 +236,7 @@ with tempfile.TemporaryDirectory(dir=WEB) as tmp:
         target = max(1, int(base['triangles'] * (RATIO if level == 1 else LOD2_RATIO)))
         ratio = min(1.0, target / input_triangles)
         r = subprocess.run(['node', str(script), str(built[src_lod]), str(stem), str(tool_err[lod]),
-                            '--codec=none', MODES[lod], f'--target-ratio={ratio}',
+                            '--codec=none', MODES[lod], NORMAL_WEIGHT, f'--target-ratio={ratio}',
                             *(['--absolute-error'] if ABSOLUTE else [])],
                            capture_output=True, text=True, cwd=TOOL)
         if r.returncode:
@@ -348,7 +352,7 @@ if inst_src.exists():
             if lod == 'lod3':
                 sloppy_glb(prev, out, ratio, err, Path(tmp))
             else:
-                r = subprocess.run(['node', str(script), str(prev), str(stem), str(err), '--codec=none', MODES[lod],
+                r = subprocess.run(['node', str(script), str(prev), str(stem), str(err), '--codec=none', MODES[lod], NORMAL_WEIGHT,
                                     f'--target-ratio={ratio}', '--absolute-error'], capture_output=True, text=True, cwd=TOOL)
                 if r.returncode:
                     raise SystemExit(f'geometry_glb.js failed (inst {lod})\n' + r.stderr[-1500:])

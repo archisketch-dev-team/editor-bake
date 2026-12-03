@@ -91,7 +91,7 @@
   <label><input type="checkbox" id="useNormalSpec" checked> normal map을 반사에 적용</label>
   <label>바닥·벽 기본 반사 <input type="range" id="baseRefl" min="0" max="3" step="0.05" value="1"><span id="baseReflVal">1.00</span></label>
   <label>바닥·벽 거칠기 <input type="range" id="spaceRough" min="0.02" max="1" step="0.01" value="0.55"><span id="spaceRoughVal">0.55</span></label>
-  <label>가구 roughness (원본과 0.5 믹스) <input type="range" id="roughGain" min="0" max="1" step="0.01" value="0.7"><span id="roughGainVal">0.70</span></label>
+  <label>가구 거칠기 배율 <input type="range" id="roughGain" min="0" max="2" step="0.01" value="1"><span id="roughGainVal">1.00</span></label>
   <label>normal 세기 (가구 포함) <input type="range" id="normalStr" min="0" max="5" step="0.05" value="0.8"><span id="normalStrVal">0.80</span></label>
   <label><input type="checkbox" id="useTrans" checked> transmission (커튼·등갓)</label>
   <label>transmission 세기 <input type="range" id="transGain" min="0" max="5" step="0.05" value="1"><span id="transGainVal">1.00</span></label>
@@ -318,7 +318,7 @@ const shared = {
   uBloomSource: { value: 0 },
   uLightMode: { value: 6 }, uOverlay: { value: 1.2 }, uLightSat: { value: 1 }, uEdgeGain: { value: 1.0 }, uEmitGain: { value: 2 },
   uShadowMode: { value: 0 }, uShadowStr: { value: 6.0 }, uShadowMix: { value: 0.65 },
-  uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 0 }, uRoughGain: { value: 0.7 }, uNormalStr: { value: 0.8 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
+  uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 0 }, uRoughGain: { value: 1 }, uNormalStr: { value: 0.8 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
   uCurve: { value: curveTex },
   uEnvCube: { value: cubeRTs[1].texture }, uEnvRoom: { value: 0 }, uNormalSpec: { value: 1 },
   uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 },
@@ -362,7 +362,11 @@ const vertex = /* glsl */`
 #endif
     vec4 w = mw * vec4(position, 1.0);
     vPosW = w.xyz;
-    vNrmW = normalize(mat3(mw) * normal);
+    // Cofactors preserve perpendicularity under nonuniform scale and shear, even on flat instances.
+    mat3 axes = mat3(mw);
+    mat3 cof = mat3(cross(axes[1], axes[2]), cross(axes[2], axes[0]), cross(axes[0], axes[1]));
+    vec3 wn = cof * normal * (dot(axes[0], cof[0]) < 0.0 ? -1.0 : 1.0);
+    vNrmW = dot(wn, wn) > 0.0 ? normalize(wn) : normal;
     gl_Position = projectionMatrix * viewMatrix * w;
     #include <logdepthbuf_vertex>
   }`;
@@ -446,7 +450,7 @@ const mergeCore = /* glsl */`
     // mirror-like (polished metal): the normal map only adds noise to a reflection that
     // should be clean, so it is skipped there
     if (useNormal && uNormalSpec > 0.5 && !(metal > 0.5 && rough < 0.15)) N = bumped(N, t);
-    rough = clamp(rough, 0.02, 0.8);   // furniture: mix(material, 'roughness' slider, 0.5) at the caller; space: 바닥·벽 거칠기
+    rough = clamp(rough, 0.02, ggx ? 1.0 : 0.8);
     vec3 R = reflect(-V, N);
     float NoV = max(dot(N, V), 1e-3);
     vec4 rr = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
@@ -590,7 +594,7 @@ const fragment = mergeCore + /* glsl */`
 // High mode: the uploaded PBR material itself on TEXCOORD_0 (tiling kept), same
 // light/shadow lightmap on TEXCOORD_1, room reflection, opacity and emission.
 const fragmentHigh = mergeCore + /* glsl */`
-  uniform sampler2D uRome; uniform float uRough; uniform float uMetal; uniform float uHasRome;
+  uniform sampler2D uRome; uniform mat3 uRomeMap; uniform float uRough; uniform float uMetal; uniform float uHasRome;
   uniform sampler2D uAlphaTex; uniform float uAlpha; uniform float uAlphaR; uniform float uHasAlphaTex;
   uniform sampler2D uEmitTex; uniform vec3 uEmitColor; uniform float uEmitStrength;
   uniform sampler2D uOpacity; uniform float uHasOpacity; uniform float uBlend; uniform float uSheet;
@@ -625,20 +629,21 @@ const fragmentHigh = mergeCore + /* glsl */`
     }
     vec3 base = uSheet > 0.5 ? bc.rgb * uColorFactor : bumpMix(bc.rgb * uColorFactor, t);
     float blendHere = uSheet > 0.5 ? 1.0 - step(0.98, alpha) : uBlend;
-    vec3 rm = texture2D(uRome, t).rgb;
+    vec3 rm = texture2D(uRome, uSheet > 0.5 ? vUv1 : (uRomeMap * vec3(vUv0, 1.0)).xy).rgb;
     float rough = uHasRome > 0.5 ? rm.g : uRough;
     float metal = uHasRome > 0.5 ? rm.b : uMetal;
     vec3 c;
     if (uBaseOnly > 0.5) { c = base; }
     else {
       vec3 diffuse = merge(base, t, 1.0 - blendHere);                     // no AO on glass / blend
-      // furniture roughness = mix(material roughness, 'roughness' slider, 0.5); mirrors / polished metal keep theirs
-      float roughR = (metal > 0.9 && rough < 0.1) ? rough : mix(rough, uRoughGain, 0.5);
+      float roughR = rough * uRoughGain;
       vec3 es = envSpec(base, roughR, metal, t, uSheet < 0.5, true);
       // Mirrors / polished metal: the reflection is what the surface shows, so the baked
       // shadow must not black it out (a mirror read shadow ~0.1, x3 strength = black).
       float specShade = mix(shadeAt(vUv1), 1.0, clamp(metal * (1.0 - rough * 4.0), 0.0, 1.0));
-      c = diffuse * (1.0 - metal) + es * uSpecGain * specShade;
+      // 스펙큘러 세기 lifts metal only: metal shows nothing but its reflection (x1 halved the BDCG stainless bar);
+      // non-metal keeps the split-sum value (x2 gave every sofa a sheen, 2026-12-03).
+      c = diffuse * (1.0 - metal) + es * mix(min(uSpecGain, 1.0), uSpecGain, metal) * specShade;
       // Translucent cloth / lamp shades (rough >= 0.8, metal ~0, alpha 0.2-0.95): light from
       // behind the surface (room capture seen through it, blurred) shines through.
       float tmask = uBlend * step(0.8, rough) * (1.0 - step(0.1, metal)) * step(0.2, alpha) * (1.0 - step(0.95, alpha));
@@ -702,7 +707,7 @@ function lowMaterial(info) {
         uColor: { value: tex(info.color, true, false) }, uNormal: { value: flatN },
         uLight: { value: tex(info.light, false, false) }, uShadow: { value: tex(info.shadow, false, false) }, uAO: { value: white },
         uColorFactor: { value: new THREE.Vector3(1, 1, 1) }, uMap: { value: new THREE.Matrix3() }, uEmit: { value: black },
-        uRome: { value: tex(info.rome, false, false) }, uHasRome: { value: 1 }, uRough: { value: 1 }, uMetal: { value: 0 },
+        uRome: { value: tex(info.rome, false, false) }, uRomeMap: { value: new THREE.Matrix3() }, uHasRome: { value: 1 }, uRough: { value: 1 }, uMetal: { value: 0 },
         uAlphaTex: { value: white }, uHasAlphaTex: { value: 0 }, uAlpha: { value: 1 }, uAlphaR: { value: 0 },
         uEmitTex: { value: info.emit ? tex(info.emit, true, false) : black }, uEmitColor: { value: new THREE.Vector3(1, 1, 1) },
         uEmitStrength: { value: 1 },
@@ -755,6 +760,7 @@ function highMaterial(info) {
       uMap: { value: mapMatrix(h.mapping) },
       uEmit: { value: black },
       uRome: { value: h.rome ? tex(h.rome, false, true) : white }, uHasRome: { value: h.rome ? 1 : 0 },
+      uRomeMap: { value: mapMatrix('rome_mapping' in h ? h.rome_mapping : h.mapping) },
       uRough: { value: h.rough }, uMetal: { value: h.metal },
       uAlphaTex: { value: h.alpha_tex ? tex(h.alpha_tex, false, true) : white }, uHasAlphaTex: { value: h.alpha_tex ? 1 : 0 },
       uAlpha: { value: h.alpha }, uAlphaR: { value: h.alpha_ch === 'r' ? 1 : 0 },
@@ -1832,8 +1838,9 @@ window.__capture = () => { if (shared.uEnvRoom.value === 1) captureRoom(); };
 window.__probes = probes;
 envSource.onchange = () => {
   const source = +envSource.value;
-  shared.uEnvRoom.value = source === 2 && !probesReady ? 0 : source;
-  if (source === 1) captureRoom();
+  // room probes not captured yet: the camera capture stands in (0 read metal as black)
+  shared.uEnvRoom.value = source === 2 && !probesReady ? 1 : source;
+  if (shared.uEnvRoom.value === 1) captureRoom();
 };
 $('useShade').checked = !!manifest.shade; $('useShade').disabled = !manifest.shade || (LOW && !!manifest.shade);
 $('useShade').onchange = e => { shared.uUseShade.value = e.target.checked ? 1 : 0; };
@@ -1846,7 +1853,7 @@ if (COMB) {
   { const el = $('useTrans'); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); } }
   { const el = $('useNormalSpec'); if (el && !el.checked) { el.checked = true; el.dispatchEvent(new Event('change')); } }
   for (const [id, v] of [['edgeGain', 0], ['specGain', 2.0], ['baseRefl', 3.0], ['emitGain', 0], ['bloomStr', 0.2], ['bloomThr', 0.5],
-                         ['lmStr', 1.5], ['shadowMix', 0], ['spaceRough', 0.3], ['roughGain', 0.7], ['shadowDepth', 0.5]]) {
+                         ['lmStr', 1.5], ['shadowMix', 0], ['spaceRough', 0.3], ['shadowDepth', 0.5]]) {
     $(id).value = v; $(id).dispatchEvent(new Event('input'));
   }
   sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - High Contrast')));
@@ -5511,6 +5518,10 @@ const tReady = performance.now();
 setTimeout(showViewer, READY_MAX_MS);
 void afterPaint().then(async () => {
   const textures = abTextures || loadFullTextures();
+  // The room probes are captured once the full textures are in. Until then envAt() read 0 and metal
+  // furniture showed black for as long as the textures downloaded (BDCG lounge bar in the editor,
+  // 2026-12-03): the camera capture stands in meanwhile (prepareReflections switches to the probes).
+  if (envSource.value === '2' && !probesReady) { shared.uEnvRoom.value = 1; captureRoom(); }
   await Promise.all(romeChecks);
   refreshLodMaterials();
   canLoadLods = true;

@@ -207,11 +207,13 @@ class Evaluator:
     uv mode: mappings differ (Velvet mask x2 under a fabric x3) -> the result is in UV space over a period P,
     each texture sampled with its own mapping (bilinear, repeat), and the output mapping is scale 1/P."""
 
-    def __init__(self, socket, tex_max):
+    def __init__(self, socket, tex_max, *other_sockets):
         self.tex_max = tex_max
         self.memo = {}
         nodes = []
-        _images(socket, set(), nodes)
+        seen = set()
+        for s in (socket, *other_sockets):
+            _images(s, seen, nodes)
         maps = [_vector_mapping(n) for n in nodes]
         self.size = None
         self.uv = None
@@ -219,6 +221,12 @@ class Evaluator:
             self.mapping = None
         elif all(m == maps[0] for m in maps):
             self.mapping = maps[0]
+            if other_sockets:
+                sizes = [n.image.size[:] for n in nodes if n.image and n.image.size[0]]
+                if sizes:
+                    w, h = np.max(sizes, axis=0)
+                    scale = min(1, tex_max / max(w, h))
+                    self.size = (max(1, int(w * scale)), max(1, int(h * scale)))
         else:
             p = _period(maps)
             if p is None:
@@ -292,6 +300,10 @@ class Evaluator:
             return self.socket(node.inputs[0])
         if t == 'TEX_IMAGE':
             return self.image(node, out.name)
+        if t == 'SEPRGB' or (t == 'SEPARATE_COLOR' and node.mode == 'RGB'):
+            channel = list(node.outputs).index(out)
+            if channel < 3:
+                return as_color(self.socket(node.inputs[0]))[..., channel:channel + 1]
         if t in ('RGB', 'VALUE'):
             v = out.default_value
             return np.array(list(v)[:3] if hasattr(v, '__len__') else [v], np.float32).reshape(1, 1, -1)
@@ -360,6 +372,22 @@ class Evaluator:
             r = ops[node.operation]()
             return np.clip(r, 0, 1) if node.use_clamp else r
         raise Unsupported(t)
+
+
+def metallic_roughness(rough, metal, name, tex_max):
+    """Pack scalar inputs in the viewer's data texture, including their channel selection and factors."""
+    ev = Evaluator(rough, tex_max, metal)
+    r, m = (np.clip(as_float(ev.socket(s)), 0, 1) for s in (rough, metal))
+    if ev.size is None:
+        return float(r.item()), float(m.item()), None, None
+    w, h = ev.size
+    rgba = np.ones((h, w, 4), np.float32)
+    rgba[..., 1:2], rgba[..., 2:3] = r, m
+    img = bpy.data.images.new(f'{name}__metallic_roughness', w, h, alpha=False)
+    img.colorspace_settings.name = 'Non-Color'
+    img.pixels.foreach_set(rgba.ravel())
+    img.pack()
+    return .5, 0., img, ev.mapping
 
 
 def evaluate(socket, name, tex_max):
