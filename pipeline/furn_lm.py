@@ -425,7 +425,8 @@ if MODEL_CACHE and MODEL_CACHE_DIR is None:
     raise SystemExit('FURN_LM error: LM_MODEL_CACHE=1 needs LM_MODEL_CACHE_DIR')
 # mc4: UV2 no longer taken from the name-keyed .npy cache on a model-cache miss (mc3 entries
 # could hold such a UV2), so every mc3 entry is a miss.
-MODEL_CACHE_VER = 'mc7'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too, mc7: own UV re-packed)
+# mc8: corner normals kept through the weld (mc7 entries hold the turned normals)
+MODEL_CACHE_VER = 'mc8'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too, mc7: own UV re-packed)
 # UV2 checks at the model stage (moved from lm_repack.py): a reused UV that squeezes part of
 # the surface far below the model's own texel density (wardrobe doors: 1.2 m2 triangles on a
 # few texels) is re-unwrapped once here; the scene atlas never edits UV2 again.
@@ -536,6 +537,7 @@ def prepare_model(o, src, key, aniso=False):
     # skips them: sofa ad10cf6c had 69,927 of 99,565 faces hidden, they kept the render UV copy
     # (+-2.8), the 0-1 clamp flattened them and the lightmap came out as stretched stripes.
     reveal(o.data)
+    keep_corner_normals(o.data)
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.mesh.remove_doubles(threshold=1e-4)
@@ -564,6 +566,7 @@ def prepare_model(o, src, key, aniso=False):
     t_re = time.perf_counter()
     check['uv2_method'] = {'own': 'COPY', 'stored': 'STORED'}.get(how, 'REUNWRAP')
     check['cleaned_faces'] = remove_duplicate_faces(o)
+    restore_corner_normals(o.data)
     t_clean = time.perf_counter()
     check['sec'] = {'weld': round(t_weld - t0, 2), 'uv_check_copy_unwrap': round(t_uv - t_weld, 2),
                     'stretch_reunwrap': round(t_re - t_uv, 2), 'cleanup': round(t_clean - t_re, 2)}
@@ -681,6 +684,34 @@ def reveal(me):
     """Unhide every vertex / edge / face (object mode): edit-mode operators skip hidden ones."""
     for items in (me.vertices, me.edges, me.polygons):
         items.foreach_set('hide', np.zeros(len(items), bool))
+
+
+# Custom normals are stored relative to each vertex's smooth fan (INT16_2D 'custom_normal'). The weld below joins the
+# seams the EDGE_SPLIT modifier cut, so the fans change and the same stored values point elsewhere: BDCG 2026-12-04,
+# area shaded > 10 degrees off the source went 0.4 % -> 23 % on the Bolide table top (wedges), 0.5 % -> 16 % on the
+# lounge bar (trash-bin triangles), 0.6 % -> 2.9 % on the monitors. The shading normal of every corner rides through
+# the clean-up as a plain vector attribute and is set again afterwards.
+CORNER_NORMAL_ATTR = 'eb_corner_normal'
+
+
+def keep_corner_normals(me):
+    """Store each corner's shading normal (object mode) before welding / deleting faces."""
+    cn = np.empty(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get('vector', cn)
+    a = me.attributes.get(CORNER_NORMAL_ATTR) or me.attributes.new(CORNER_NORMAL_ATTR, 'FLOAT_VECTOR', 'CORNER')
+    a.data.foreach_set('vector', cn)
+
+
+def restore_corner_normals(me):
+    """Set the stored corner normals as custom normals again and drop the attribute (object mode)."""
+    a = me.attributes.get(CORNER_NORMAL_ATTR)
+    if a is None:
+        return
+    cn = np.empty(len(me.loops) * 3, np.float32)
+    a.data.foreach_get('vector', cn)
+    me.attributes.remove(a)
+    if len(me.loops):
+        me.normals_split_custom_set(cn.reshape(-1, 3))
 
 
 def _model_side(me):
@@ -901,10 +932,12 @@ def unwrap():
                 bpy.ops.object.select_all(action='DESELECT')
                 o.select_set(True)
                 bpy.context.view_layer.objects.active = o
+                keep_corner_normals(me)
                 bpy.ops.object.mode_set(mode='EDIT')
                 bpy.ops.mesh.select_all(action='SELECT')
                 bpy.ops.mesh.remove_doubles(threshold=1e-4)
                 bpy.ops.object.mode_set(mode='OBJECT')
+                restore_corner_normals(me)
                 if ratio:
                     decimate(o, ratio)
             if not HIGH and len(me.polygons) > target_polygons(before, light=True):
@@ -1030,6 +1063,9 @@ def unwrap():
         # the mesh, so the web export only rewrites the sheets (no 3.9M-face glb).
         # per-model clean-up already ran (model cache): only exact copies ACROSS models
         # (two placements on the same spot) are left for the joined mesh (numpy, ~2 s)
+        # Deleting, splitting (coplanar push) and reversing faces changes the smooth fans of the faces next to them
+        # as the model-stage weld does: corner normals ride through as vectors until after orient_open_side.
+        keep_corner_normals(hi.data)
         report['duplicate_faces_removed'] = remove_duplicate_faces(hi, coplanar=not MODEL_CACHE,
                                                                    cross_piece_only=MODEL_CACHE)
         tick('dedup', removed=report['duplicate_faces_removed'])
@@ -1043,6 +1079,7 @@ def unwrap():
             report['oriented_faces'] = 0
         else:
             report['oriented_faces'] = orient_open_side(hi, scene)
+        restore_corner_normals(hi.data)
         tick('oriented', oriented_faces=report['oriented_faces'])
         report['buried_faces'] = mark_buried(hi)
         tick('buried', buried_faces=report['buried_faces'])
@@ -1992,6 +2029,15 @@ def orient_open_side(obj, scene):
     bmesh.ops.reverse_faces(bm, faces=[bm.faces[i] for i in np.flatnonzero(flip)])
     bm.to_mesh(me)
     bm.free()
+    kept = me.attributes.get(CORNER_NORMAL_ATTR)
+    if kept is not None and flip.any():
+        # a reversed face shades its new front: its kept corner normals turn with it (corners stay in face order)
+        lt = np.empty(n, np.int64); me.polygons.foreach_get('loop_total', lt)
+        sel = np.repeat(flip, lt)
+        cn = np.empty(len(me.loops) * 3, np.float32); kept.data.foreach_get('vector', cn); cn = cn.reshape(-1, 3)
+        cn[sel] *= -1
+        kept.data.foreach_set('vector', cn.ravel())
+        del cn, sel
     att = me.attributes.get('lm_oriented') or me.attributes.new('lm_oriented', 'BOOLEAN', 'FACE')
     att.data.foreach_set('value', flip.tolist())
     return int(flip.sum())
