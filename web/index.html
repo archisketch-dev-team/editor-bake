@@ -1852,8 +1852,10 @@ $('useNormalSpec').onchange = e => { shared.uNormalSpec.value = e.target.checked
 if (COMB) {
   { const el = $('useTrans'); if (el && el.checked) { el.checked = false; el.dispatchEvent(new Event('change')); } }
   { const el = $('useNormalSpec'); if (el && !el.checked) { el.checked = true; el.dispatchEvent(new Event('change')); } }
+  // light x1 and shadows as baked (2026-12-04): x1.5 with shadow depth 0.5 washed wood and sofas out to white
+  // (BDCG: frame lightness 0.68 -> 0.61, saturation 0.27 -> 0.31)
   for (const [id, v] of [['edgeGain', 0], ['specGain', 2.0], ['baseRefl', 3.0], ['emitGain', 0], ['bloomStr', 0.2], ['bloomThr', 0.5],
-                         ['lmStr', 1.5], ['shadowMix', 0], ['spaceRough', 0.3], ['shadowDepth', 0.5]]) {
+                         ['lmStr', 1.0], ['shadowMix', 0], ['spaceRough', 0.3], ['shadowDepth', 1.0]]) {
     $(id).value = v; $(id).dispatchEvent(new Event('input'));
   }
   sel.value = String(Math.max(0, lutInfo.luts.findIndex(l => l.label === 'AgX - High Contrast')));
