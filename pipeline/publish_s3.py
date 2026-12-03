@@ -55,6 +55,39 @@ SKIP_TOP = {'furniture_high.glb', 'furniture_high.opt.glb', 'furniture_mobile.gl
 SKIP_DIRS = ('plannertest', 'glbtest', 'lm_fast', 'debug_')
 
 
+def bake_device_report(logs):
+    """What the bake ran on, from its logs: the Cycles device type, the GPU, whether hardware ray tracing was on and
+    the OptiX init error if any. A bake worker keeps no logs after a success, so this is the only record of whether
+    a bake used the GPU (and OptiX or CUDA) on that node."""
+    report = {}
+    for name in ('bake_space.log', 'bake_furniture.log'):
+        path = logs / name
+        if not path.is_file():
+            continue
+        for line in path.read_text(errors='replace').splitlines():
+            if line.startswith('DEVICE ') and 'device' not in report:
+                try:
+                    d = json.loads(line[len('DEVICE '):])
+                    report['device'] = {k: d.get(k) for k in ('requested', 'type', 'used', 'available')}
+                except ValueError:
+                    pass
+            elif line.startswith('BAKE_DEVICE ') and 'scene_device' not in report:
+                try:
+                    d = json.loads(line.split(' ', 2)[2])
+                    report['scene_device'] = d.get('scene_device')
+                    report['enabled'] = d.get('enabled')
+                except (ValueError, IndexError):
+                    pass
+    for path in sorted(logs.glob('bake_*.blender.log')):
+        text = path.read_text(errors='replace')
+        if match := re.search(r'Path tracing on: (.+?)\n[^\n]*Hardware Ray-Tracing: (\w+)', text):
+            report['path_tracing_on'], report['hardware_rt'] = match.group(1).strip(), match.group(2)
+            if match := re.search(r'OptiX initialization failed with error code (\d+)', text):
+                report['optix_init_error'] = int(match.group(1))
+            break
+    return report
+
+
 def wanted(rel):
     if rel in skip_sources or rel in SKIP_TOP or rel == 'manifest.json':
         return False
@@ -203,6 +236,8 @@ try:
                 timing_report['orientation_tiles'] = dict(zip(('processed', 'previous'), map(int, match.groups())))
         timing_report['furniture_phases_seconds'] = {name: round(seconds, 2) for name, seconds in phases.items()}
         timing_report['furniture_page_processes'] = len(list((run / 'qa').glob('bake_timing_furniture_page*.json')))
+    if device := bake_device_report(run / 'logs'):
+        timing_report['device'] = device
     (md / 'bake_timing.json').write_text(json.dumps(timing_report, indent=1))
 
     viewer = f'{a.cdn}/{prefix}/index.html'
