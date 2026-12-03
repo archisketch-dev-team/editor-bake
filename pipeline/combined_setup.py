@@ -413,9 +413,8 @@ def add_back_faces(obj):
     vl.objects.active = obj
     if not len(sel):
         return
-    dme = orient_probe._copy(me, sel, UV, obj.name + '_B', back=False, attrs=True)
-    dme.flip_normals()
-    dme.update()
+    # flip=True: reversed winding (flip_normals() on a copy with free custom normals would not move them)
+    dme = orient_probe._copy(me, sel, UV, obj.name + '_B', back=False, attrs=True, flip=True)
     co = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('co', co)
     vn = np.empty(len(dme.vertices) * 3, np.float32); dme.vertices.foreach_get('normal', vn)
     dme.vertices.foreach_set('co', co + vn * FLIP_GAP)

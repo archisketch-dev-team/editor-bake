@@ -76,12 +76,18 @@ def source_arrays(me):
         _trim()
 
 
-def _copy(me, sel, uvname, name, back, attrs=False):
+def _copy(me, sel, uvname, name, back, attrs=False, flip=None):
     """Copy of the faces sel (indices). back=True: flipped, FLIP_GAP behind the surface, its bake UV B_ROWS UDIM
     rows up (the back side of those faces). back=False: the faces as they are (front side, or a shadow caster).
+    flip (default: back) reverses the winding only, as Mesh.flip_normals() would.
     attrs=True also carries the other point / face / corner attributes (colour attributes a material reads).
     Built with foreach_get/set on the selected faces only: a full me.copy() of a 5 M-face office mesh plus a
-    bmesh delete costs several GB. Inside source_arrays(me) the layers of me are read only once."""
+    bmesh delete costs several GB. Inside source_arrays(me) the layers of me are read only once.
+    The corner normals of an unflipped copy go in as free custom normals (a float 'custom_normal' corner
+    attribute): exactly the source's, where normals_split_custom_set() re-encoded them (up to 0.8 deg off) and
+    took 77 % of a copy (5.5 s per 1 M faces, BDCG 2026-12-03). A flipped copy keeps split normals plus
+    flip_normals(), see below."""
+    flip = back if flip is None else flip
     nf, nl, nv = len(me.polygons), len(me.loops), len(me.vertices)
     held = _SOURCE.get(me.as_pointer())
     read_now = []
@@ -138,9 +144,17 @@ def _copy(me, sel, uvname, name, back, attrs=False):
     dme.update(calc_edges=True)
     # the mesh's own corner normals (custom normals), as the old full me.copy() carried them:
     # without them the copy shades with plain vertex normals and the back side reads other light
-    dme.normals_split_custom_set(layer('corner_normals', me.corner_normals, 'vector', nl, np.float32, 3)[lidx])
-    if back:
-        dme.flip_normals()                 # winding reversed: the copy faces the other way
+    cn = layer('corner_normals', me.corner_normals, 'vector', nl, np.float32, 3)[lidx]
+    if flip:
+        # winding reversed: the copy faces the other way. Kept as before (split normals, then flip_normals()):
+        # flip_normals() moves the encoded normals with their corners, so the copy shades with the normals a
+        # face reversed by orient_parts.reverse_faces gets in the final mesh (5-10 deg off -n on smooth
+        # normals). Exact -n changed the orient vote on 25 k BDCG faces (2026-12-03).
+        dme.normals_split_custom_set(cn)
+        dme.flip_normals()
+    else:
+        dme.attributes.new('custom_normal', 'FLOAT_VECTOR', 'CORNER').data.foreach_set('vector', cn.ravel())
+    del cn
     dme.update()
     if read_now:                           # only a copy that read layers through RNA un-shared them
         _release(me)
