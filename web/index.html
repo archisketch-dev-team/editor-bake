@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <!-- Without this, phones lay the page out 980 px wide and shrink it: every button came out tiny (2026-11-23). -->
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>고품질 3D 뷰어</title>
 <style>
   /* light like the scene background: the dark default showed as a black flash in the editor modal before the first frame */
@@ -2889,6 +2889,9 @@ await (async function presentation() {
     .pv.pv-cad-mode .pv-info[data-cad-height="middle"] { height:min(42dvh, 340px); }
     .pv.pv-cad-mode .pv-info h3.pv-cad-selected-title { font-size:14px; line-height:1.4; }
     .pv.pv-cad-mode .pv-info[data-cad-height="full"] { height:min(60dvh, 520px); }
+    /* typing on a phone: the sheet takes the space the dock had, above the keyboard */
+    .pv.pv-cad-mode.pv-typing #pvDock { display:none; }
+    .pv.pv-cad-mode.pv-typing .pv-info { bottom:8px; height:auto; max-height:min(72dvh, 420px); overflow:auto; }
     .pv.pv-cad-mode .pv-info .pv-ih, .pv.pv-cad-mode .pv-info .pv-handle,
     .pv.pv-cad-mode .pv-cad-schedule > summary, .pv.pv-cad-mode .pv-cad-docinfo > summary { display:none; }
     .pv.pv-cad-mode .pv-info[data-cad-height="compact"] .pv-handle {
@@ -3356,12 +3359,16 @@ await (async function presentation() {
   function openRect() {
     const cv = renderer.domElement.getBoundingClientRect();
     let L = cv.left, T = cv.top, R = cv.right, B = cv.bottom;
-    const box = sel => { const e = document.querySelector(sel); if (!e || !e.offsetParent) return null; const r = e.getBoundingClientRect(); return r.width && r.height ? r : null; };
+    // position:fixed panels (the phone sheet and dock) have no offsetParent, so test what is drawn instead
+    const box = sel => { const e = document.querySelector(sel); if (!e) return null; const cs = getComputedStyle(e); if (cs.display === 'none' || cs.visibility === 'hidden') return null; const r = e.getBoundingClientRect(); return r.width && r.height ? r : null; };
     const top = box('.pv-top'); if (top && top.bottom < cv.top + cv.height / 3) T = Math.max(T, top.bottom);
     const side = box('#pvSide');
     if (side && side.height > cv.height / 2 && side.right < cv.left + cv.width / 2) L = Math.max(L, side.right);   // desktop panel
     else if (side && side.top > cv.top + cv.height / 2) B = Math.min(B, side.top);                                 // mobile sheet
     const dock = box('#pvDock'); if (dock && dock.top > cv.top + cv.height / 2) B = Math.min(B, dock.top);
+    // the selected piece's sheet on a phone: measured by its layout height, since it slides in
+    const info = document.getElementById('pvInfo');
+    if (info && !cad.on && isPhone() && info.classList.contains('show')) B = Math.min(B, cv.bottom - (info.offsetHeight + 8));
     const pad = 12;
     return { cv, L: L + pad, T: T + pad, R: R - pad, B: B - pad };
   }
@@ -3762,6 +3769,7 @@ await (async function presentation() {
   }
   const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
   function layoutCad() {
+    if (root.classList.contains('pv-typing')) return;   // the dock is hidden while typing: nothing to measure
     const origin = cadBox.getBoundingClientRect();
     const dock = el('pvDock').getBoundingClientRect();
     const headerBottom = Math.max(origin.top, ...[...root.querySelectorAll('.pv-top, #pvCap, #pvDCard, #pvDBar')]
@@ -4163,8 +4171,21 @@ await (async function presentation() {
   const syncCadMenu = () => { el('pvCadMore').open = !cadPhone.matches; };
   syncCadMenu();
   cadPhone.addEventListener('change', syncCadMenu);
+  // A phone keyboard shrinks the page. Rebuilding the sheet then removes the input being typed in, which closes the keyboard.
+  const typingInSheet = () => { const a = document.activeElement; return isPhone() && !!a && el('pvInfo').contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName); };
+  const syncTyping = () => {
+    const was = root.classList.contains('pv-typing'), now = typingInSheet();
+    root.classList.toggle('pv-typing', now);
+    if (was && !now && cad.on) layoutCad();   // keyboard closed: put the sheet back, keep the drawing where it is
+    if (now) keepTypedFieldInView();
+  };
+  // the keyboard takes room after the field is focused, so look again once the page has resized
+  const keepTypedFieldInView = () => requestAnimationFrame(() => { if (typingInSheet()) document.activeElement.scrollIntoView({ block:'nearest' }); });
+  addEventListener('focusin', syncTyping);
+  addEventListener('focusout', () => setTimeout(syncTyping, 0));
   addEventListener('resize', () => {
-    if (cad.on) { refreshUi(); layoutCad(); cad.fit(); }
+    if (root.classList.contains('pv-typing')) keepTypedFieldInView();
+    else if (cad.on) { refreshUi(); layoutCad(); cad.fit(); }
   });
   el('pvCadFit').onclick = () => cad.fit(null);
   el('pvCadRotate').onclick = () => cad.fit(null, true);
@@ -4928,8 +4949,8 @@ await (async function presentation() {
     refreshUi();
     if (fly && !cad.on && mode !== 'plan') {
       mode = 'room';
-      const { eye, target } = piecePose(s);
-      flyTo(eye, target, 1400, () => drawSel(), roomFov(), { arc: true });
+      const { eye, target, fov } = piecePose(s);
+      flyTo(eye, target, 1400, () => drawSel(), fov, { arc: true });
     }
   }
   // frame one piece: the clearest of 16 directions (walls and other furniture block a view), leaning towards where
@@ -4938,7 +4959,10 @@ await (async function presentation() {
     const mn = s.box.min, mx = s.box.max, c = mn.clone().add(mx).multiplyScalar(.5), size = mx.clone().sub(mn);
     const rad = Math.max(size.length() / 2, 0.3), elev = 0.42;
     const fitAng = Math.min(THREE.MathUtils.degToRad(roomFov()) / 2, lensHalfW());
-    const want = THREE.MathUtils.clamp(rad / Math.sin(fitAng) * 1.2, 1.6, 12);
+    // the header and bottom sheet cover part of the canvas: fit and centre the piece in what is left
+    const o = openRect(), frac = THREE.MathUtils.clamp(Math.min((o.B - o.T) / o.cv.height, (o.R - o.L) / o.cv.width), .35, 1);
+    const fitOpen = Math.atan(Math.tan(fitAng) * frac);
+    const want = THREE.MathUtils.clamp(rad / Math.sin(fitOpen) * 1.2, 1.6, 12);
     const pref = camera.position.clone().sub(c).setY(0);
     if (pref.lengthSq() > 1e-4) pref.normalize(); else pref.set(0, 0, 0);
     const look = c.clone().setY(mn.y + size.y * 0.45);
@@ -4953,8 +4977,22 @@ await (async function presentation() {
     }
     if (!best) best = { dir: new THREE.Vector3(0.7, 0.45, 0.7).normalize(), d: want };
     const eye = look.clone().addScaledVector(best.dir, best.d);
+    // A wall or other furniture can stop the camera short of `want`. Then widen the lens instead of cropping the
+    // piece: its bounding sphere has to fit the open area both across and up (capped, a very wide lens bends the room)
+    const fw = Math.max((o.R - o.L) / o.cv.width, .3), fh = Math.max((o.B - o.T) / o.cv.height, .3), aspect = o.cv.width / o.cv.height;
+    const tanAng = Math.tan(Math.asin(Math.min(.98, rad * 1.15 / best.d)));
+    const needV = Math.max(Math.atan(tanAng / fh), Math.atan(tanAng / (fw * aspect)));
+    const fov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(2 * needV), roomFov(), 100);
+    // slide the camera sideways and up so the piece sits at the middle of the open area, not of the canvas
+    const fwd = best.dir.clone().negate(), right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+    const upv = new THREE.Vector3().crossVectors(right, fwd);
+    const halfH = best.d * Math.tan(THREE.MathUtils.degToRad(fov) / 2), halfW = halfH * o.cv.width / o.cv.height;
+    const ox = ((o.L + o.R) / 2 - (o.cv.left + o.cv.width / 2)) / (o.cv.width / 2);
+    const oy = -((o.T + o.B) / 2 - (o.cv.top + o.cv.height / 2)) / (o.cv.height / 2);
+    const shift = right.multiplyScalar(-ox * halfW).addScaledVector(upv, -oy * halfH);
+    eye.add(shift); look.add(shift);
     eye.y = Math.max(eye.y, 0.6);
-    return { eye, target: look };
+    return { eye, target: look, fov };
   }
   // outline of the selected piece: the silhouette of its box on screen (an SVG over the picture)
   const _c = new THREE.Vector3(), svgSel = el('pvSel'), tag = el('pvTag');
