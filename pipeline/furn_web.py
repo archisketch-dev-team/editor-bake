@@ -475,7 +475,9 @@ def high_material(mat):
         di = next(sh.inputs[k] for k in GROUP_COLOUR if k in sh.inputs)
         nm = sh.inputs['Normal'] if 'Normal' in sh.inputs else Const((0.0, 0.0, 0.0))
         ap, em, es = Const(1.0), Const((0.0, 0.0, 0.0, 1.0)), Const(0.0)
-        rough_s, metal_s, rough_ch, metal_ch, rome = Const(.8), Const(0.0), 0, 0, None
+        rough_s = sh.inputs.get('Roughness') or Const(.8)
+        metal_s = sh.inputs.get('Metallic') or Const(0.)
+        rome = None
     elif sh.type == 'BSDF_PRINCIPLED':
         di, nm, ap = sh.inputs['Base Color'], sh.inputs['Normal'], sh.inputs['Alpha']
         rough_s, metal_s, rough_ch, metal_ch = sh.inputs['Roughness'], sh.inputs['Metallic'], 0, 0
@@ -504,19 +506,31 @@ def high_material(mat):
         s = source_image(rome)
         if s:
             info['rome'] = save_tex(s[0])
+            info['rome_mapping'] = s[2]
         elif rome.is_linked and rome.links[0].from_node.type == 'COMBINE_COLOR':
             # 52 materials feed ROME from a Combine Color node; the unlinked socket default
             # (0.5, 0.5) was read instead, so they all exported as metal 0.5 / rough 0.5.
             cc = rome.links[0].from_node
-            g, b = cc.inputs[1], cc.inputs[2]
-            info['rough'] = value(g) if not g.is_linked else .5
-            info['metal'] = value(b) if not b.is_linked else 0.0
+            rough_s, metal_s, rome = cc.inputs[1], cc.inputs[2], None
         else:
             info['rough'], info['metal'] = value(rome, 1), value(rome, 2)
-    else:
-        sr, sm = source_image(rough_s), source_image(metal_s)
-        info['rough'] = value(rough_s) if not sr else .5
-        info['metal'] = value(metal_s) if not sm else 0.0
+    if rome is None:
+        info['rough'], info['metal'] = value(rough_s), value(metal_s)
+        if rough_s.is_linked or metal_s.is_linked:
+            try:
+                rough, metal, img, mapping = color_eval.metallic_roughness(rough_s, metal_s, mat.name, TEX_MAX)
+            except color_eval.Unsupported as e:
+                # a linked socket's own default (0 on Combine Color) is not its value: rough 0 read as a mirror
+                print(f'[metallic_roughness] {mat.name}: {e}')
+                if rough_s.is_linked:
+                    info['rough'] = .5
+                if metal_s.is_linked:
+                    info['metal'] = 0.0
+            else:
+                info['rough'], info['metal'] = rough, metal
+                if img:
+                    info['rome'], info['rome_mapping'] = save_tex(img), mapping
+                    bpy.data.images.remove(img)
     s = source_image(ap)
     ap_scale = 1.0
     constant_only = False
