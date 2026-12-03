@@ -1054,9 +1054,15 @@ function updateLods(k) {
   // While moving only LOD_STEP_BUDGET cells / super cells get finer per frame (spread over the flight instead of all
   // popping in on the first still frame); standing still there is no limit.
   let upgrades = 0;
-  const budget = cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL;
+  const budget = finerBudget();
   lodPending = false;
-  const hold = (want, cur) => { if (LOD_PIN !== null || want >= cur) return want; if (upgrades >= budget) { lodPending = true; return cur; } upgrades++; return want; };
+  const hold = (want, cur) => {
+    if (LOD_PIN !== null || want >= cur) return want;
+    if (upgrades >= budget) { lodPending = true; return cur; }
+    upgrades++;
+    if (cameraMoving && want < cur - 1) { lodPending = true; return cur - 1; }
+    return want;
+  };
   // merged far super cells first: far mesh, or its members at LOD1 / LOD0 once that level is loaded.
   // No small-size culling here: a far mesh holds a whole super cell, so nothing vanishes when zoomed out.
   for (const fg of farGroups.values()) {
@@ -1260,7 +1266,10 @@ function updateInst(k) {
         want = share < l2 ? 2 : share < l1 ? 1 : 0;
         if (want === 2 && INST_FILES[3] && px < INST_FAR_PX * (it.level === 3 ? hyst : 1)) want = 3;
       }
-      if (LOD_PIN === null && want < it.level && instUpgrades++ >= (cameraMoving ? (flyEnding ? LOD_STEP_END : 0) : LOD_STEP_STILL)) { want = it.level; lodPending = true; }
+      if (LOD_PIN === null && want < it.level) {
+        if (instUpgrades++ >= finerBudget()) { want = it.level; lodPending = true; }
+        else if (cameraMoving && want < it.level - 1) { want = it.level - 1; lodPending = true; }
+      }
       it.level = want;
       if (!avail(want) && INST_FILES[want]) need = Math.min(need, want);
       const level = [want, want + 1, want + 2, want - 1, want - 2, want - 3].find(l => l >= 0 && l <= 3 && avail(l));
@@ -1436,7 +1445,12 @@ let motionRes = LOW ? 0.75 : 0.6;
 // Finer LOD steps per frame. Moving fast: none. In the slow end of a flight (flyEnding) and standing still: a few per
 // frame, so the detail fills in over a few frames instead of all at once (the switch read as a quality jump, 2026-11-26).
 // A budget spent while still asks for one more frame until every cell has its level.
-const LOD_STEP_END = LOW ? 12 : 24, LOD_STEP_STILL = LOW ? 60 : 160;
+// A wheel zoom or a drag is never a flight: with no step while moving, a zoom in stayed on LOD2 the whole way and
+// jumped straight to LOD0 when it stopped (BDCGhiICQueJKZLCps-aew, 2026-12-03). Moving, a few cells a frame now go
+// one level finer (LOD2 -> LOD1 -> LOD0), so the detail follows the zoom without loading every cell at once.
+const LOD_STEP_END = LOW ? 12 : 24, LOD_STEP_STILL = LOW ? 60 : 160, LOD_STEP_MOVE = LOW ? 4 : 12;
+const finerBudget = () => cameraMoving ? (flyEnding ? LOD_STEP_END : LOD_STEP_MOVE) : LOD_STEP_STILL;
+// moving: one level per step, so LOD1 shows on the way to LOD0
 let flyEnding = false, lodPending = false;
 // A flight (room click, tour) knows where it ends: load the finer LOD files as it starts, so they are there on arrival.
 async function prefetchLods() {
