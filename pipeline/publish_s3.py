@@ -27,6 +27,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from bake_fix_report import bake_fix_report
 from bake_progress import read_progress
 
 ap = argparse.ArgumentParser()
@@ -238,6 +239,8 @@ try:
         timing_report['furniture_page_processes'] = len(list((run / 'qa').glob('bake_timing_furniture_page*.json')))
     if device := bake_device_report(run / 'logs'):
         timing_report['device'] = device
+    if fixes := bake_fix_report(run / 'logs', web / 'plan.svg'):
+        timing_report['fixes'] = fixes
     (md / 'bake_timing.json').write_text(json.dumps(timing_report, indent=1))
 
     viewer = f'{a.cdn}/{prefix}/index.html'
