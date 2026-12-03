@@ -3261,11 +3261,26 @@ await (async function presentation() {
     }
     return visList;
   }
-  function sideBlocked(eye, look) {
+  function sideBlocked(eye, look, reach = 1.2) {
     return [-1, 1].filter(s => {
-      ray.set(eye, look.clone().applyAxisAngle(UP, s * lensHalfW() * 0.8)); ray.far = 1.2;
+      ray.set(eye, look.clone().applyAxisAngle(UP, s * lensHalfW() * 0.8)); ray.far = reach;
       return ray.intersectObjects(visibleMeshes(), false).some(h => h.object.visible && h.object.isMesh);
     }).length;
+  }
+  // Where a room's view looks: the middle of its furniture, not of its floor box. A bathroom with one toilet in a corner
+  // looked at the empty middle of the room (BDCG dev scene, 2026-12-03). Rugs and wall-hung frames say nothing about where
+  // the furniture stands, and a tiny item far from the rest would drag the middle off, so they are left out.
+  function furnitureBox(r) {
+    const vol = b => { const z = b.getSize(new THREE.Vector3()); return z.x * z.y * z.z; };
+    const mine = pieces.filter(q => q.room === r).map(q => q.box).filter(b => !b.isEmpty());
+    let use = mine.filter(b => b.max.y - b.min.y > .15 && b.min.y < 1.5);
+    if (!use.length) use = mine;
+    const big = Math.max(0, ...use.map(vol));
+    use = use.filter(b => vol(b) >= big * .05);
+    if (!use.length) return null;
+    const all = new THREE.Box3();
+    use.forEach(b => all.union(b));
+    return all;
   }
   function roomPose(r) {
     const min = V(r.min), max = V(r.max);
@@ -3278,10 +3293,29 @@ await (async function presentation() {
     const down = new THREE.Vector3(0, -1, 0);
     const halfAngle = Math.min(THREE.MathUtils.degToRad(roomFov()) / 2, lensHalfW());
     const desired = Math.hypot(size.x, size.z) * .35 / Math.tan(halfAngle);
-    // The center of an irregular room can be outside its floor or inside furniture.
+    // How far in front of the furniture box the camera stands to take it in: its width across the view and its height
+    // around the target. The room box overstates a slanted room (the BDCG dev living room: a 25 m² room in a 84 m² box),
+    // and standing back by that put the camera at the far wall with the furniture a small patch in the corner.
+    const vHalf = THREE.MathUtils.degToRad(roomFov()) / 2, hHalf = lensHalfW();
+    const fitFrom = (box, direction, target) => {
+      const across = Math.abs(direction.z) * (box.max.x - box.min.x) + Math.abs(direction.x) * (box.max.z - box.min.z);
+      const high = Math.max(Math.min(box.max.y, floorY + 2.2) - target.y, target.y - Math.max(box.min.y, floorY), .3);
+      // no further back than 4 m: a long row of furniture on a narrow phone screen would send the camera to the far wall
+      return Math.min(Math.max(across / 2 / Math.tan(hHalf), high / Math.tan(vHalf)) * 1.4, 4);
+    };
+    // The furniture's middle first (the camera stands outside the furniture box, looking in); the room box's grid points
+    // follow for a room without furniture, or one whose furniture leaves no clear line. The centre of an irregular
+    // room can be outside its floor or inside furniture.
+    const spots = [];
+    const furniture = furnitureBox(r);
+    if (furniture) {
+      const c = furniture.getCenter(new THREE.Vector3());
+      spots.push({ target: new THREE.Vector3(c.x, Math.min(targetY, Math.max(floorY + .5, c.y)), c.z), box: furniture.clone().expandByScalar(.05) });
+    }
     for (const [x, z] of [[.5, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75],
-                          [.25, .5], [.75, .5], [.5, .25], [.5, .75]]) {
-      const target = new THREE.Vector3(min.x + x * size.x, targetY, min.z + z * size.z);
+                          [.25, .5], [.75, .5], [.5, .25], [.5, .75]])
+      spots.push({ target: new THREE.Vector3(min.x + x * size.x, targetY, min.z + z * size.z), box: null });
+    for (const { target, box } of spots) {
       const start = target.clone().setY(eyeY);
       let best = null;
       for (let i = 0; i < 16; i++) {
@@ -3291,18 +3325,31 @@ await (async function presentation() {
         const zRoom = direction.z > 0 ? max.z - start.z : start.z - min.z;
         const limit = Math.min(xRoom / Math.max(Math.abs(direction.x), 1e-6),
           zRoom / Math.max(Math.abs(direction.z), 1e-6));
-        ray.set(start, direction); ray.far = limit;
+        // out of the furniture box along this direction: walls are measured from there, the furniture is not a wall
+        let out = 0;
+        if (box) {
+          out = Math.min(direction.x > 0 ? (box.max.x - start.x) / direction.x : direction.x < 0 ? (box.min.x - start.x) / direction.x : Infinity,
+                         direction.z > 0 ? (box.max.z - start.z) / direction.z : direction.z < 0 ? (box.min.z - start.z) / direction.z : Infinity);
+          if (!(out >= 0) || out > limit - .6) continue;
+        }
+        const begin = start.clone().addScaledVector(direction, out);
+        ray.set(begin, direction); ray.far = limit - out;
         const wall = ray.intersectObjects(meshes, false)[0];
-        const distance = Math.min(desired, limit - .28, (wall?.distance ?? Infinity) - .32);
-        if (distance < .55) continue;
+        const want = box ? Math.min(desired, out + fitFrom(box, direction, target)) : desired;
+        const distance = Math.min(Math.max(want, out + .9), limit - .28, out + (wall?.distance ?? Infinity) - .32);
+        if (distance < out + .55) continue;
         const eye = start.clone().addScaledVector(direction, distance);
         ray.set(eye, down); ray.far = eyeY - floorY + .35;
         const surface = ray.intersectObjects(meshes, false)[0];
         if (!surface || Math.abs(surface.point.y - floorY) > .35) continue;
         const sight = target.clone().sub(eye);
-        ray.set(eye, sight.clone().normalize()); ray.far = sight.length() - .1;
-        if (ray.intersectObjects(meshes, false).length) continue;
-        const score = distance * (1 - .32 * sideBlocked(eye, sight.normalize()));
+        // the line of sight ends where it enters the furniture box (every ray to a furniture centre would hit its mesh)
+        ray.set(eye, sight.clone().normalize()); ray.far = sight.length() * (1 - out / distance) - .1;
+        if (ray.far > 0 && ray.intersectObjects(meshes, false).length) continue;
+        // a furniture view is scored by how much of the wanted distance the walls leave (the side facing the long face
+        // of the furniture wins a tie, it has the shortest way out of the box), a room view by the distance
+        // (a wall within 2.2 m of a side of a furniture view takes a third of the picture)
+        const score = (box ? distance / want - .05 * out : distance) * (1 - .32 * sideBlocked(eye, sight.normalize(), box ? 2.2 : 1.2));
         if (!best || score > best.score) best = { eye, target, score };
       }
       if (best) return best;
@@ -3313,6 +3360,7 @@ await (async function presentation() {
     return { eye, target };
   }
   let active = null, selected = null, cadSelection = null, cadExpandedKey = null, layerOn = true, pickOn = true;
+  let roomBeforePlan = null;   // the room on screen when the plan view opened: the plan shows the whole drawing
   function show(r, done = null, fromTour = false, keepSel = false) {
     if (touring && !fromTour) setTour(false);            // a room pick ends the tour
     active = r;
@@ -3321,6 +3369,7 @@ await (async function presentation() {
     refreshUi();
     if (cad.on) { cad.fit(r); return; }
     if (mode === 'plan') {
+      roomBeforePlan = null;     // a room picked on the drawing is where the 3D view goes back to
       const p = planPose(r ? V(r.min) : planBox.min, r ? V(r.max) : planBox.max, r ? 1.15 : 1.04);
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();   // planClip() again on arrival
       flyTo(p.eye, p.target, 1100, () => {
@@ -3423,7 +3472,13 @@ await (async function presentation() {
         controls.minDistance = pose.distance * .08; controls.maxDistance = pose.distance * 4;
         controls.enabled = true; controls.update();
         planClip(); refreshUi(); requestRender();
-      } else show(active, null, false, true);
+      } else {
+        // From the 3D view (a room may be selected): the drawing fits whole, like the CAD view does. The room on screen
+        // is picked up again when the view goes back to 3D.
+        const before = active;
+        show(null, null, false, true);
+        roomBeforePlan = before;
+      }
     } else {
       mode = 'overview';
       Object.assign(controls.mouseButtons, keep.buttons); Object.assign(controls.touches, keep.touches);
@@ -3431,9 +3486,11 @@ await (async function presentation() {
       controls.minDistance = 0; controls.maxDistance = Infinity;
       camera.near = keep.near; camera.far = 2000; camera.updateProjectionMatrix();
       tourBtns.forEach(b => b.setAttribute('aria-disabled', 'false'));
+      const back = active || roomBeforePlan;
+      roomBeforePlan = null;
       flyTo(home.pos.clone(), home.target.clone(), 1300, () => {
         clipLock = false;
-        if (active) show(active, null, false, true);
+        if (back) show(back, null, false, true);
       }, FOV_3D);
     }
   }
@@ -3569,6 +3626,20 @@ await (async function presentation() {
   const nameField = number => 'P:가구 이름:' + number;
   const cadName = (number, original) => cadEdits[nameField(number)] ?? original;
   const pieceLabel = s => cadEdits[nameField(cadNameByPlacement.get(String(s.p.placement || '')))] ?? s.label;
+  // A room renamed on the sheet is called that in the schedule, the exports and the schedule rows drawn on the sheet too.
+  // The original name stays the key (filters, counts); only what is shown changes. P:공간 이름:N is the N-th of cadData.rooms.
+  const roomShown = name => {
+    const i = cadData?.rooms ? cadData.rooms.findIndex(room => room.name === name) : -1;
+    return (i >= 0 && cadEdits['P:공간 이름:' + (i + 1)]) || name;
+  };
+  const refreshRoomNames = () => labels.forEach(({ s, r }) => { s.textContent = roomShown(r.name); s.setAttribute('aria-label', `${roomShown(r.name)} 선택`); });
+  const roomRenamedText = text => {
+    for (const [i, room] of (cadData?.rooms || []).entries()) {
+      const to = cadEdits['P:공간 이름:' + (i + 1)];
+      if (to && room.name && text.endsWith(' · ' + room.name)) return text.slice(0, text.length - room.name.length) + to;
+    }
+    return text;
+  };
   function writeCadEdits(values) {
     for (const [key, value] of values) {
       if (value === null) delete cadEdits[key];
@@ -3582,7 +3653,7 @@ await (async function presentation() {
       if (row) hit.setAttribute('aria-label', row.dataset.row + '번 ' + cadName(row.dataset.row, row.dataset.name));
     }
     if (cadSelection) cadSelection.name = cadName(cadSelection.number, cadRows.get(cadSelection.number)?.dataset.name);
-    renderCadFurniture(); renderSide(); renderCrumb(); requestRender();
+    refreshRoomNames(); renderCadFurniture(); renderSide(); renderCrumb(); requestRender();
     return saved;
   }
   const cadLogoKey = cadEditKey + ':logo';
@@ -3642,7 +3713,10 @@ await (async function presentation() {
   };
   function applyCadEdits() {
     for (const [key, { nodes }] of cadFields)
-      for (const node of nodes) setOwnText(node, cadEdits[key] ?? cadOriginalText.get(node));
+      for (const node of nodes) {
+        const own = cadEdits[key];
+        setOwnText(node, own ?? (node.closest('#furniture-list') ? roomRenamedText(cadOriginalText.get(node)) : cadOriginalText.get(node)));
+      }
     for (const slot of cadDocument ? cadDocument.querySelectorAll('[data-logo-slot]') : []) {
       slot.replaceChildren();
       if (!cadLogo) continue;
@@ -3899,6 +3973,7 @@ await (async function presentation() {
       } catch (error) { console.warn('CAD 정보 읽기 실패', error); }
       cadDetails.hidden = !cadData;
       dashSync();
+      refreshRoomNames(); renderSide();
       if (cad.on) { renderCadFurniture(); renderInfo(); }
     }
     cad.mmPerMeter = Number(doc.documentElement.getAttribute('data-mm-per-meter')) || 1000;
@@ -4275,7 +4350,7 @@ await (async function presentation() {
     }
     const roomNames = [...new Set([...rooms.map(r => r.name), ...[...grouped.values()].flatMap(item => item.roomNames)])];
     filter.replaceChildren(new Option('전체 공간', ''));
-    for (const name of roomNames) filter.add(new Option(name, name));
+    for (const name of roomNames) filter.add(new Option(roomShown(name), name));
     if (roomNames.includes(selectedRoom)) filter.value = selectedRoom;
     for (const item of grouped.values()) {
       item.roomName = filter.value || '전체 공간';
@@ -4299,7 +4374,7 @@ await (async function presentation() {
     for (const [roomName, items] of orderedRooms) {
       items.sort((a, b) => Number(a.number) - Number(b.number));
       const heading = h('tr', 'schedule-room');
-      const title = txt('td', '', `${roomName} · ${items.reduce((n, item) => n + item.count, 0)} EA`);
+      const title = txt('td', '', `${roomName === '전체 공간' ? roomName : roomShown(roomName)} · ${items.reduce((n, item) => n + item.count, 0)} EA`);
       title.colSpan = 4;
       heading.append(title);
       body.append(heading);
@@ -4311,7 +4386,7 @@ await (async function presentation() {
         tr.setAttribute('aria-pressed', String(cadSelection?.scheduleKey === item.key));
         tr.classList.toggle('selected', cadSelection?.scheduleKey === item.key);
         const open = cadExpandedKey === item.key;
-        const roomText = filter.value || item.roomNames.map(room => room + ' · x ' + item.roomCounts[room] + ' EA').join(' / ');
+        const roomText = filter.value ? roomShown(filter.value) : item.roomNames.map(room => roomShown(room) + ' · x ' + item.roomCounts[room] + ' EA').join(' / ');
         const nameCell = h('td');
         nameCell.append(txt('span', 'schedule-item-name', item.name),
           txt('small', 'schedule-item-meta', item.size + ' · ' + roomText));
@@ -4449,8 +4524,8 @@ await (async function presentation() {
     const compactImage = compactItem && previewImage(compactItem, miniView(compactItem, '실내 정면도', '정면'));
     summaryThumb.replaceChildren(...(compactImage ? [compactImage] : []));
     if (expandedItem) {
-      const roomText = filter.value || expandedItem.roomNames
-        .map(room => room + ' · x ' + expandedItem.roomCounts[room] + ' EA').join(' / ');
+      const roomText = filter.value ? roomShown(filter.value) : expandedItem.roomNames
+        .map(room => roomShown(room) + ' · x ' + expandedItem.roomCounts[room] + ' EA').join(' / ');
       const heading = txt('h3', 'pv-cad-selected-title', expandedItem.number + '. ' + expandedItem.name);
       const stats = h('dl', 'schedule-detail-stats');
       const addStat = (label, value) => {
@@ -4490,7 +4565,7 @@ await (async function presentation() {
     cadScheduleData = visibleGroups.map(item => ({
       key:item.key, number:item.number, code:[...item.numbers].join(', '), name:item.name,
       dimensions:item.size, quantity:item.count, roomCounts:{ ...item.roomCounts },
-      room:filter.value || item.roomNames.map(room => room + ' · x ' + item.roomCounts[room] + ' EA').join(' / '),
+      room:filter.value ? roomShown(filter.value) : item.roomNames.map(room => roomShown(room) + ' · x ' + item.roomCounts[room] + ' EA').join(' / '),
     }));
     const total = cadScheduleData.reduce((sum, item) => sum + item.quantity, 0);
     el('pvCadFurnitureCount').textContent = cadScheduleData.length + '종 · ' + total + ' EA';
@@ -4508,7 +4583,7 @@ await (async function presentation() {
     ({ '<':'&lt;', '>':'&gt;', '&':'&amp;', '"':'&quot;' }[character]));
   const currentScheduleExport = () => ({
     rows:cadScheduleData,
-    room:el('pvCadRoom').value || '전체 공간',
+    room:el('pvCadRoom').value ? roomShown(el('pvCadRoom').value) : '전체 공간',
     project:cadData?.project || manifest.project_name || manifest.project_id || '프로젝트',
   });
   const downloadScheduleBlob = (blob, filename) => {
@@ -4640,13 +4715,13 @@ await (async function presentation() {
     list.append(rowBtn(null, '전체 공간', '전체', !active && !selected, () => { show(null); closeDrawer(); }, '전체 모델 보기'));
     for (const r of rooms) {
       const on = active === r, ps = pieces.filter(s => s.room === r);
-      const row = rowBtn(r, r.name, ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); closeDrawer(); }, ROOM_KIND[roomIcon(r)]);
+      const row = rowBtn(r, roomShown(r.name), ps.length ? `${ps.length}개` : '', on && !selected, () => { show(r); closeDrawer(); }, ROOM_KIND[roomIcon(r)]);
       const open = ps.length > 0 && (expanded.has(r) || (selected && selected.room === r));
       if (ps.length) {
         const wrap = h('div', 'pv-rw');
         const exp = h('button', 'pv-exp', '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>');
         exp.setAttribute('aria-expanded', open ? 'true' : 'false');
-        exp.setAttribute('aria-label', `${r.name} 집기 목록 ${open ? '접기' : '펼치기'}`);
+        exp.setAttribute('aria-label', `${roomShown(r.name)} 집기 목록 ${open ? '접기' : '펼치기'}`);
         exp.onclick = e => { e.stopPropagation(); if (open) { expanded.delete(r); if (selected && selected.room === r) clearSel(); } else expanded.add(r); renderSide(); };
         wrap.append(row, exp);
         list.append(wrap);
@@ -4793,18 +4868,22 @@ await (async function presentation() {
     }
     const loadField = () => {
       const { node, original } = cadFields.get(select.value);
-      value.inputMode = node.dataset.numeric ? 'decimal' : 'text';
+      value.inputMode = 'text';
+      value.maxLength = 200;
       value.value = cadEdits[select.value] ?? original;
-      status.textContent = '';
+      status.textContent = ''; status.style.color = '';
       cadMark = select.value; markFocus();
     };
     const write = reset => {
       const field = cadFields.get(select.value);
       const entered = value.value.trim();
-      if (!reset && (!entered || field.node.dataset.numeric && !/^\d{1,9}(?:\.\d{1,2})?$/.test(entered.replaceAll(',', '')))) {
-        status.textContent = field.node.dataset.numeric ? '치수는 숫자로 입력해 주세요.' : '글자를 입력해 주세요.';
+      // Whatever the user types goes on the sheet as it is ("약 1,300", "1,300 mm"): the drawing only shows the value.
+      if (!reset && !entered) {
+        status.textContent = '글자를 입력해 주세요.';
+        status.style.color = '#d6293e';
         return;
       }
+      status.style.color = '';
       const key = select.value;
       const group = key.startsWith('P:가구 이름:') && cadNameGroups.get(key.split(':').at(-1));
       const keys = group ? [...group].map(nameField) : [key];
@@ -4869,10 +4948,10 @@ await (async function presentation() {
     if (showSelection) {
       const s = selected;
       el('pvPName').textContent = cadSelection ? cadSelection.number + '. ' + cadSelection.name : pieceLabel(s);
-      el('pvPSub').textContent = s ? [s.room.name, s.p.category].filter(Boolean).join(' · ') : '';
+      el('pvPSub').textContent = s ? [roomShown(s.room.name), s.p.category].filter(Boolean).join(' · ') : '';
       dl.replaceChildren();
       const row = (k, v, note, cls) => { const d = h('div', cls); d.append(txt('dt', '', k)); const dd = txt('dd', '', v); if (note) dd.append(txt('small', '', note)); d.append(dd); dl.append(d); };
-      if (s) row('공간', s.room.name, '', 'pv-wide');
+      if (s) row('공간', roomShown(s.room.name), '', 'pv-wide');
       if (s?.p.category) row('분류', s.p.category, '', 'pv-wide');
       if (cadSelection) row('수량', cadSelection.count + '개');
       row('크기', cadSelection ? cadSelection.size : sizeOf(s), '모델 기준 · 가로 × 깊이 × 높이');
@@ -4892,7 +4971,7 @@ await (async function presentation() {
     if (selected) { sep(); part(pieceLabel(selected), () => {}); }
     // stage caption (top left): what is shown now
     el('pvCapT').textContent = selected ? pieceLabel(selected) : active ? active.name : '전체 공간';
-    el('pvCapS').textContent = selected ? [selected.room.name, selected.p.category].filter(Boolean).join(' · ')
+    el('pvCapS').textContent = selected ? [roomShown(selected.room.name), selected.p.category].filter(Boolean).join(' · ')
       : active ? `집기 ${pieces.filter(q => q.room === active).length}개` : `${rooms.length}개 공간 · 집기 ${pieces.length}개`;
     el('pvAllBtn').style.display = rooms.length || (isPhone() && !DASH) ? '' : 'none';
     dashSync();
@@ -5022,7 +5101,7 @@ await (async function presentation() {
     svgSel.firstElementChild.setAttribute('d', parts.join('') + 'Z');
     svgSel.classList.add('show');
     const top = Math.min(...hull.map(p => p[1])), cx = hull.reduce((m, p) => m + p[0], 0) / n;
-    tag.textContent = `${selected.room.name} · ${pieceLabel(selected)} 선택됨`;
+    tag.textContent = `${roomShown(selected.room.name)} · ${pieceLabel(selected)} 선택됨`;
     const tw = tag.offsetWidth || 160, ty = Math.max(top - 14, 76 + (isPhone() ? 60 : 0) + 20);
     tag.style.transform = `translate(${Math.min(Math.max(cx, tw / 2 + 8), innerWidth - tw / 2 - 8)}px, ${ty}px) translate(-50%, -100%)`;
     tag.classList.add('show');
