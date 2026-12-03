@@ -432,6 +432,48 @@ MODEL_CACHE_VER = 'mc7'   # bump when the clean-up or unwrap rules change (mc6: 
 STRETCH_RATIO = float(os.environ.get('LM_STRETCH_RATIO', 0.2))   # "squeezed" = below this x median density
 STRETCH_MAX = float(os.environ.get('LM_STRETCH_MAX', 0.15))      # re-unwrap above this surface share
 MODEL_UV = 'UV2_Model'    # per-model UV2 kept on the scene mesh; 'SimpleBake' becomes the atlas UV
+# Non-uniform placements (a 500 mm box stretched to a 27 m x 0.25 m beam, a 1 m ceiling tile to 2.7 x 7.9 m)
+# keep the model's own / stored UV2 drawn for the unstretched model: one axis got 3-100x fewer texels than
+# the other, and the lightmap came out as smeared stripes (BDCGhiICQueJKZLCps-aew, 2026-12-03). The area
+# checks above cannot see it (each face keeps its share of the square). For such placements the UV2 is
+# checked for anisotropy in scale space and re-unwrapped when too much of the surface is stretched.
+ANISO_SCALE = float(os.environ.get('LM_ANISO_SCALE', 1.25))   # placement scale max/min that triggers the check
+ANISO_RATIO = float(os.environ.get('LM_ANISO_RATIO', 2.5))    # "stretched" = texel aspect above this
+ANISO_MAX = float(os.environ.get('LM_ANISO_MAX', 0.2))        # re-unwrap above this surface share
+
+
+def non_uniform(mw):
+    sc = [abs(v) for v in mw.to_scale()]
+    return max(sc) / max(min(sc), 1e-9) > ANISO_SCALE
+
+
+def uv_aniso_share(me, name):
+    """Surface share whose UV -> surface mapping stretches one direction more than ANISO_RATIO x the other."""
+    me.calc_loop_triangles(); nt = len(me.loop_triangles)
+    if not nt:
+        return 0.0
+    tl = np.empty(nt * 3, np.int64); me.loop_triangles.foreach_get('loops', tl)
+    lv = np.empty(len(me.loops), np.int64); me.loops.foreach_get('vertex_index', lv)
+    co = np.empty(len(me.vertices) * 3, np.float64); me.vertices.foreach_get('co', co)
+    uv = np.empty(len(me.loops) * 2, np.float64); me.uv_layers[name].data.foreach_get('uv', uv)
+    p = co.reshape(-1, 3)[lv[tl]].reshape(nt, 3, 3)
+    t = uv.reshape(-1, 2)[tl].reshape(nt, 3, 2)
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    d1, d2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+    area = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1)
+    ok = (np.abs(det) > 1e-12) & (area > 0)
+    if not ok.any():
+        return 0.0
+    det = np.where(ok, det, 1.0)[:, None]
+    ju = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) / det          # d(surface)/du
+    jv = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) / det          # d(surface)/dv
+    a, b, c = (ju * ju).sum(1), (ju * jv).sum(1), (jv * jv).sum(1)
+    h = np.sqrt(np.maximum(((a - c) * 0.5) ** 2 + b * b, 0))
+    l1, l2 = (a + c) * 0.5 + h, np.maximum((a + c) * 0.5 - h, 1e-30)
+    aniso = np.sqrt(l1 / l2)
+    w = np.where(ok, area, 0.0)
+    return float(w[aniso > ANISO_RATIO].sum() / max(float(w.sum()), 1e-30))
 
 
 def model_cache_key(me, mw):
@@ -452,6 +494,8 @@ def model_cache_key(me, mw):
     sc = mw.to_scale()
     h.update(('%s|%.4f|%.4f|%.4f|%s|%s|%g|%g|%g' % (MODEL_CACHE_VER, abs(sc.x), abs(sc.y), abs(sc.z), AUTO_CHART,
                                                     TILE, MIN_TEXELS_PER_FACE, STRETCH_RATIO, STRETCH_MAX)).encode())
+    if non_uniform(mw):
+        h.update(('|aniso1|%g|%g|%g' % (ANISO_SCALE, ANISO_RATIO, ANISO_MAX)).encode())
     return h.hexdigest()
 
 
@@ -474,7 +518,7 @@ def uv_stretch_share(me, name):
     return float(w[d < STRETCH_RATIO * med].sum() / max(float(w.sum()), 1e-12))
 
 
-def prepare_model(o, src, key):
+def prepare_model(o, src, key, aniso=False):
     """Weld, UV2 (copy of a clean UV1, else re-unwrap; also when stretched), clean-up.
     o.data is in scale space (local x |scale|). Saved to the cache, and the in-memory mesh is
     replaced by the saved one so the first placement is bit-identical to every later one."""
@@ -508,6 +552,15 @@ def prepare_model(o, src, key):
         check.update(check2)
         check['stretch_after'] = round(uv_stretch_share(o.data, UV), 3)
         how = 'reunwrap_stretch'
+    if aniso and not how.startswith('reunwrap'):
+        an = uv_aniso_share(o.data, UV)
+        check['aniso'] = round(an, 3)
+        if an > ANISO_MAX:
+            o.data.uv_layers.remove(o.data.uv_layers[UV])
+            fill, how, check2 = lightmap_uv(o, None, force=True)
+            check.update(check2)
+            check['aniso_after'] = round(uv_aniso_share(o.data, UV), 3)
+            how = 'reunwrap_aniso'
     t_re = time.perf_counter()
     check['uv2_method'] = {'own': 'COPY', 'stored': 'STORED'}.get(how, 'REUNWRAP')
     check['cleaned_faces'] = remove_duplicate_faces(o)
@@ -826,7 +879,7 @@ def unwrap():
                         bpy.data.meshes.remove(me)
                         prepared = (_uv_fill(o.data, UV), 'model_cache', {})
                     else:
-                        prepared = prepare_model(o, src, ckey)
+                        prepared = prepare_model(o, src, ckey, aniso=non_uniform(mw))
                     if ratio:
                         # simplify after the clean-up / UV2 (the cache keeps the full model); the collapse keeps
                         # UV2 on the kept vertices, so the lightmap layout stays valid

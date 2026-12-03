@@ -1,6 +1,26 @@
 """Remove bright bleed near furniture lightmap island borders."""
 import numpy as np
-from scipy.ndimage import distance_transform_cdt
+
+CORE_TEXELS = 16
+
+
+def deep_inside(inside, texels=CORE_TEXELS):
+    """Texels whose taxicab distance to the nearest outside texel is at least `texels`.
+
+    Blender's bundled Python has no scipy, so erode with a four-neighbour cross instead of
+    scipy.ndimage.distance_transform_cdt(metric='taxicab'). The array border counts as outside.
+    """
+    core = inside.copy()
+    for _ in range(texels - 1):
+        shrunk = core.copy()
+        shrunk[1:, :] &= core[:-1, :]
+        shrunk[:-1, :] &= core[1:, :]
+        shrunk[:, 1:] &= core[:, :-1]
+        shrunk[:, :-1] &= core[:, 1:]
+        shrunk[0, :] = shrunk[-1, :] = False
+        shrunk[:, 0] = shrunk[:, -1] = False
+        core = shrunk
+    return core
 
 
 def repair_bright_rims(rgb, ids):
@@ -12,7 +32,7 @@ def repair_bright_rims(rgb, ids):
                            & (center == ids[2:, 1:-1]) & (center == ids[1:-1, :-2])
                            & (center == ids[1:-1, 2:]))
     # A 16-texel interior starts past the Cycles bake margin and near-edge blur.
-    core = distance_transform_cdt(inside, metric='taxicab') >= 16
+    core = deep_inside(inside)
     if not core.any():
         return 0
     rim = (ids >= 0) & ~core

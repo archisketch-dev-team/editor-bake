@@ -147,6 +147,67 @@ def area_mm2(poly):
     return abs(sum(poly[i][0] * poly[i - 1][1] - poly[i - 1][0] * poly[i][1] for i in range(len(poly)))) / 2
 
 
+def corner_gaps(polys, snap=6.0, min_area=1000.0, max_area=40000.0):
+    """Triangles that no piece covers where wall pieces meet at a corner.
+
+    Each wall's top outline is mitred on its own, so three pieces meeting at a corner can leave a triangle
+    between them (a white triangle at wall corners and joints of the plan, dev YZxmDAU47F285EC91564B68: 13
+    of them, always 100 x 200 mm). Such a triangle has all three corners on piece corners (within `snap` mm), all
+    three sides on piece sides, and nothing of any piece inside it; it is returned so it can be filled.
+    """
+    pts = []
+
+    def vid(p):
+        for i, q in enumerate(pts):
+            if abs(p[0] - q[0]) <= snap and abs(p[1] - q[1]) <= snap:
+                return i
+        pts.append(p)
+        return len(pts) - 1
+
+    adj = {}
+    for poly in polys:
+        ids = [vid(p) for p in poly]
+        for i in range(len(ids)):
+            a, b = ids[i - 1], ids[i]
+            if a != b:
+                adj.setdefault(a, set()).add(b)
+                adj.setdefault(b, set()).add(a)
+    boxes = [(min(x for x, _ in q), min(y for _, y in q), max(x for x, _ in q), max(y for _, y in q)) for q in polys]
+
+    def covered(pt):
+        x, y = pt
+        for (x0, y0, x1, y1), q in zip(boxes, polys):
+            if not (x0 <= x <= x1 and y0 <= y <= y1):
+                continue
+            inside = False
+            for i in range(len(q)):
+                (ax, ay), (bx, by) = q[i - 1], q[i]
+                if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+                    inside = not inside
+            if inside:
+                return True
+        return False
+
+    out = []
+    for a in adj:
+        for b in adj[a]:
+            if b <= a:
+                continue
+            for c in adj[a] & adj[b]:
+                if c <= b:
+                    continue
+                A, B, C = pts[a], pts[b], pts[c]
+                area = abs((B[0] - A[0]) * (C[1] - A[1]) - (C[0] - A[0]) * (B[1] - A[1])) / 2
+                if not min_area <= area <= max_area:
+                    continue
+                probes = [((A[0] + B[0] + C[0]) / 3, (A[1] + B[1] + C[1]) / 3)]
+                for P, Q, R in ((A, B, C), (B, A, C), (C, A, B)):
+                    probes.append(((P[0] * 2 + Q[0] + R[0]) / 4, (P[1] * 2 + Q[1] + R[1]) / 4))
+                if not any(covered(q) for q in probes):
+                    out.append([A, B, C])
+    return out
+
+
 def floor_outline(o):
     """Outer boundary of a floor mesh in plan mm (largest boundary loop)."""
     bm = bmesh.new()
@@ -805,8 +866,18 @@ for sym in symbols:
 out.append('</g>')
 # walls: cut outlines filled black (even-odd keeps holes), loose cut lines stroked
 out.append(f'<g id="walls" fill="#1b1d22" fill-rule="evenodd" stroke="#1b1d22" stroke-width="{sw * 1.6:.1f}" stroke-linejoin="miter">')
+n_corner_gaps = 0
 if loops or walls:
-    out.append(f'<path fill-rule="nonzero" d="{" ".join(path(l) for l in walls + loops)}"/>')
+    # One winding for every piece: with nonzero filling, two overlapping pieces wound opposite ways cancel and the
+    # overlap at a wall corner or a column showed as a white triangle (BDCGhiICQueJKZLCps-aew: 35 of 150 reversed).
+    def same_winding(poly):
+        signed = sum(poly[i - 1][0] * poly[i][1] - poly[i][0] * poly[i - 1][1] for i in range(len(poly)))
+        return poly if signed >= 0 else poly[::-1]
+    solid = [same_winding(l) for l in walls + loops]
+    gaps = [same_winding(t) for t in corner_gaps(solid)]
+    solid += gaps
+    n_corner_gaps = len(gaps)
+    out.append(f'<path fill-rule="nonzero" d="{" ".join(path(l) for l in solid)}"/>')
 out += [f'<path fill="none" d="{path(l, False)}"/>' for l in open_lines if len(l) > 1]
 out.append('</g>')
 out.append(f'<g id="construction" fill="#d5d8de" fill-rule="evenodd" stroke="#1b1d22" stroke-width="{sw * 1.2:.1f}">')
@@ -1300,9 +1371,10 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
     caption(cx0 + unit * .5, cy0 + chh - unit * 3, f'ELEVATION {code}', '1/100', code)
     key_plan(cx0 + cw - KBOX_W, cy0 + chh - KBOX_H, axis, code)
     sheet_frame(sx_, sy_, f'E - {idx:02d}', title, name_attr, code, f'{idx + 1} / {n_sheets}')
+out.append(f'<!-- corner_gaps {n_corner_gaps} -->')
 out.append('</svg>')
 WEB.mkdir(parents=True, exist_ok=True)
 (WEB / 'plan.svg').write_text('\n'.join(out), encoding='utf-8')
 print('SCENE_PLAN', f'rooms {len(rooms)} walls {len(walls)} of {len(caps)}, columns {len(loops)}, '
       f'dimension segments {n_dims}, furniture {len(furn)} ({len(kinds)} kinds, {len(used)} blocks) openings {len(shapes) - len(furn)}, '
-      f'{W / 1000:.1f} x {H / 1000:.1f} m')
+      f'corner gaps filled {n_corner_gaps}, {W / 1000:.1f} x {H / 1000:.1f} m')
