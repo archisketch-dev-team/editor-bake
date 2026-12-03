@@ -151,32 +151,67 @@ for p in range(npc):
     thin_px[p] = e10 * side0[p]
     if thin_px[p] > 0:
         boost[p] = min(MAX_BOOST, max(1.0, MIN_ISLAND_PX / thin_px[p]))
-density = 1.0
-while True:
-    sides = np.clip(side0 * boost * density, MIN_SIDE, TILE - 2 * GAP).astype(int)
-    order = np.argsort(-sides, kind='stable')
+# Each piece's block is the box of its UV2 (side x UV2 extent), not the whole side x side square: a UV2
+# packed into the unit square leaves strips free (long parts: pipes, rails). Square blocks held the BDCG
+# atlas at 29 % texel fill, so its 24-tile cap scaled every island to 0.729 (2026-12-03).
+# The atlas stays UV2_Model x side / TILE + offset per piece (furn_inst instancing, guard below).
+blo = np.full((npc, 2), np.inf); bhi = np.full((npc, 2), -np.inf)
+for c in (0, 1):
+    u = un[:, c].astype(np.float64)
+    np.minimum.at(blo[:, c], lp, u); np.maximum.at(bhi[:, c], lp, u)
+del u
+empty = ~np.isfinite(blo[:, 0])
+blo[empty] = 0.0; bhi[empty] = 1.0                                     # piece ids without faces: as before
+ext = bhi - blo                                                        # UV2 extent per piece (0-1)
+mem('uv2 boxes')
+
+
+def pack(density):
+    """Shelf pack of the pieces' UV2 boxes at this density: tallest first, a box goes on the first shelf
+    that is tall enough and has room, else on a new shelf in the first tile with room."""
+    sides = np.clip(side0 * boost * density, MIN_SIDE,
+                    (TILE - 2 * GAP) / np.maximum(ext.max(1), 1e-6)).astype(int)
+    bw = np.maximum(1, np.ceil(ext[:, 0] * sides)).astype(int)
+    bh = np.maximum(1, np.ceil(ext[:, 1] * sides)).astype(int)
     shelves, place = [], {}
-    for i in order:
-        s_ = int(sides[i])
-        spot = next((sh for sh in shelves if sh[2] >= s_ and sh[3] + s_ + GAP <= TILE), None)
+    for i in np.lexsort((-bw, -bh)):
+        w_, h_ = int(bw[i]), int(bh[i])
+        spot = next((sh for sh in shelves if sh[2] >= h_ and sh[3] + w_ + GAP <= TILE), None)
         if spot is None:
             tops = {}
             for sh in shelves:
                 tops[sh[0]] = max(tops.get(sh[0], GAP), sh[1] + sh[2] + GAP)
-            t = next((t for t in sorted(tops) if tops[t] + s_ + GAP <= TILE), None)
+            t = next((t for t in sorted(tops) if tops[t] + h_ + GAP <= TILE), None)
             if t is None:
                 t = len(tops); tops[t] = GAP
-            spot = [t, tops[t], s_, GAP]; shelves.append(spot)
-        place[i] = (spot[0], spot[3], spot[1], s_)
-        spot[3] += s_ + GAP
-    ntile = 1 + max(p[0] for p in place.values())
-    if ntile <= MAX_TILES:
-        break
-    density *= 0.9
+            spot = [t, tops[t], h_, GAP]; shelves.append(spot)
+        place[i] = (spot[0], spot[3], spot[1], int(sides[i]))
+        spot[3] += w_ + GAP
+    return 1 + max(p[0] for p in place.values()), place, sides, bw, bh
+
+
+# Largest density (up to 1) whose pack fits MAX_TILES: 0.9 steps down as before, then a bisection between
+# the last step that fitted and the one that did not (the 0.9 steps alone left up to 10 % of the size unused).
+density = 1.0
+packed = pack(density)
+if packed[0] > MAX_TILES:
+    too_big = density
+    while packed[0] > MAX_TILES:
+        too_big = density
+        density *= 0.9
+        packed = pack(density)
+    for _ in range(6):
+        trial = pack((density + too_big) / 2)
+        if trial[0] <= MAX_TILES:
+            density, packed = (density + too_big) / 2, trial
+        else:
+            too_big = (density + too_big) / 2
+ntile, place, sides, bw, bh = packed
 pl = np.array([place[p] for p in range(npc)], np.float64)            # tile, x, y, side (px)
 # per piece: scale and offset; per loop only through the piece id (no per-loop float64 copies of them).
-# Same float order as before (u * side / TILE + tile + x / TILE), so the atlas is bit-identical.
-S_, T10, T1, X_, Y_ = pl[:, 3], pl[:, 0] % 10, pl[:, 0] // 10, pl[:, 1] / TILE, pl[:, 2] / TILE
+# The block's corner is the UV2 box corner (blo): the offset moves UV2 by -blo x side.
+S_, T10, T1 = pl[:, 3], pl[:, 0] % 10, pl[:, 0] // 10
+X_, Y_ = (pl[:, 1] - blo[:, 0] * S_) / TILE, (pl[:, 2] - blo[:, 1] * S_) / TILE
 sc, ox_, oy_ = S_ / TILE, T10 + X_, T1 + Y_
 new = np.empty(n_loops * 2, np.float32)
 for l0 in range(0, n_loops, CH * 3):
@@ -205,8 +240,9 @@ if uv2_changed or affine_err > 1e-3:
 mem('checked')
 bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
 mem('saved')
-used = float((sides.astype(float) ** 2).sum())
+used = float((bw.astype(float) * bh).sum())
 print('REPACK', json.dumps({'pieces': npc, 'islands': ni, 'tiles': int(ntile), 'tile_px': TILE, 'density_scale': round(density, 3),
+      'box_vs_square': round(used / max(float((sides.astype(float) ** 2).sum()), 1.0), 3),
       'boosted_pieces': int((boost > 1.01).sum()), 'boost_max': round(float(boost.max()), 2),
       'thin_px_p10_before': round(float(np.percentile(thin_px, 10)), 2),
       'block_fill_of_tiles': round(used / (ntile * TILE * TILE), 3), 'sec': round(time.perf_counter() - t0, 1),
