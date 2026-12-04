@@ -59,6 +59,31 @@ def _cpus():
 THREADS = max(1, int(os.environ.get('ISM_THREADS', '0')) or min(_cpus(), 8))
 
 
+def _free_gb():
+    """Memory this process may still take (GB): the tightest cgroup limit up its tree (memory.max) minus what that
+    cgroup holds now (the pod's 28 GiB in production), else MemAvailable."""
+    best = None
+    try:
+        parts = [p for p in open('/proc/self/cgroup').read().strip().split('::', 1)[1].split('/') if p]
+        for i in range(len(parts), -1, -1):
+            d = os.path.join('/sys/fs/cgroup', *parts[:i])
+            try:
+                lim = open(os.path.join(d, 'memory.max')).read().strip()
+                if lim != 'max':
+                    free = int(lim) - int(open(os.path.join(d, 'memory.current')).read())
+                    best = free if best is None else min(best, free)
+            except (OSError, ValueError):
+                continue
+    except (OSError, IndexError):
+        pass
+    if best is not None:
+        return best / 1e9
+    try:
+        return int(next(l for l in open('/proc/meminfo') if l.startswith('MemAvailable')).split()[1]) / 1e6
+    except (OSError, StopIteration, ValueError):
+        return 4.0
+
+
 def mem(tag):
     """resident / peak memory (GB) at a step: where a heavy floorplan peaks"""
     try:
@@ -334,8 +359,17 @@ if ID is None:
         ID, t_bake = bake_ids()
     else:
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(THREADS) as ex:
+        # sheets rasterised at once: each holds 12 B per texel (winner + id), up to 0.5 GB of chunk arrays and about
+        # 250 B per triangle; only as many as fit the free memory less 3 GB (the pod limit is 28 GiB, BDCG 24 sheets)
+        tris = {t: int(np.maximum(lt[ftile == t] - 2, 0).sum()) for t in tiles}
+        per_sheet = max(SIZES[t][0] * SIZES[t][1] * 12 + 5e8 + tris[t] * 250 for t in tiles) / 1e9
+        free = _free_gb()
+        raster_threads = max(1, min(THREADS, len(tiles), int((free - 3.0) // per_sheet)))
+        print('ISM_THREADS raster', raster_threads, 'of', THREADS, f'free {free:.1f} GB, {per_sheet:.2f} GB per sheet',
+              flush=True)
+        with ThreadPoolExecutor(raster_threads) as ex:
             ID = dict(zip(tiles, ex.map(lambda t: raster_ids(t, *SIZES[t]), tiles)))
+        mem('raster_ids')
 if cfile and cache_needs_write:
     os.makedirs(CACHE, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=CACHE, suffix='.npz', delete=False) as tmp:
