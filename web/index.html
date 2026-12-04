@@ -208,6 +208,9 @@ controls.dampingFactor = 0.08;
 window.__dbg.controls = controls;
 controls.addEventListener('change', requestRender);
 controls.update();
+// OrbitControls stops the browser menu only while enabled; during a camera flight it is off and a right-drag
+// ended in the menu
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
 // Check hook: __view([x,y,z], [tx,ty,tz]) moves the camera (Blender scene units / 10 = metres).
 window.__view = (p, t) => { camera.position.fromArray(p); controls.target.fromArray(t); controls.update(); if (window.__capture) window.__capture(); };
 window.__scene = scene; window.__camera = camera;
@@ -2210,6 +2213,7 @@ await (async function presentation() {
   .pv-tag.show { opacity:1; }
   .pv-labels { position:absolute; inset:0; pointer-events:none; z-index:4; opacity:0; transition:opacity .4s; }
   .pv-labels.show { opacity:1; }
+  .pv-labels:not(.show) .pv-label { pointer-events:none; }
   .pv-label { position:absolute; left:0; top:0; padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.92);
               box-shadow:0 2px 8px rgba(20,22,30,.12); font-size:12px; line-height:16px; font-weight:600; white-space:nowrap; }
   /* bottom centre: view switch */
@@ -2233,6 +2237,9 @@ await (async function presentation() {
   .pv-empty b { display:block; font-size:16px; line-height:24px; color:var(--ink); margin-bottom:6px; }
   .pv-empty span { display:block; font-size:14px; line-height:21px; color:var(--sub); }
   .pv-cad.show { opacity:1; pointer-events:auto; }
+  /* hidden drawing: its hit shapes (pointer-events:all) caught presses over the 3D view — no orbit, the browser's
+     context menu, and a click picked the numbered piece under them instead of the one in the picture */
+  .pv-cad:not(.show) * { pointer-events:none !important; }
   .pv-cad:active { cursor:grabbing; }
   #pvCadSheet { position:absolute;left:0;top:0;transform-origin:0 0;width:max-content; }
   #pvCadHits { position:absolute;inset:0;width:100%;height:100%;pointer-events:none; }
@@ -3330,8 +3337,9 @@ await (async function presentation() {
       if (tour.stops.length) nextStop(); else run();
     }
   }
-  // the user takes over: stop the automatic motion (the button turns it back on)
-  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; flyEnding = false; controls.enabled = true; });
+  // the user takes over: stop the automatic motion (the button turns it back on). Capture runs before OrbitControls'
+  // own listener on the canvas, so a press during a flight already drags (it used to be dropped).
+  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; flyEnding = false; controls.enabled = true; }, true);
   renderer.domElement.addEventListener('wheel', () => { if (touring) setTour(false); }, { passive: true });
   tourBtns.forEach(b => { b.onclick = () => { setTour(!touring); closeDrawer(); }; });
 
