@@ -426,7 +426,8 @@ if MODEL_CACHE and MODEL_CACHE_DIR is None:
 # mc4: UV2 no longer taken from the name-keyed .npy cache on a model-cache miss (mc3 entries
 # could hold such a UV2), so every mc3 entry is a miss.
 # mc8: corner normals kept through the weld (mc7 entries hold the turned normals)
-MODEL_CACHE_VER = 'mc8'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too, mc7: own UV re-packed)
+# mc9: corner normals kept through the scale-space transform (non-uniform scale)
+MODEL_CACHE_VER = 'mc9'   # bump when the clean-up or unwrap rules change (mc6: hidden faces unwrapped too, mc7: own UV re-packed)
 # UV2 checks at the model stage (moved from lm_repack.py): a reused UV that squeezes part of
 # the surface far below the model's own texel density (wardrobe doors: 1.2 m2 triangles on a
 # few texels) is re-unwrapped once here; the scene atlas never edits UV2 again.
@@ -660,9 +661,7 @@ def save_model_cache(key, piece, mw=None, meta=None):
     MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     m = piece.data.copy()
     if mw is not None:
-        m.transform(mw.inverted())
-        if mw.determinant() < 0:
-            m.flip_normals()
+        transform_mesh(m, mw.inverted())
     mi = np.empty(len(m.polygons), np.int32); m.polygons.foreach_get('material_index', mi)
     ma = m.attributes.get('mc_mat') or m.attributes.new('mc_mat', 'INT', 'FACE')
     ma.data.foreach_set('value', mi)
@@ -712,6 +711,33 @@ def restore_corner_normals(me):
     me.attributes.remove(a)
     if len(me.loops):
         me.normals_split_custom_set(cn.reshape(-1, 3))
+
+
+def transform_mesh(me, M):
+    """me.transform(M) and, for a mirror, flip_normals(), with every corner keeping its shading normal (object mode).
+    Custom normals are stored relative to each corner's fan, and a mirror turns the handedness of that frame, so the same
+    stored values point elsewhere afterwards: BDCG computer desk (placed mirrored, x scale -0.015), 0.5 % -> 87 % of its
+    top shaded > 25 degrees off (wedges in its reflection, 2026-12-04). The corner normals ride through as vectors and
+    go through the normal matrix (inverse transpose), which also covers non-uniform scale. A rotation with a uniform
+    positive scale keeps every fan's frame, so it needs no carrying."""
+    m3 = np.array(M.to_3x3(), np.float64)
+    g = m3.T @ m3
+    s2 = float(np.trace(g)) / 3
+    plain = M.determinant() > 0 and np.allclose(g, s2 * np.eye(3), rtol=0, atol=1e-6 * s2)
+    if not plain:
+        keep_corner_normals(me)
+    me.transform(M)
+    if M.determinant() < 0:
+        me.flip_normals()   # a mirror reverses the winding; corner attributes move with their corners
+    if plain:
+        return
+    a = me.attributes[CORNER_NORMAL_ATTR]
+    cn = np.empty(len(me.loops) * 3, np.float32)
+    a.data.foreach_get('vector', cn)
+    cn = cn.reshape(-1, 3) @ np.linalg.inv(m3).astype(np.float32)     # rows: n @ inv(M) = (inv(M)^T n)^T
+    cn /= np.maximum(np.linalg.norm(cn, axis=1, keepdims=True), 1e-12)
+    a.data.foreach_set('vector', cn.ravel())
+    restore_corner_normals(me)
 
 
 def _model_side(me):
@@ -902,7 +928,7 @@ def unwrap():
                     scene.collection.objects.link(o)
                     prepared = (_uv_fill(o.data, UV), 'model_cache', {'face_budget': round(ratio, 3)})
                 else:
-                    me.transform(S)
+                    transform_mesh(me, S)
                     cached = load_model_cache(ckey, me)
                     o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
                     scene.collection.objects.link(o)
@@ -918,14 +944,10 @@ def unwrap():
                         prepared = (_uv_fill(o.data, UV), prepared[1], {**prepared[2], 'face_budget': round(ratio, 3)})
                         light_memo[(ckey, ratio)] = o.data.copy()
                 me = o.data
-                me.transform(place)
-                if place.determinant() < 0:
-                    me.flip_normals()  # a mirrored placement reverses the winding
+                transform_mesh(me, place)   # a mirrored placement also reverses the winding
                 before = len(me.polygons)
             else:
-                me.transform(mw)
-                if mw.determinant() < 0:
-                    me.flip_normals()  # a mirrored transform reverses the winding
+                transform_mesh(me, mw)   # a mirrored transform also reverses the winding
                 o = bpy.data.objects.new(name[:50] + '_lm', me)
                 scene.collection.objects.link(o)
                 before = len(me.polygons)

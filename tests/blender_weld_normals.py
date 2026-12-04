@@ -6,6 +6,9 @@
    keep_corner_normals / restore_corner_normals must give back the evaluated normals.
 2. orient_open_side: a face turned to its open side shades that side, i.e. its kept corner normals turn with it,
    and a face that keeps its winding keeps its normals.
+3. transform_mesh: a mirrored placement (BDCG computer desk, x scale -0.015) and a non-uniform scale must give each
+   corner the normal-matrix image of its normal; plain Mesh.transform() + flip_normals() turned the mirrored desk's top
+   (wedges in its reflection).
 
 Run: blender -b --factory-startup --python-exit-code 1 --python tests/blender_weld_normals.py
 """
@@ -16,10 +19,11 @@ from pathlib import Path
 import bmesh
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 PIPE = Path(__file__).resolve().parents[1] / 'pipeline'
 tree = ast.parse((PIPE / 'furn_lm.py').read_text())
-NAMES = {'keep_corner_normals', 'restore_corner_normals', 'orient_open_side'}
+NAMES = {'keep_corner_normals', 'restore_corner_normals', 'orient_open_side', 'transform_mesh'}
 CONSTS = {'CORNER_NORMAL_ATTR', 'BURIED_REACH'}
 keep = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in NAMES)
         or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in CONSTS for t in n.targets))]
@@ -28,6 +32,7 @@ ns = {'np': np, 'bpy': bpy, 'bmesh': bmesh, 'os': __import__('os')}
 exec(compile(ast.Module(body=keep, type_ignores=[]), 'furn_lm', 'exec'), ns)
 keep_corner_normals, restore_corner_normals = ns['keep_corner_normals'], ns['restore_corner_normals']
 orient_open_side, ATTR = ns['orient_open_side'], ns['CORNER_NORMAL_ATTR']
+transform_mesh = ns['transform_mesh']
 
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o, do_unlink=True)
@@ -128,4 +133,70 @@ err_b = degrees(cn[4:], np.tile(tilt_b, (4, 1))).max()
 print('ORIENT flipped', flipped, 'turned face error', round(float(err_a), 3), 'kept face error', round(float(err_b), 3))
 assert err_a < 0.5 and err_b < 0.5, (err_a, err_b)
 assert ATTR not in me.attributes
+
+
+# 3. transform_mesh
+def tilted():
+    """Welded sphere whose corners shade up to ~40 degrees off their face, each its own way (the BDCG desk: its
+    corners sit 15-27 degrees off their faces; plain mirror + flip turned 22 % of them > 25 degrees)."""
+    me = bpy.data.meshes.new('tilted')
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1)
+    bm.to_mesh(me)
+    bm.free()
+    fn = np.empty(len(me.polygons) * 3, np.float32)
+    me.polygons.foreach_get('normal', fn)
+    lt = np.empty(len(me.polygons), np.int32)
+    me.polygons.foreach_get('loop_total', lt)
+    n = np.repeat(fn.reshape(-1, 3), lt, axis=0) + np.random.default_rng(1).normal(0, .35, (len(me.loops), 3))
+    me.normals_split_custom_set((n / np.linalg.norm(n, axis=1, keepdims=True)).astype(np.float32))
+    o = bpy.data.objects.new('tilted', me)
+    scene.collection.objects.link(o)
+    return o
+
+
+def placed_error(M, helper):
+    """Largest angle between each corner's normal after placing the product with M and normalize(inv(M)^T n)."""
+    o = tilted()
+    me = o.data
+    p0, n0 = corners(me)
+    m3 = np.array(M.to_3x3(), np.float64)
+    want_p = p0 @ m3.T + np.array(M.translation)
+    want_n = n0 @ np.linalg.inv(m3)
+    if helper:
+        transform_mesh(me, M)
+    else:
+        me.transform(M)
+        if M.determinant() < 0:
+            me.flip_normals()
+    p1, n1 = corners(me)
+    ls = np.empty(len(me.polygons), np.int32)
+    lt = np.empty(len(me.polygons), np.int32)
+    me.polygons.foreach_get('loop_start', ls)
+    me.polygons.foreach_get('loop_total', lt)
+    match = np.empty(len(p1), np.int64)
+    for a, t in zip(ls, lt):       # flip_normals reorders a face's corners: match them by position
+        d = np.linalg.norm(p1[a:a + t, None] - want_p[None, a:a + t], axis=2)
+        match[a:a + t] = a + d.argmin(1)
+        assert d.min(1).max() < 1e-4, 'corner positions do not match the placed product'
+    fn = np.empty(len(me.polygons) * 3, np.float32)
+    me.polygons.foreach_get('normal', fn)
+    outward = (np.repeat(fn.reshape(-1, 3), lt, axis=0) * want_n[match]).sum(1)
+    assert (outward > 0).mean() > .95, 'the placed faces do not face outwards'
+    assert ATTR not in me.attributes
+    bpy.data.objects.remove(o, do_unlink=True)
+    return float(degrees(n1, want_n[match]).max())
+
+
+cases = {
+    'mirror': Matrix.LocRotScale((3, 1, 0), Matrix.Rotation(.7, 3, 'Z'), (-1.5, 1.5, 1.5)),
+    'stretch': Matrix.LocRotScale((0, 0, 0), Matrix.Rotation(.3, 3, 'X'), (1, 1, 3)),
+}
+for name, M in cases.items():
+    plain, kept = placed_error(M, False), placed_error(M, True)
+    print('PLACE', name, 'plain', round(plain, 2), 'kept', round(kept, 3))
+    assert kept < 0.5, f'{name}: transform_mesh moved the normals {kept:.3f} deg'
+assert placed_error(cases['mirror'], False) > 20, 'plain mirrored transform no longer turns normals: test checks nothing'
+turn = Matrix.LocRotScale((1, 2, 3), Matrix.Rotation(1.1, 3, 'Y'), (2, 2, 2))
+assert placed_error(turn, True) < 0.5 and placed_error(turn, False) < 0.5
 print('OK blender_weld_normals')
