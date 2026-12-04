@@ -81,16 +81,19 @@
   <label>하이라이트 롤오프 <input type="range" id="lmRoll" min="0" max="1" step="0.05" value="0"><span id="lmRollVal">0.00</span></label>
   <div id="lmStats" style="color:#9aa0a6;font-size:11px"></div>
   </div>
+  <!-- light map saturation: 0 = grey light (no colour cast), 1 = as baked. Warm lamp light turned the green BDCG sofa and
+       dark chair parts yellow-brown (sofa shadow hue 111 -> 93 deg at 1, 109 at 0). Every light mode uses it. -->
+  <label>라이트맵 채도 <input type="range" id="lightSat" min="0" max="2" step="0.05" value="1"><span id="satVal">1.00</span></label>
   <div id="legacyNote" style="color:#f6ae2d;font-size:11px;display:none">add·multiply 등 기존 방식은 PNG의 AgX 위에 뷰 변환 AgX가 한 번 더 걸립니다 (비교용)</div>
   <label>light 합성 세기 <input type="range" id="ovFactor" min="0" max="5" step="0.01"><span id="ovVal"></span></label>
   <label>밝은 빛 강조 <input type="range" id="lightHi" min="0" max="5" step="0.05" value="0"><span id="lightHiVal">0.00</span></label>
-  <label>light 색 강도 <input type="range" id="lightSat" min="0" max="4" step="0.05" value="1"><span id="satVal">1.00</span></label>
   <label>edge 하이라이트 <input type="range" id="edgeGain" min="0" max="1" step="0.01" value="1"><span id="edgeVal">1.00</span></label>
   <label>스펙큘러 세기 <input type="range" id="specGain" min="0" max="4" step="0.05" value="1.5"><span id="specVal">1.50</span></label>
   <label>반사 소스 <select id="envSrc"><option value="2" selected>방별 프로브 (벽 가림 반영)</option><option value="1">방 캡처 (현재 위치)</option><option value="0">방 반사 끄기</option></select></label>
   <label><input type="checkbox" id="useNormalSpec" checked> normal map을 반사에 적용</label>
   <label>바닥·벽 기본 반사 <input type="range" id="baseRefl" min="0" max="3" step="0.05" value="1"><span id="baseReflVal">1.00</span></label>
-  <label>바닥·벽 거칠기 <input type="range" id="spaceRough" min="0.02" max="1" step="0.01" value="0.55"><span id="spaceRoughVal">0.55</span></label>
+  <label>바닥·벽 거칠기 (재질값 없을 때) <input type="range" id="spaceRough" min="0.02" max="1" step="0.01" value="0.55"><span id="spaceRoughVal">0.55</span></label>
+  <label>바닥·벽 재질 거칠기 배율 <input type="range" id="spaceRoughGain" min="0" max="2" step="0.01" value="1"><span id="spaceRoughGainVal">1.00</span></label>
   <label>가구 거칠기 배율 <input type="range" id="roughGain" min="0" max="2" step="0.01" value="1"><span id="roughGainVal">1.00</span></label>
   <label>normal 세기 (가구 포함) <input type="range" id="normalStr" min="0" max="5" step="0.05" value="0.8"><span id="normalStrVal">0.80</span></label>
   <label><input type="checkbox" id="useTrans" checked> transmission (커튼·등갓)</label>
@@ -321,7 +324,7 @@ const shared = {
   uLightHi: { value: 0 }, uBumpStr: { value: 0.8 }, uUseBump: { value: 0 }, uRoughGain: { value: 1 }, uNormalStr: { value: 0.8 }, uTransGain: { value: 1 }, uUseTrans: { value: 1 }, uSpecGain: { value: 1.5 }, uAOStr: { value: 3 }, uAOMix: { value: 0.35 }, uUseAO: { value: 1 },
   uCurve: { value: curveTex },
   uEnvCube: { value: cubeRTs[1].texture }, uEnvRoom: { value: 0 }, uNormalSpec: { value: 1 },
-  uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 },
+  uBaseRefl: { value: 1.0 }, uSpaceRough: { value: 0.55 }, uSpaceRoughGain: { value: 1 },
   // one-sheet shade map (bake values fixed, shade_params.json) instead of light/shadow/AO
   uUseShade: { value: manifest.shade ? 1 : 0 }, uShadeScale: { value: (manifest.shade_params || {}).scale || 2.5 },
   // room reflection probe (box projected): set per mesh in onBeforeRender
@@ -574,6 +577,10 @@ const mergeCore = /* glsl */`
   }`;
 const fragment = mergeCore + /* glsl */`
   uniform float uColorOnUv1;
+  // space finish roughness from the manifest (rough / metal / rome, G rough B metal); uRough < 0: none (older bakes,
+  // furniture low) -> the global 바닥·벽 거칠기 slider
+  uniform sampler2D uRome; uniform mat3 uRomeMap; uniform float uRough; uniform float uMetal; uniform float uHasRome;
+  uniform float uSpaceRoughGain;
   void main() {
     #include <logdepthbuf_fragment>
     vec3 emission = texture2D(uEmit, vUv1).rgb + texture2D(uLamp, vUv1).rgb;
@@ -584,9 +591,15 @@ const fragment = mergeCore + /* glsl */`
     vec2 t = uColorOnUv1 > 0.5 ? vUv1 : (uMap * vec3(vUv0, 1.0)).xy;   // furniture low: baked sheet on UV2
     vec3 base = bumpMix(texture2D(uColor, t).rgb * uColorFactor, t);
     vec3 c = uBaseOnly > 0.5 ? base : merge(base, t, 1.0);
-    // space (floor / wall / ceiling) has no roughness in the export: a dielectric with
-    // uSpaceRough gives every surface a faint sheen of the room (기본 반사 slider)
-    if (uBaseOnly < 0.5) c += envSpec(base, uSpaceRough, 0.0, t, true, false) * uBaseRefl * shadeAt(vUv1);
+    // space (floor / wall / ceiling): the finish's roughness (x 거칠기 배율) when the bake exported it, else
+    // uSpaceRough; every surface gets a faint sheen of the room (기본 반사 slider)
+    float sRough = uSpaceRough, sMetal = 0.0;
+    if (uRough >= 0.0) {
+      vec3 rm = texture2D(uRome, (uRomeMap * vec3(vUv0, 1.0)).xy).rgb;
+      sRough = (uHasRome > 0.5 ? rm.g : uRough) * uSpaceRoughGain;
+      sMetal = uHasRome > 0.5 ? rm.b : uMetal;
+    }
+    if (uBaseOnly < 0.5) c += envSpec(base, sRough, sMetal, t, true, false) * uBaseRefl * shadeAt(vUv1);
     c += emission * uEmitGain;
     gl_FragColor = vec4(c, 1.0);
     #include <colorspace_fragment>
@@ -738,6 +751,9 @@ function lowMaterial(info) {
       // Furniture low entries carry color_repeat=false: their colour is the baked
       // sheet on UV2. (Keying this on info.high broke once low entries lost 'high'.)
       uColorOnUv1: { value: info.color_repeat === false ? 1 : 0 },
+      uRough: { value: typeof info.rough === 'number' ? info.rough : -1 }, uMetal: { value: info.metal || 0 },
+      uRome: { value: info.rome ? tex(info.rome, false, true) : white }, uHasRome: { value: info.rome ? 1 : 0 },
+      uRomeMap: { value: mapMatrix(info.rome_mapping || info.mapping) },
     },
   }));
 }
@@ -1391,6 +1407,7 @@ slider('shadowStr', 'shStrVal', 'uShadowStr', 2);
 slider('specGain', 'specVal', 'uSpecGain', 2);
 slider('baseRefl', 'baseReflVal', 'uBaseRefl', 2);
 slider('spaceRough', 'spaceRoughVal', 'uSpaceRough', 2);
+slider('spaceRoughGain', 'spaceRoughGainVal', 'uSpaceRoughGain', 2);
 slider('lightHi', 'lightHiVal', 'uLightHi', 2);
 slider('bumpStr', 'bumpStrVal', 'uBumpStr', 2);
 $('useBump').onchange = e => { shared.uUseBump.value = e.target.checked ? 1 : 0; };
