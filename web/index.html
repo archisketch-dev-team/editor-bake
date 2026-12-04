@@ -2248,6 +2248,33 @@ await (async function presentation() {
   #pvCadHits .logo-hint { fill:#7b86a0;pointer-events:none; }
   #pvCadHits .logo-slot.has + .logo-hint { display:none; }
   #pvCadHits .cad-dim { pointer-events:none; }
+  /* sheet layout editing: a dashed box per schedule / drawing name / key plan, corner and edge handles */
+  #pvCadHits .lay-box { pointer-events:all; cursor:move; fill:rgba(48,48,220,.035); stroke:#3030dc; stroke-width:1.5px; stroke-dasharray:6 4; vector-effect:non-scaling-stroke; }
+  #pvCadHits .lay.sel .lay-box { fill:rgba(48,48,220,.08); stroke-dasharray:none; stroke-width:2px; }
+  #pvCadHits .lay.off .lay-box { fill:rgba(118,124,142,.16); stroke:#8a90a2; }
+  #pvCadHits .lay-h { pointer-events:all; fill:#fff; stroke:#3030dc; stroke-width:1.5px; vector-effect:non-scaling-stroke; }
+  #pvCadHits .lay-h[data-op="nw"], #pvCadHits .lay-h[data-op="se"] { cursor:nwse-resize; }
+  #pvCadHits .lay-h[data-op="ne"], #pvCadHits .lay-h[data-op="sw"] { cursor:nesw-resize; }
+  #pvCadHits .lay-h[data-op="n"], #pvCadHits .lay-h[data-op="s"] { cursor:ns-resize; }
+  #pvCadHits .lay-h[data-op="e"], #pvCadHits .lay-h[data-op="w"] { cursor:ew-resize; }
+  #pvCadHits .lay.dragging .lay-h { display:none; }
+  #pvCadHits .lay-label { fill:#3030dc; font-weight:700; pointer-events:none; paint-order:stroke; stroke:#fff; stroke-linejoin:round; }
+  #pvCadHits .lay.off .lay-label { fill:#6b7080; }
+  .pv.pv-cad-layout #pvCadHits .ed, .pv.pv-cad-layout #pvCadHits .logo-slot, .pv.pv-cad-layout #pvCadHits [data-number] { pointer-events:none; }
+  .pv-cad-layoutbar { position:absolute; left:50%; top:var(--cad-toolbar-top, 64px); transform:translateX(-50%); z-index:7; display:flex; flex-wrap:wrap; justify-content:center;
+    align-items:center; gap:6px; padding:6px 8px; width:max-content; max-width:calc(100% - 24px); }
+  .pv-cad-layoutbar[hidden] { display:none; }
+  .pv-cad-layoutbar b { font-size:12px; color:#2b2d38; padding:0 4px; white-space:nowrap; }
+  .pv-cad-layoutbar small { font-size:11px; color:#6b6d78; padding-right:4px; }
+  #pvCadLayout[aria-pressed="true"] { background:#f0edff; border-color:#cfc6ff; color:#3d2bbd; }
+  @media (max-width:760px) {
+    /* one row across the screen under the CAD toolbar (left:50% alone left it half the width, wrapped in 3 rows) */
+    .pv-cad-layoutbar { left:12px; right:12px; width:auto; max-width:none; transform:none; flex-wrap:nowrap; justify-content:flex-start;
+      top:calc(var(--cad-toolbar-top, 112px) + 62px); gap:4px; padding:5px 6px; }
+    .pv-cad-layoutbar small { display:none; }
+    .pv-cad-layoutbar b { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+    .pv-cad-layoutbar .pv-btn { height:32px; padding:0 9px; font-size:12px; white-space:nowrap; flex:none; }
+  }
   #pvCadInfoBody [hidden] { display:none !important; }
   #pvCadInfoBody .pv-logo-prev { display:block;max-width:100%;max-height:56px;margin:6px 0;border:1px dashed var(--line);padding:4px;background:#fff; }
   .pv-info-cad .pv-note { display:none; }
@@ -3098,8 +3125,15 @@ await (async function presentation() {
       <select id="pvCadView" aria-label="도면 방향" hidden></select>
       <button class="pv-btn" id="pvCadFit">${I.fit}전체</button>
       <button class="pv-btn" id="pvCadRotate">회전 후 화면 맞춤</button>
+      <button class="pv-btn" id="pvCadLayout" aria-pressed="false" hidden>배치 편집</button>
       <button class="pv-btn" id="pvCadDetails" aria-expanded="false" aria-controls="pvInfo" hidden>가구 목록</button>
       <a class="pv-btn primary" id="pvCadDl" download="도면.svg">${I.down}SVG 저장</a></div>
+    <div class="pv-card pv-cad-layoutbar" id="pvCadLayoutBar" hidden>
+      <b id="pvLayName">표·이름표 배치</b><small id="pvLayHint">상자를 끌어 옮기고, 모서리로 크기를 바꿔요</small>
+      <button class="pv-btn" id="pvLayHide" disabled>숨기기</button>
+      <button class="pv-btn" id="pvLayReset" disabled>원래대로</button>
+      <button class="pv-btn" id="pvLayResetAll">모두 원래대로</button>
+      <button class="pv-btn primary" id="pvLayDone">완료</button></div>
     <button class="pv-btn pv-layer" id="pvLayerBtn" aria-pressed="true">${I.layers}레이어</button>
     <div class="pv-dcard" id="pvDCard"><span class="pv-dci">${ds('plan')}</span><span class="pv-dcc"><b id="pvDName">Untitled</b><span class="s" id="pvDSub">도면</span></span></div>
     <div class="pv-stools pv-dbar" id="pvDBar"></div>
@@ -3655,6 +3689,9 @@ await (async function presentation() {
   // dimensions; 1 unit = 1 mm, x = viewer X, y = viewer Z). Drag pans, wheel / pinch zooms, room chips zoom in.
   // a wide plan on a tall phone screen (or the other way) is turned 90° so it fills the screen
   const cad = { on: false, s: 1, x: 0, y: 0, rot: 0, vb: null, mmPerMeter: 1000, room: null, fitted: false };
+  // sheet layout editing (schedules, drawing names, key plans): see initLayout()
+  let cadLayout = {}, cadLayoutOn = false, cadLayoutSel = null, layoutLayer = null, layoutDrawnAt = 0;
+  const layoutGroups = new Map();
   const cadBox = el('pvCad'), cadImg = el('pvCadImg');
   const sheet = el('pvCadSheet'), hits = el('pvCadHits');
   const planLabel = '가구 배치 평면도';
@@ -3789,7 +3826,7 @@ await (async function presentation() {
       slot.append(image);
     }
     if (cadImageUrl) URL.revokeObjectURL(cadImageUrl);
-    cadImageUrl = Object.keys(cadEdits).length || cadLogo ? URL.createObjectURL(new Blob(
+    cadImageUrl = Object.keys(cadEdits).length || cadLogo || Object.keys(cadLayout).length ? URL.createObjectURL(new Blob(
       [new XMLSerializer().serializeToString(cadDocument)], { type:'image/svg+xml' })) : null;
     cadImg.src = el('pvCadDl').href = el('pvCadMobileDl').href = cadImageUrl || cadFile;
     buildTextHits();
@@ -3837,6 +3874,238 @@ await (async function presentation() {
       logoRects.append(rect, hint);
     }
   }
+  // ---- coordinates through the sheet's own groups. scene_plan.py places schedule rows and scaled elevations with
+  // translate / scale transforms; whatever reads a position from the document maps it to sheet coordinates first.
+  const mulM = (a, b) => [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+                          a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]];
+  function parseTransform(text) {
+    let m = [1, 0, 0, 1, 0, 0];
+    for (const [, fn, args] of (text || '').matchAll(/(\w+)\(([^)]*)\)/g)) {
+      const v = args.trim().split(/[\s,]+/).map(Number);
+      if (fn === 'translate') m = mulM(m, [1, 0, 0, 1, v[0] || 0, v[1] || 0]);
+      else if (fn === 'scale') m = mulM(m, [v[0], 0, 0, v[1] ?? v[0], 0, 0]);
+      else if (fn === 'matrix' && v.length === 6) m = mulM(m, v);
+    }
+    return m;
+  }
+  function docMatrix(node) {            // the node's own coordinates → sheet coordinates (the groups around it)
+    let m = [1, 0, 0, 1, 0, 0];
+    for (let n = node.parentNode; n?.nodeType === 1 && n.localName !== 'svg'; n = n.parentNode)
+      if (n.hasAttribute('transform')) m = mulM(parseTransform(n.getAttribute('transform')), m);
+    return m;
+  }
+  const applyM = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  function docRect(rect) {              // an axis-aligned <rect> on the sheet: [x, y, w, h]
+    const m = docMatrix(rect), n = ['x', 'y', 'width', 'height'].map(k => Number(rect.getAttribute(k)) || 0);
+    const [x, y] = applyM(m, n[0], n[1]);
+    return [x, y, n[2] * m[0], n[3] * m[3]];
+  }
+  function clientToSheet(px, py) {      // a screen point → sheet coordinates (as cadPlanPose)
+    const r = cadBox.getBoundingClientRect(), k = cad.s * cadImg.naturalWidth / cad.vb[2];
+    const x = (px - r.left - cad.x) / k, y = (py - r.top - cad.y) / k;
+    const a = THREE.MathUtils.degToRad(cad.rot), c = Math.cos(a), sn = Math.sin(a);
+    return [cad.vb[0] + c * x + sn * y, cad.vb[1] - sn * x + c * y];
+  }
+
+  // ---- sheet layout: schedules (data-layout="table"), drawing names and key plans (data-layout="scale") can be moved,
+  // resized and hidden. A table is laid out again in its box: the column count that makes its text largest, cells
+  // stretched to the width, text scaled with the box. A name or key plan is scaled into its box. Kept per bake in
+  // localStorage beside the text edits; the saved SVG / PDF / image take it along (they are made from cadDocument).
+  const cadLayoutKey = cadEditKey + ':layout';
+  const boxOf = node => node.dataset.box.split(/\s+/).map(Number);
+  const fmtBox = box => box.map(v => v.toFixed(1)).join(' ');
+  function initLayout(doc) {
+    for (const g of doc.querySelectorAll('[data-layout][data-box]')) {
+      const key = g.id || g.dataset.layoutKey;
+      if (!key || layoutGroups.has(key)) continue;
+      const parts = [...g.querySelectorAll(':scope > [data-part]')];
+      layoutGroups.set(key, { node:g, kind:g.dataset.layout, name:g.dataset.layoutName || key, box0:boxOf(g), clones:[],
+        snapshot:{ box:g.dataset.box, display:g.getAttribute('display'), transform:g.getAttribute('transform'),
+          heads:parts.filter(n => n.dataset.part === 'head'), transforms:new Map(parts.map(n => [n, n.getAttribute('transform')])),
+          stretch:new Map([...g.querySelectorAll('[data-stretch]')].map(n => [n, n.getAttribute(n.localName === 'rect' ? 'width' : 'd')])) } });
+    }
+    try { cadLayout = JSON.parse(localStorage.getItem(cadLayoutKey) || '{}') || {}; } catch { cadLayout = {}; }
+    for (const key of Object.keys(cadLayout)) if (!layoutGroups.has(key)) delete cadLayout[key];
+    for (const key of layoutGroups.keys()) applyLayoutEntry(key);
+    el('pvCadLayout').hidden = !layoutGroups.size;
+  }
+  function restoreLayout(entry) {
+    const { node:g, snapshot:s } = entry;
+    for (const clone of entry.clones) {
+      for (const t of clone.querySelectorAll('text[data-edit]')) {
+        const field = cadFields.get(t.dataset.edit);
+        if (field) field.nodes = field.nodes.filter(n => n !== t);
+      }
+      clone.remove();
+    }
+    entry.clones = [];
+    if (s.heads.length) {
+      const firstCell = g.querySelector(':scope > [data-part="cell"]');
+      for (const n of s.heads) g.insertBefore(n, firstCell);
+    }
+    for (const [n, t] of s.transforms) t == null ? n.removeAttribute('transform') : n.setAttribute('transform', t);
+    for (const [n, v] of s.stretch) n.setAttribute(n.localName === 'rect' ? 'width' : 'd', v);
+    s.transform == null ? g.removeAttribute('transform') : g.setAttribute('transform', s.transform);
+    s.display == null ? g.removeAttribute('display') : g.setAttribute('display', s.display);
+    g.dataset.box = s.box;
+  }
+  function reflowTable(entry, [x, y, w, h]) {
+    const g = entry.node;
+    const [cw, ch] = g.dataset.cell.split(' ').map(Number);
+    const head = +g.dataset.head, gap = +g.dataset.gap, pad = +g.dataset.pad, tail = +g.dataset.tail;
+    const cells = [...g.querySelectorAll(':scope > [data-part="cell"]')], n = cells.length;
+    let cols = 1, s = 0;
+    for (let c = 1; c <= Math.max(1, n); c++) {
+      const k = Math.min(w / (c * cw + (c - 1) * gap + 2 * pad), h / (head + Math.ceil(n / c) * ch + tail));
+      if (k > s + 1e-9) { cols = c; s = k; }
+    }
+    s = Math.min(s, 4);
+    const rows = Math.max(1, Math.ceil(n / cols)), colW = (w / s - 2 * pad - (cols - 1) * gap) / cols;
+    const colX = i => x + (pad + i * (colW + gap)) * s;
+    const place = (node, tx, ty) => node.setAttribute('transform', `translate(${tx.toFixed(1)} ${ty.toFixed(1)}) scale(${s.toFixed(4)})`);
+    const stretch = node => node.querySelectorAll('[data-stretch]').forEach(part => {
+      if (part.localName === 'rect') part.setAttribute('width', colW.toFixed(1));
+      else part.setAttribute('d', part.getAttribute('d').replace(/H[-\d.]+/, 'H' + colW.toFixed(1)));
+    });
+    const title = g.querySelector(':scope > [data-part="title"]');
+    if (title) place(title, x + pad * s, y);
+    const heads = [...g.querySelectorAll(':scope > [data-part="head"]')];
+    while (heads.length && heads.length < cols) {             // a header over every column (same text, same edit key)
+      const copy = heads[0].cloneNode(true);
+      const from = [...heads[0].querySelectorAll('text[data-edit]')];
+      [...copy.querySelectorAll('text[data-edit]')].forEach((t, i) => {
+        cadOriginalText.set(t, cadOriginalText.get(from[i]));
+        cadFields.get(t.dataset.edit)?.nodes.push(t);
+      });
+      heads.at(-1).after(copy); heads.push(copy); entry.clones.push(copy);
+    }
+    heads.splice(cols).forEach(node => node.remove());
+    heads.forEach((node, i) => { place(node, colX(i), y); stretch(node); });
+    cells.forEach((node, i) => { place(node, colX(Math.floor(i / rows)), y + (head + (i % rows) * ch) * s); stretch(node); });
+    g.dataset.box = fmtBox([x, y, w, h]);
+  }
+  function applyLayoutEntry(key) {
+    const entry = layoutGroups.get(key), saved = cadLayout[key];
+    restoreLayout(entry);
+    if (!saved) return;
+    const g = entry.node, box = saved.box;
+    if (box?.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0) {
+      if (entry.kind === 'table') reflowTable(entry, box);
+      else {
+        const [x0, y0, w0, h0] = entry.box0, k = Math.min(box[2] / w0, box[3] / h0);
+        g.setAttribute('transform', `translate(${(box[0] - x0 * k).toFixed(1)} ${(box[1] - y0 * k).toFixed(1)}) scale(${k.toFixed(4)})`);
+        g.dataset.box = fmtBox([box[0], box[1], w0 * k, h0 * k]);
+      }
+    }
+    if (saved.hidden) g.setAttribute('display', 'none');
+  }
+  function writeLayout(key, value) {
+    if (key === null) cadLayout = {};
+    else if (value) cadLayout[key] = value;
+    else delete cadLayout[key];
+    try {
+      if (Object.keys(cadLayout).length) localStorage.setItem(cadLayoutKey, JSON.stringify(cadLayout));
+      else localStorage.removeItem(cadLayoutKey);
+    } catch { /* private mode: the change still shows */ }
+    for (const k of key === null ? layoutGroups.keys() : [key]) applyLayoutEntry(k);
+    for (const { node } of layoutGroups.values())       // the view menu zooms to a schedule's current box
+      if (node.dataset.viewName) viewBoxes.set(node.dataset.viewName, boxOf(node));
+    applyCadEdits();
+    drawLayoutLayer(); syncLayoutBar();
+  }
+  function syncLayoutBar() {
+    const entry = layoutGroups.get(cadLayoutSel), hidden = entry?.node.getAttribute('display') === 'none';
+    el('pvLayName').textContent = entry ? entry.name : '표·이름표 배치';
+    el('pvLayHide').textContent = hidden ? '보이기' : '숨기기';
+    el('pvLayHide').disabled = !entry;
+    el('pvLayReset').disabled = !entry || !cadLayout[cadLayoutSel];
+    el('pvLayResetAll').disabled = !Object.keys(cadLayout).length;
+  }
+  function setLayoutMode(on) {
+    cadLayoutOn = on && !!layoutGroups.size;
+    if (!cadLayoutOn) cadLayoutSel = null;
+    else if (cadSelection) clearSel();
+    root.classList.toggle('pv-cad-layout', cadLayoutOn);
+    el('pvCadLayout').setAttribute('aria-pressed', String(cadLayoutOn));
+    el('pvCadLayoutBar').hidden = !cadLayoutOn;
+    drawLayoutLayer(); syncLayoutBar();
+  }
+  function drawLayoutLayer() {
+    if (!layoutLayer) return;
+    layoutLayer.replaceChildren();
+    layoutDrawnAt = cad.s;
+    if (!cadLayoutOn || !cad.vb || !cadImg.naturalWidth) return;
+    const u = cad.vb[2] / (cad.s * cadImg.naturalWidth), hs = 12 * u;      // sheet units per screen pixel
+    for (const [key, entry] of layoutGroups) {
+      const [x, y, w, h] = boxOf(entry.node), hidden = entry.node.getAttribute('display') === 'none';
+      const g = svgNode('g');
+      g.setAttribute('class', 'lay' + (key === cadLayoutSel ? ' sel' : '') + (hidden ? ' off' : ''));
+      g.dataset.lay = key;
+      const body = svgNode('rect');
+      for (const [k, v] of [['x', x], ['y', y], ['width', w], ['height', h]]) body.setAttribute(k, v);
+      body.setAttribute('class', 'lay-box'); body.dataset.op = 'move';
+      g.append(body);
+      for (const [op, hx, hy] of [['nw', x, y], ['n', x + w / 2, y], ['ne', x + w, y], ['e', x + w, y + h / 2],
+                                  ['se', x + w, y + h], ['s', x + w / 2, y + h], ['sw', x, y + h], ['w', x, y + h / 2]]) {
+        const handle = svgNode('rect');
+        for (const [k, v] of [['x', hx - hs / 2], ['y', hy - hs / 2], ['width', hs], ['height', hs]]) handle.setAttribute(k, v);
+        handle.setAttribute('class', 'lay-h'); handle.dataset.op = op;
+        g.append(handle);
+      }
+      const label = svgNode('text');
+      for (const [k, v] of [['x', x], ['y', y - 6 * u], ['font-size', 12 * u], ['stroke-width', 3 * u]]) label.setAttribute(k, v);
+      label.setAttribute('class', 'lay-label');
+      label.textContent = entry.name + (hidden ? ' · 숨김' : '');
+      g.append(label);
+      layoutLayer.append(g);
+    }
+  }
+  function dragBox([x, y, w, h], op, dx, dy) {
+    if (op === 'move') return [x + dx, y + dy, w, h];
+    const min = (cad.unit || 100) * 3;
+    let x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (op.includes('w')) x0 = Math.min(x0 + dx, x1 - min);
+    if (op.includes('e')) x1 = Math.max(x1 + dx, x0 + min);
+    if (op.includes('n')) y0 = Math.min(y0 + dy, y1 - min);
+    if (op.includes('s')) y1 = Math.max(y1 + dy, y0 + min);
+    return [x0, y0, x1 - x0, y1 - y0];
+  }
+  function startLayoutDrag(e) {
+    const target = e.target, g = target.closest?.('[data-lay]');
+    if (!g || !target.dataset.op) return;
+    e.stopPropagation(); e.preventDefault();
+    const key = g.dataset.lay, op = target.dataset.op, entry = layoutGroups.get(key);
+    if (cadLayoutSel !== key) {
+      cadLayoutSel = key; syncLayoutBar();
+      layoutLayer.querySelectorAll('.lay').forEach(n => n.classList.toggle('sel', n.dataset.lay === key));
+    }
+    const start = clientToSheet(e.clientX, e.clientY), from = boxOf(entry.node), body = g.querySelector('.lay-box');
+    let box = from, moved = false;
+    try { target.setPointerCapture(e.pointerId); } catch { /* not an active pointer */ }
+    const move = ev => {
+      const p = clientToSheet(ev.clientX, ev.clientY);
+      if (!moved && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 4) return;
+      moved = true; g.classList.add('dragging');
+      box = dragBox(from, op, p[0] - start[0], p[1] - start[1]);
+      for (const [k, v] of [['x', box[0]], ['y', box[1]], ['width', box[2]], ['height', box[3]]]) body.setAttribute(k, v);
+    };
+    const up = () => {
+      target.removeEventListener('pointermove', move); target.removeEventListener('pointerup', up); target.removeEventListener('pointercancel', up);
+      if (moved) writeLayout(key, { ...cadLayout[key], box });
+      else g.classList.remove('dragging');
+    };
+    target.addEventListener('pointermove', move); target.addEventListener('pointerup', up); target.addEventListener('pointercancel', up);
+  }
+  el('pvCadLayout').onclick = () => setLayoutMode(!cadLayoutOn);
+  el('pvLayDone').onclick = () => setLayoutMode(false);
+  el('pvLayHide').onclick = () => {
+    if (!cadLayoutSel) return;
+    const saved = { ...cadLayout[cadLayoutSel] };
+    if (saved.hidden) delete saved.hidden; else saved.hidden = true;
+    writeLayout(cadLayoutSel, Object.keys(saved).length ? saved : null);
+  };
+  el('pvLayReset').onclick = () => { if (cadLayoutSel) writeLayout(cadLayoutSel, null); };
+  el('pvLayResetAll').onclick = () => writeLayout(null);
   const svgNode = name => document.createElementNS(SVGNS, name);
   cadDetails.onclick = () => {
     if (isPhone()) {
@@ -3903,7 +4172,10 @@ await (async function presentation() {
     clipCadSheet(); cadApply();
     return true;
   }
-  const cadApply = () => { sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`; };
+  const cadApply = () => {
+    sheet.style.transform = `translate(${cad.x}px, ${cad.y}px) rotate(${cad.rot}deg) scale(${cad.s})`;
+    if (cadLayoutOn && layoutDrawnAt !== cad.s) drawLayoutLayer();   // handles keep their size on screen
+  };
   function layoutCad() {
     if (root.classList.contains('pv-typing')) return;   // the dock is hidden while typing: nothing to measure
     const origin = cadBox.getBoundingClientRect();
@@ -3942,7 +4214,7 @@ await (async function presentation() {
     const viewport = cadBox.getBoundingClientRect();
     const { L, R, T, B } = cadOpenRect();
     const W = Math.max(1, R - L), H = Math.max(1, B - T);
-    const fit = (bw, bh) => Math.min(W / bw, H / bh) / 1.08;
+    const fit = (bw, bh) => Math.min(W / bw, H / bh) / 1.03;
     if (rotate) cad.rot = fit(box[3], box[2]) > fit(box[2], box[3]) ? 90 : 0;
     const angle = THREE.MathUtils.degToRad(cad.rot);
     const c = Math.cos(angle), sn = Math.sin(angle);
@@ -3986,6 +4258,7 @@ await (async function presentation() {
       }
     }
     if (!toCad) {
+      if (cadLayoutOn) setLayoutMode(false);
       if (fromCad && toPlan && mode === 'plan') mode = 'overview';
       setPlan(toPlan, pose);
     }
@@ -4038,6 +4311,7 @@ await (async function presentation() {
       refreshRoomNames(); renderSide();
       if (cad.on) { renderCadFurniture(); renderInfo(); }
     }
+    initLayout(doc);                    // before the view menu reads the schedules' boxes
     cad.mmPerMeter = Number(doc.documentElement.getAttribute('data-mm-per-meter')) || 1000;
     cad.unit = Number(doc.documentElement.getAttribute('data-unit')) || cad.vb[3] / 100;
     cad.sw = Number(doc.documentElement.getAttribute('data-sw')) || cad.unit * .08;
@@ -4092,8 +4366,8 @@ await (async function presentation() {
       cadExpandedKey = scheduleKey;
       if (!fromList && isPhone()) { cadPane = 'selection'; cadHeight = 'compact'; }
       cadPanelOpen = true;
-      const box = row.querySelector('rect');
-      for (const attr of ['x', 'y', 'width', 'height']) highlight.setAttribute(attr, box.getAttribute(attr));
+      const box = docRect(row.querySelector('rect'));            // the row sits in its schedule by a transform
+      ['x', 'y', 'width', 'height'].forEach((attr, i) => highlight.setAttribute(attr, box[i]));
       badge.setAttribute('aria-pressed', 'true');
       hits.querySelectorAll('[data-number]').forEach(hit => {
         const key = cadScheduleByPlacement.get(hit.dataset.placement) || cadScheduleByNumber.get(hit.dataset.number) || hit.dataset.number;
@@ -4110,6 +4384,11 @@ await (async function presentation() {
       const number = src.dataset.piece, row = rows.get(number);
       if (!row) continue;
       const placement = src.dataset.placement || '';
+      // an elevation drawn at 1/50 sits in a scaled group: its badges and extents map to the sheet, and the scale
+      // stays with the hit so a measured length reads in mm again
+      const m = docMatrix(src), k = Math.hypot(m[0], m[1]) || 1;
+      const ext = src.dataset.ext?.trim().split(/\s+/).map(Number);
+      const sheetExt = ext?.length === 4 ? [m[0] * ext[0] + m[4], m[0] * ext[1] + m[4], m[3] * ext[2] + m[5], m[3] * ext[3] + m[5]].map(v => v.toFixed(1)).join(' ') : null;
       if (src.dataset.obb) {
         const body = svgNode('polygon');
         body.setAttribute('points', src.dataset.obb);
@@ -4124,15 +4403,15 @@ await (async function presentation() {
         hits.append(body);
         if (src.localName === 'use') { cadHitByBadge.set(src, body); continue; }
       }
-      if (src.dataset.elevation && src.dataset.ext) {
-        const bounds = src.dataset.ext.trim().split(/\s+/).map(Number);
+      if (src.dataset.elevation && sheetExt) {
+        const bounds = sheetExt.split(' ').map(Number);
         if (bounds.length === 4 && bounds.every(Number.isFinite)) {
           const body = svgNode('rect');
           body.setAttribute('x', bounds[0]); body.setAttribute('y', bounds[2]);
           body.setAttribute('width', Math.max(1, bounds[1] - bounds[0]));
           body.setAttribute('height', Math.max(1, bounds[3] - bounds[2]));
           body.dataset.number = number; body.dataset.placement = placement;
-          body.dataset.ext = src.dataset.ext;
+          body.dataset.ext = sheetExt; body.dataset.scale = k;
           body.dataset.elevationHit = src.dataset.elevation;
           body.setAttribute('tabindex', '0'); body.setAttribute('role', 'button');
           body.setAttribute('aria-label', number + '번 ' + row.dataset.name + ' 정면·측면 가구 본체');
@@ -4143,7 +4422,9 @@ await (async function presentation() {
         }
       }
       const badge = svgNode('circle');
-      for (const attr of ['cx','cy','r']) badge.setAttribute(attr, src.getAttribute(attr));
+      const [bcx, bcy] = applyM(m, Number(src.getAttribute('cx')), Number(src.getAttribute('cy')));
+      badge.setAttribute('cx', bcx); badge.setAttribute('cy', bcy); badge.setAttribute('r', Number(src.getAttribute('r')) * k);
+      if (k !== 1) badge.dataset.scale = k;
       badge.dataset.number = number;
       badge.setAttribute('fill','transparent');
       badge.dataset.placement = placement;
@@ -4158,11 +4439,13 @@ await (async function presentation() {
       cadHitByBadge.set(src, badge);
       const body = src.dataset.elevation ? null : planBodies.get(placement);
       for (const attr of ['obb', 'ext', 'dim']) {
-        const value = src.dataset[attr] || body?.dataset[attr];
+        const value = (attr === 'ext' ? sheetExt : src.dataset[attr]) || body?.dataset[attr];
         if (value) badge.dataset[attr] = value;
       }
     }
-    hits.append(dimLayer);
+    layoutLayer = svgNode('g');
+    layoutLayer.addEventListener('pointerdown', startLayoutDrag);
+    hits.append(dimLayer, layoutLayer);
     // the enterprise's own logo (written into manifest.json at bake time): the default of the title block
     const brand = manifest.enterprise_logo;
     if (typeof brand === 'string' && /^https:\/\/[\w.-]+\.archisketch\.com\//.test(brand)) {
@@ -4188,7 +4471,7 @@ await (async function presentation() {
     const count = {};
     for (const node of doc.querySelectorAll('text:not([data-edit])')) {
       if (node.closest('defs')) continue;
-      const x = +node.getAttribute('x'), y = +node.getAttribute('y');
+      const [x, y] = applyM(docMatrix(node), +node.getAttribute('x'), +node.getAttribute('y'));
       const code = (sheets.find(([, b]) => x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) || sheets[0])[0];
       const group = TEXT_GROUP[node.closest('[id]')?.id] || '글자';
       node.dataset.edit = `${code}:${group}:${count[code + group] = (count[code + group] || 0) + 1}`;
@@ -4214,8 +4497,8 @@ await (async function presentation() {
       const size = (badge.dataset.dim || '').split(' ').map(Number);       // as in the furniture list, else measured
       jobs.push({ ...best([edge(c[0], c[1], [0, 1]), edge(c[3], c[2], [0, 1])]), value:size[0] }, { ...best([edge(c[1], c[2], [1, 0]), edge(c[0], c[3], [1, 0])]), value:size[1] });
     } else if (badge.dataset.ext) {
-      const [x0, x1, yt, yb] = badge.dataset.ext.split(' ').map(Number);
-      jobs.push({ a: [x0, yb], b: [x1, yb], n: [0, 1] }, { a: [x1, yb], b: [x1, yt], n: [1, 0] });
+      const [x0, x1, yt, yb] = badge.dataset.ext.split(' ').map(Number), k = Number(badge.dataset.scale) || 1;
+      jobs.push({ a: [x0, yb], b: [x1, yb], n: [0, 1], value:(x1 - x0) / k }, { a: [x1, yb], b: [x1, yt], n: [1, 0], value:(yb - yt) / k });
     }
     const line = { stroke:color, 'stroke-width':cad.sw * 1.5, fill:'none' };
     for (const { a, b, n, value } of jobs) {
