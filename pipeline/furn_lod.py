@@ -8,8 +8,8 @@ LOD levels left holes (floor / buried layers showed through as black patches, 20
 Cutting once here makes the cut edges open borders, which the simplifier keeps (LockBorder):
 all three LODs of a cell end on the same edges.
 LOD1 / LOD2 only remove vertices (glb-lod-optimizer geometry_glb.js): kept vertices keep their
-position, TEXCOORD_0 and TEXCOORD_1. LOD1 and LOD2 (--lightmap-lock) also lock lightmap-island border
-vertices, so no face spans two islands. LOD2 used --permissive (island borders freed, -36 % size) until
+position, TEXCOORD_0 and TEXCOORD_1. LOD1 and LOD2 (--uv-lock) also lock the border vertices of every UV
+island (texture and lightmap), so no face spans two islands. LOD2 used --permissive (island borders freed, -36 % size) until
 2026-11-22: its faces crossed the gutter between islands and read black from LOD0's lightmap. That showed
 as black shards on sofas, pillows and blankets when zoomed out and on phones (dev bake 0a355151: dark
 pixels 17 vs 2 at the overview, LOD0 1), so LOD2 now only takes a larger error than LOD1.
@@ -20,7 +20,7 @@ The error is the upper limit of a level (EB_LOD1_ERROR 5 mm,
 EB_LOD2_ERROR 20 mm); a cell whose shape cannot lose half within it keeps more (2026-11-24: an error-only
 LOD1 at 0.5 mm kept 99.8 % of an office's LOD0, so it was never delivered).
 Run: python3 furn_lod.py <web_dir>
-Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.002 m), EB_LOD2_ERROR (0.006 m), EB_LOD2_MODE (--lightmap-lock), EB_LOD2_DROP_PART_M (0), EB_LOD_RATIO (0.5), EB_LOD_ABSOLUTE (1),
+Env: EB_LOD_TOOL, EB_LOD1_ERROR (0.002 m), EB_LOD2_ERROR (0.006 m), EB_LOD1_MODE / EB_LOD2_MODE (--uv-lock), EB_LOD2_DROP_PART_M (0), EB_LOD_RATIO (0.5), EB_LOD_ABSOLUTE (1),
      EB_LOD_CHUNK_M (2.5)
 Writes <web>/furniture_lod0.glb, furniture_lod1.glb, furniture_lod2.glb, furniture_lods.json. A level that keeps over
 MIN_SHARE of LOD0's triangles is not written: its slot names LOD0 ('same_as').
@@ -47,16 +47,17 @@ ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.002')),
           'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.006'))}
 RATIO = float(os.environ.get('EB_LOD_RATIO', '0.5'))          # triangles of a level / the level it is built from
 SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
-# Seam mode per level (see the docstring). LOD1 keeps the lightmap-island borders (seen fairly close, must not
-# read black). LOD2 frees them (EB_LOD2_MODE, default --permissive): with lightmap-lock the 19 M-face office kept
-# 88 % of LOD0 at LOD2 (2026-11-24, 27 M locked vertices), so far views were as heavy as close ones. Its faces may
-# now cross an island gap, which reads the filled gap (combined_post.py fill, EB_FURN_LM_ZERO=classify) instead of
-# the black buried texels of 2026-11-22; a little darkening is accepted at this distance.
-MODES = {'lod1': '--lightmap-lock', 'lod2': os.environ.get('EB_LOD2_MODE', '--lightmap-lock')}
-# Same normal weight as the LOD0 reduction (glb-lod-optimizer REDUCE_NORMAL_WEIGHT): the tool's 0.01 under
-# --lightmap-lock spread bevel normals over big flat triangles. Residential: area > 25 deg off its faces
-# LOD1 2.03 -> 1.08 %, LOD2 8.15 -> 2.21 %, for +5 % triangles / +4-7 % bytes (2026-12-04).
-NORMAL_WEIGHT = '--normal-weight=' + os.environ.get('REDUCE_NORMAL_WEIGHT', '0.25')
+# Seam mode per level (see the docstring). History: LOD2 ran --permissive from 2026-11-24 (with lightmap-lock the
+# 19 M-face office kept 88 % of LOD0 at LOD2, 27 M locked vertices), then --lightmap-lock like LOD1.
+# --uv-lock (2026-12-04, user: keep the UVs and the form, quality over triangle count): the borders of every UV set
+# are locked, texture islands as well as lightmap islands. --lightmap-lock let texture-UV seams move, so a face could
+# span two texture islands (stretched / swapped wood grain and fabric). Normal-only splits stay free, held by
+# NORMAL_WEIGHT, so flat-shaded products still lose faces.
+MODES = {'lod1': os.environ.get('EB_LOD1_MODE', '--uv-lock'), 'lod2': os.environ.get('EB_LOD2_MODE', '--uv-lock')}
+# Normal weight of the simplifier's error, the same as LOD0's keep rule (glb-lod-optimizer REDUCE_KEEP_NORMAL_WEIGHT).
+# 0.01 under --lightmap-lock spread bevel normals over big flat triangles (residential: area > 25 deg off its faces
+# LOD1 2.03 -> 1.08 % at 0.25, 2026-12-04); 0.5 is the tool's default for locked seams.
+NORMAL_WEIGHT = '--normal-weight=' + os.environ.get('REDUCE_KEEP_NORMAL_WEIGHT', '0.5')
 # LOD2 triangle target as a share of LOD0 (EB_LOD2_RATIO), LOD1 stays LOD0 x EB_LOD_RATIO.
 LOD2_RATIO = float(os.environ.get('EB_LOD2_RATIO', '0.125'))
 # EB_LOD2_MERGE=1 (default): LOD2 is merged into few draw calls (furn_far.py); super cell = EB_LOD2_SUPER_CELLS^3 cells.
@@ -198,7 +199,7 @@ def summary(path):
 t0 = time.perf_counter()
 src = WEB / 'furniture_high.glb'
 # what the LODs are built from: web_opt.py reuses furniture_lods.json only when this matches
-SETTINGS = {'version': 9, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'inst_far': [INST_FAR_ERROR, INST_FAR_RATIO, INST_FAR_DROP_M, INST_FAR_MODE], 'source_level': SOURCE, 'modes': MODES, 'normal_weight': NORMAL_WEIGHT, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
+SETTINGS = {'version': 10, 'errors': ERRORS, 'ratio': RATIO, 'lod2_ratio': LOD2_RATIO, 'merge': MERGE, 'super_cells': SUPER, 'drop_part_m': DROP_PART_M, 'inst_lod2_error': INST_LOD2_ERROR, 'inst_far': [INST_FAR_ERROR, INST_FAR_RATIO, INST_FAR_DROP_M, INST_FAR_MODE], 'source_level': SOURCE, 'modes': MODES, 'normal_weight': NORMAL_WEIGHT, 'absolute': ABSOLUTE, 'chunk_m': CHUNK,
             'min_share': MIN_SHARE, 'source': [src.stat().st_size, src.stat().st_mtime_ns],
             # web_opt.py reuses the LODs while these settings match: a furn_far.py change must rebuild LOD2
             'far_code': __import__('hashlib').sha1(Path(__file__).with_name('furn_far.py').read_bytes()).hexdigest()[:12],

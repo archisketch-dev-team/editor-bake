@@ -690,12 +690,7 @@ fs, sw = unit * 1.3, unit * 0.08
 # Furniture schedule below the plan: repeated products share one row.
 lfs = fs * 0.62
 info_w = max(unit * 29, 1500)
-furniture_cols = min(4, math.ceil(len(order) / 14)) if order else 0
-furniture_rows = math.ceil(len(order) / furniture_cols) if furniture_cols else 0
-furniture_row_h = lfs * 1.9
-furniture_col_w = (W + 2 * pad) / furniture_cols if furniture_cols else 0
-furniture_table_h = (lfs * 3.6 + furniture_rows * furniture_row_h + unit) if order else 0
-furniture_extra_h = (unit * 10 + furniture_table_h) if order else 0
+furniture_row_h = lfs * 1.9                  # columns and rows: plan_layout() below
 cad_data = {
     'project': TITLE, 'scale': '1:100', 'unit': 'mm',
     'plan': {'width': round(W), 'depth': round(H), 'cut': round(CUT_M * 1000),
@@ -770,28 +765,123 @@ opening_size_w = max([text_w('폭 × 높이', opening_fs)] +
                      [text_w(f'{fmt(item["width"])} × {fmt(item["height"])}', opening_fs) for item in openings])
 opening_base_w = max([text_w('하단', opening_fs)] + [text_w(fmt(item['base']), opening_fs) for item in openings])
 opening_cols = (unit * .6, unit * 3.0, unit * 5.4, unit * 5.4 + opening_size_w + unit * .6)
-SCHED_W = opening_cols[3] + opening_base_w + unit if openings else 0  # content-sized opening schedule
-sched_h = (pad - lfs * 1.6 + unit * (6.2 + len(openings) * 2.1)) if openings else 0
-plan_cw = W + 2 * pad + ((unit * 2 + SCHED_W) if openings else 0)
-plan_ch = max(H + 2 * pad + unit * 9, H + 2 * pad + furniture_extra_h, sched_h)
+SCHED_W = opening_cols[3] + opening_base_w + unit if openings else 0  # content-sized opening schedule (one column)
+SCHED_GAP = unit * 1.5
 KF = min(unit * 34 / W, unit * 20 / H)               # key plan scale
 KBOX_W, KBOX_H = W * KF + unit * 6, H * KF + unit * 9
-BAND_H = max(KBOX_H + unit, unit * 8)                # caption + key plan strip under an elevation
+BAND_H = max(KBOX_H, unit * 6) + unit * 2            # caption + key plan band under an elevation, and its gap
 ev_sizes = [(max(v['w'] + 2 * pad, unit * 34 + KBOX_W), v['d'] + 2 * pad + BAND_H) for _, _, _, v, _, _ in elevations]
-need_w = max([plan_cw] + [w_ for w_, _ in ev_sizes])
-need_h = max([plan_ch] + [h_ for _, h_ in ev_sizes])
-sheet_w = max(need_w + 2 * FRAME + TC_W, (need_h + 2 * FRAME) * RATIO, (unit * 60 + 2 * EDGE_IN) * RATIO)
-sheet_h = sheet_w / RATIO
-area_w, area_h = sheet_w - TC_W - 2 * FRAME, sheet_h - 2 * FRAME
-sheet_x = x0 - pad - FRAME - (area_w - plan_cw) / 2
-sheet_y0 = y0 - pad - FRAME - (area_h - plan_ch) / 2
-n_sheets = 1 + len(elevations)
-sheet_pos = [(sheet_x, sheet_y0 + i * (sheet_h + SHEET_GAP)) for i in range(n_sheets)]
-vb = (sheet_x, sheet_y0, sheet_w, n_sheets * sheet_h + (n_sheets - 1) * SHEET_GAP)
+
+
+def sheet_for(aw, ah):
+    """Smallest sheet width whose drawing area holds aw x ah (and every elevation sheet's content)."""
+    need_w = max([aw] + [w_ for w_, _ in ev_sizes])
+    need_h = max([ah] + [h_ for _, h_ in ev_sizes])
+    return max(need_w + 2 * FRAME + TC_W, (need_h + 2 * FRAME) * RATIO, (unit * 60 + 2 * EDGE_IN) * RATIO)
+
+
+# Plan block: the walls with their dimension strings, grown to hold furniture that stands outside every room near the
+# building (BDCG: a bench, tables and a rug 5-9 m right of the wall, which the opening schedule used to cover). Strays
+# further out than half the plan's long side don't stretch the sheet.
+reach = max(W, H) * .5
+near = [sh['poly'] for sh in furn
+        if min(p[0] for p in sh['poly']) > x0 - reach and max(p[0] for p in sh['poly']) < x1 + reach
+        and min(p[1] for p in sh['poly']) > y0 - reach and max(p[1] for p in sh['poly']) < y1 + reach]
+BX0 = min([x0 - pad] + [p[0] - unit for q in near for p in q])
+BX1 = max([x1 + pad] + [p[0] + unit for q in near for p in q])
+BY0 = min([y0 - pad] + [p[1] - unit for q in near for p in q])
+BY1 = max([y1 + pad] + [p[1] + unit for q in near for p in q])   # scale bar and caption go under this
+PW, PH = BX1 - BX0, BY1 - BY0 + unit * 9                         # plan block with its scale bar and caption
+GAP = unit * 2                                                   # plan block to a schedule
 
 
 def short(text, n):
     return text if len(text) <= n else text[:n - 1] + '…'
+
+
+def furniture_row_w(k):
+    """Width a furniture schedule row needs: badge, then the name line or the size · room line, whichever is longer."""
+    rooms_ = list(k['rooms'])
+    room = rooms_[0] + (f' 외 {len(rooms_) - 1}개 공간' if len(rooms_) > 1 else '')
+    size = f'{fmt(k["w"])} × {fmt(k["d"])} × {fmt(k["zmax"] - k["zmin"])} mm'
+    return lfs * 2.3 + max(text_w(f'{short(k["name"], 28)} × {k["count"]}', lfs * .78) * 1.05,
+                           text_w(f'{size} · {short(room, 20)}', lfs * .62))
+
+
+FMIN = max([unit * 12] + [furniture_row_w(kinds[n]) for n in order])  # narrowest furniture column that fits every row
+
+
+def sched_size(cols):
+    """Door / window schedule in `cols` columns: width and height of its box (title, headers, rows, margins)."""
+    if not cols:
+        return 0, 0
+    return cols * SCHED_W + (cols - 1) * SCHED_GAP + unit * 2, unit * (7 + math.ceil(len(openings) / cols) * 2.1)
+
+
+def furn_h(fcols):
+    return (lfs * 3.6 + math.ceil(len(order) / fcols) * furniture_row_h + unit) if fcols else 0
+
+
+# Sheet layout, filled edge to edge inside the border (a long door / window list used to run down one column and
+# stretch the 420 : 297 sheet, leaving the plan a small corner of it - BDCG office: 106 openings, 96 m of list beside a
+# 21 m deep plan):
+#   'side'  - door / window schedule down the right, against the title column; furniture schedule under the plan
+#   'under' - door / window schedule beside the plan; furniture schedule across the whole width at the bottom
+# The smallest sheet over both layouts and every column count wins (so the plan is the largest part of it); then the
+# schedules take the fewest columns that still fit that sheet, the furniture schedule spreads over the full width it
+# has, and the plan sits centred in what is left.
+col_opts = range(1, min(8, len(openings)) + 1) if openings else [0]
+fc_opts = range(1, min(12, len(order)) + 1) if order else [0]
+best = None
+for c in col_opts:
+    s_w, s_h = sched_size(c)
+    sg = GAP if c else 0
+    for fc in fc_opts:
+        f_w, f_h = fc * FMIN, furn_h(fc)
+        fg = GAP if fc else 0
+        for rank, mode, aw, ah in ((1, 'side', max(PW, f_w) + sg + s_w, max(s_h, PH + fg + f_h)),
+                                   (0, 'under', max(PW + sg + s_w, f_w), max(PH, s_h) + fg + f_h)):
+            width = sheet_for(aw, ah)
+            key = (round(width), rank, c, fc)
+            if best is None or key < best[0]:
+                best = (key, mode, width)
+_, mode, sheet_w = best
+sheet_h = sheet_w / RATIO
+area_w, area_h = sheet_w - TC_W - 2 * FRAME, sheet_h - 2 * FRAME
+sg, fg = (GAP if openings else 0), (GAP if order else 0)
+
+
+def fill_cols(width):
+    return max(1, min(len(order), int(width / FMIN))) if order else 0
+
+
+if mode == 'side':
+    sched_cols = next((c for c in col_opts if sched_size(c)[1] <= area_h + 1), col_opts[-1])
+    left_w = area_w - sched_size(sched_cols)[0] - sg
+    furniture_cols = fill_cols(left_w)
+    TABLE_W = left_w
+    plan_region = (0, 0, left_w, area_h - furn_h(furniture_cols) - fg)
+else:
+    furniture_cols = fill_cols(area_w)
+    TABLE_W = area_w
+    top_h = area_h - furn_h(furniture_cols) - fg
+    sched_cols = next((c for c in col_opts if sched_size(c)[1] <= top_h + 1 and PW + sg + sched_size(c)[0] <= area_w + 1),
+                      col_opts[-1])
+    plan_region = (0, 0, area_w - sched_size(sched_cols)[0] - sg, top_h)
+SCHED_BOX_W, SCHED_BOX_H = sched_size(sched_cols)
+sched_rows = math.ceil(len(openings) / sched_cols) if openings else 0
+furniture_rows = math.ceil(len(order) / furniture_cols) if furniture_cols else 0
+furniture_table_h = furn_h(furniture_cols)
+furniture_col_w = TABLE_W / furniture_cols if furniture_cols else 0
+# the plan block centred in its region fixes where the sheet lies around the (fixed, 1 unit = 1 mm) plan
+AX0 = BX0 - plan_region[0] - (plan_region[2] - PW) / 2          # drawing area's top left corner
+AY0 = BY0 - plan_region[1] - (plan_region[3] - PH) / 2
+sheet_x, sheet_y0 = AX0 - FRAME, AY0 - FRAME
+SCHED_X, SCHED_Y = AX0 + area_w - SCHED_BOX_W, AY0               # against the title column
+TABLE_X, TABLE_Y = AX0, AY0 + area_h - furniture_table_h         # along the bottom border
+n_sheets = 1 + len(elevations)
+sheet_pos = [(sheet_x, sheet_y0 + i * (sheet_h + SHEET_GAP)) for i in range(n_sheets)]
+vb = (sheet_x, sheet_y0, sheet_w, n_sheets * sheet_h + (n_sheets - 1) * SHEET_GAP)
 
 
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
@@ -1111,28 +1201,39 @@ for side in ('top', 'bottom', 'left', 'right'):
                            unit * (2.2 + 2.2 * len(tiers)), edit=f'P:전체:{side}')
 out.append('</g>')
 # scale bar (1 m) and title
-sb_y = y1 + pad + unit
+sb_y = BY1 + unit
 out.append(f'<g id="legend" fill="#1b1d22" font-size="{fs * .75:.0f}">'
            f'<rect x="{x0:.0f}" y="{sb_y:.0f}" width="1000" height="{unit * .5:.0f}"/>'
            f'<text data-edit="P:범례:축척 막대" x="{x0 + 1000 + unit:.0f}" y="{sb_y + unit * .5:.0f}">1 m</text>'
            f'<text data-edit="P:범례:도면 설명" x="{x1:.0f}" y="{sb_y + unit * .5:.0f}" text-anchor="end">단위 mm · 1:100 · 벽 단면 {CUT_M:g} m · '
            f'바닥 면적 {cad_data["plan"]["area"]:g} ㎡ · 공간 {len(rooms)}개 · 문 · 창 {len(openings)}개</text></g>')
-# Furniture schedule beneath the plan: number, name, count, and dimensions.
+# Furniture schedule along the bottom border: number, name, count, and dimensions. Like every schedule on the sheets it
+# is a data-layout="table" group of parts the viewer can lay out again in a box the user drags (move / resize / hide):
+# a title, one header per column and one cell per row, each placed by its own transform with local coordinates inside.
+# data-cell is a cell's natural size, data-head the title + header height above the first row, data-tail the space
+# under the last, data-gap the space between columns and data-pad the margin left and right. data-stretch marks what
+# widens with a column (a rect's width, a path's H).
+def table_meta(cell_w, cell_h, head_h, gap, pad_, tail):
+    return (f'data-layout="table" data-cell="{cell_w:.1f} {cell_h:.1f}" data-head="{head_h:.1f}" data-gap="{gap:.1f}" '
+            f'data-pad="{pad_:.1f}" data-tail="{tail:.1f}"')
+
+
 if order:
-    table_x = x0 - pad
-    table_y = y1 + pad + unit * 10
-    table_view = (table_x, table_y, W + 2 * pad, furniture_table_h)
-    out.append(f'<g id="furniture-list" '
+    table_x, table_y = TABLE_X, TABLE_Y
+    table_view = (table_x, table_y, TABLE_W, furniture_table_h)
+    out.append(f'<g id="furniture-list" data-layout-name="가구 일람표" '
                f'data-box="{table_view[0]:.1f} {table_view[1]:.1f} {table_view[2]:.1f} {table_view[3]:.1f}" '
+               f'{table_meta(FMIN, furniture_row_h, lfs * 3.2, 0, 0, lfs * .4 + unit)} '
                f'font-size="{lfs:.0f}" fill="#1b1d22">'
-               f'<text data-edit="P:가구 목록:제목" x="{table_x:.0f}" y="{table_y + lfs * 1.1:.0f}" '
-               f'font-size="{lfs * 1.15:.0f}" font-weight="700">가구 일람표 · 같은 가구는 수량으로 묶음</text>')
+               f'<g data-part="title" transform="translate({table_x:.1f} {table_y:.1f})">'
+               f'<text data-edit="P:가구 목록:제목" x="0" y="{lfs * 1.1:.0f}" '
+               f'font-size="{lfs * 1.15:.0f}" font-weight="700">가구 일람표 · 같은 가구는 수량으로 묶음</text></g>')
     for col in range(furniture_cols):
         x = table_x + col * furniture_col_w
-        header_y = table_y + lfs * 2.7
-        out.append(f'<path d="M{x:.0f},{header_y-lfs*.8:.0f} H{x+furniture_col_w:.0f}" stroke="#758196" stroke-width="{sw:.1f}"/>'
-                   f'<text x="{x+lfs*.15:.0f}" y="{header_y:.0f}" font-size="{lfs*.68:.0f}" fill="#4a596a">기호 · 품목 × 수량 · 규격 · 공간</text>'
-                   f'<path d="M{x:.0f},{header_y+lfs*.45:.0f} H{x+furniture_col_w:.0f}" stroke="#cbd2dd" stroke-width="{sw*.7:.1f}"/>')
+        out.append(f'<g data-part="head" transform="translate({x:.1f} {table_y:.1f})">'
+                   f'<path data-stretch="1" d="M0,{lfs*1.9:.0f} H{furniture_col_w:.0f}" stroke="#758196" stroke-width="{sw:.1f}"/>'
+                   f'<text data-edit="P:가구 목록:머리글" x="{lfs*.15:.0f}" y="{lfs*2.7:.0f}" font-size="{lfs*.68:.0f}" fill="#4a596a">기호 · 품목 × 수량 · 규격 · 공간</text>'
+                   f'<path data-stretch="1" d="M0,{lfs*3.15:.0f} H{furniture_col_w:.0f}" stroke="#cbd2dd" stroke-width="{sw*.7:.1f}"/></g>')
     for i, n in enumerate(order):
         k = kinds[n]
         col = i // furniture_rows
@@ -1144,20 +1245,20 @@ if order:
         room_names = list(k['rooms'])
         room_label = room_names[0] + (f' 외 {len(room_names) - 1}개 공간' if len(room_names) > 1 else '')
         spec = '' if n[0] is None else str(n[0])
-        out.append(f'<g data-row="{k["num"]}" data-spec="{html.escape(spec, quote=True)}" '
+        out.append(f'<g data-part="cell" transform="translate({x:.1f} {y:.1f})" data-row="{k["num"]}" data-spec="{html.escape(spec, quote=True)}" '
                    f'data-name="{html.escape(k["name"], quote=True)}" '
                    f'data-room="{html.escape(room_names[0], quote=True)}" '
                    f'data-room-counts="{html.escape(room_counts, quote=True)}" '
                    f'data-size="{html.escape(size, quote=True)}" data-count="{k["count"]}">'
                    f'<title>{html.escape(k["name"])} × {k["count"]} · {html.escape(size)}</title>'
-                   f'<rect x="{x:.0f}" y="{y:.0f}" width="{furniture_col_w:.0f}" height="{furniture_row_h:.0f}" '
+                   f'<rect data-stretch="1" x="0" y="0" width="{furniture_col_w:.0f}" height="{furniture_row_h:.0f}" '
                    f'rx="{lfs * .12:.1f}" fill="#fff" stroke="#cbd2dd" stroke-width="{sw * .7:.1f}"/>'
-                   f'<circle cx="{x + lfs * .75:.0f}" cy="{y + furniture_row_h / 2:.0f}" r="{lfs * .6:.0f}" fill="#2b3240"/>'
-                   f'<text x="{x + lfs * .75:.0f}" y="{y + furniture_row_h / 2:.0f}" fill="#fff" font-size="{lfs * .7:.0f}" font-weight="700" '
+                   f'<circle cx="{lfs * .75:.0f}" cy="{furniture_row_h / 2:.0f}" r="{lfs * .6:.0f}" fill="#2b3240"/>'
+                   f'<text x="{lfs * .75:.0f}" y="{furniture_row_h / 2:.0f}" fill="#fff" font-size="{lfs * .7:.0f}" font-weight="700" '
                    f'text-anchor="middle" dominant-baseline="central">{k["num"]}</text>'
-                   f'<text data-edit="P:가구 이름:{k["num"]}" x="{x + lfs * 1.7:.0f}" y="{y + lfs * .8:.0f}" font-size="{lfs * .78:.0f}" dominant-baseline="central" font-weight="500">'
+                   f'<text data-edit="P:가구 이름:{k["num"]}" x="{lfs * 1.7:.0f}" y="{lfs * .8:.0f}" font-size="{lfs * .78:.0f}" dominant-baseline="central" font-weight="500">'
                    f'{html.escape(short(k["name"], 28))} <tspan fill="#344b7a" font-weight="700">× {k["count"]}</tspan></text>'
-                   f'<text x="{x + lfs * 1.7:.0f}" y="{y + lfs * 1.55:.0f}" font-size="{lfs * .62:.0f}" fill="#6b7079" '
+                   f'<text x="{lfs * 1.7:.0f}" y="{lfs * 1.55:.0f}" font-size="{lfs * .62:.0f}" fill="#6b7079" '
                    f'dominant-baseline="central">{html.escape(size)} · {html.escape(short(room_label, 20))}</text>')
         out.append('</g>')
     out.append('</g>')
@@ -1254,10 +1355,17 @@ def sheet_frame(sx, sy, dnum, name, name_attr, key, sheet_no):
     o('</g>')
 
 
+def caption_w(name):
+    return unit * 5.4 + text_w(name, fs * 1.15) * 1.05
+
+
 def caption(x, y, name, scale, key):
-    """Drawing name under a view: circle marker, bold name and the scale (as in the sample sheets)."""
+    """Drawing name under a view: circle marker, bold name and the scale (as in the sample sheets). The viewer can move
+    and resize it (data-layout="scale": drawn again scaled into the box the user drags)."""
     r = unit * 1.7
-    out.append(f'<g fill="{INK}"><circle cx="{x+r:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="none" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
+    box = (x, y - r - unit * .3, caption_w(name), r + unit * 2.6)
+    out.append(f'<g data-layout="scale" data-layout-key="{key}:도면 이름" data-layout-name="도면 이름 · {name}" data-box="{" ".join(f"{v:.1f}" for v in box)}" '
+               f'transform="translate(0 0)" fill="{INK}"><circle cx="{x+r:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="none" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
                f'<path d="M{x:.1f},{y:.1f} H{x+2*r+unit*1.2:.1f}" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
                f'<text data-edit="{key}:도면 이름" x="{x+2*r+unit*2:.1f}" y="{y-unit*.2:.1f}" font-size="{fs*1.15:.0f}" font-weight="700">{name}</text>'
                f'<text data-edit="{key}:축척 표기" x="{x+2*r+unit*2:.1f}" y="{y+unit*1.7:.1f}" font-size="{fs*.55:.0f}">SCALE : {scale}</text></g>')
@@ -1266,7 +1374,8 @@ def caption(x, y, name, scale, key):
 def key_plan(bx, by, axis, code):
     """KEYPLAN box: small plan with the viewing direction arrow (A looks up the page, B to the right)."""
     ix, iy = bx + unit * 3, by + unit * 3
-    out.append(f'<g><rect x="{bx:.1f}" y="{by:.1f}" width="{KBOX_W:.1f}" height="{KBOX_H:.1f}" fill="#fff" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
+    out.append(f'<g data-layout="scale" data-layout-key="{code}:키플랜" data-layout-name="키플랜 · {code}" data-box="{bx:.1f} {by:.1f} {KBOX_W:.1f} {KBOX_H:.1f}" transform="translate(0 0)">'
+               f'<rect x="{bx:.1f}" y="{by:.1f}" width="{KBOX_W:.1f}" height="{KBOX_H:.1f}" fill="#fff" stroke="{INK}" stroke-width="{sw*1.2:.1f}"/>'
                f'<g transform="translate({ix:.1f} {iy:.1f}) scale({KF:.6f}) translate({-x0:.1f} {-y0:.1f})">'
                f'<path fill="#e7edf5" stroke="#8a95a5" stroke-width="{sw/KF:.1f}" d="{" ".join(path(r["poly"]) for r in rooms)}"/>'
                f'<path fill="#4a596a" fill-rule="nonzero" d="{" ".join(path(l) for l in walls + loops)}"/></g>')
@@ -1284,42 +1393,58 @@ def key_plan(bx, by, axis, code):
                f'font-weight="700" fill="{INK}">KEYPLAN</text></g>')
 
 
-# Door / window schedule to the right of the plan.
+# Door / window schedule against the title column, in sched_cols columns (a layout table, see the furniture schedule).
 if openings:
-    tx, ty = x1 + pad + unit * 2, y0 - lfs * 1.6
-    w_ = SCHED_W
-    cols = opening_cols
-    opening_view = (tx - unit, ty - lfs * 1.2, w_ + unit * 2, unit * (7 + len(openings) * 2.1))
-    out.append(f'<g id="opening-schedule" data-view-name="문 · 창 일람표" '
-               f'data-box="{opening_view[0]:.1f} {opening_view[1]:.1f} {opening_view[2]:.1f} {opening_view[3]:.1f}" '
-               f'fill="{INK}" font-size="{opening_fs:.0f}"><text data-edit="P:일람표:제목" x="{tx:.1f}" y="{ty:.1f}" font-weight="700" '
-               f'font-size="{fs*.74:.0f}">문 · 창 일람표</text>')
-    for c, label_ in zip(cols, ('번호', '종류', '폭 × 높이', '하단')):
-        out.append(f'<text data-edit="P:일람표:머리글:{label_}" x="{tx+c:.1f}" y="{ty+unit*2.6:.1f}" fill="#4a596a">{label_}</text>')
+    tx, step = SCHED_X + unit, SCHED_W + SCHED_GAP
+    head_h = lfs * 1.2 + unit * 3.9
+    out.append(f'<g id="opening-schedule" data-view-name="문 · 창 일람표" data-layout-name="문 · 창 일람표" '
+               f'data-box="{SCHED_X:.1f} {SCHED_Y:.1f} {SCHED_BOX_W:.1f} {SCHED_BOX_H:.1f}" '
+               f'{table_meta(SCHED_W, unit * 2.1, head_h, SCHED_GAP, unit, unit * 3.1 - lfs * 1.2)} '
+               f'fill="{INK}" font-size="{opening_fs:.0f}">'
+               f'<g data-part="title" transform="translate({tx:.1f} {SCHED_Y:.1f})"><text data-edit="P:일람표:제목" x="0" y="{lfs * 1.2:.1f}" '
+               f'font-weight="700" font-size="{fs*.74:.0f}">문 · 창 일람표</text></g>')
+    for k in range(sched_cols):
+        out.append(f'<g data-part="head" transform="translate({tx + k * step:.1f} {SCHED_Y:.1f})">')
+        for c, label_ in zip(opening_cols, ('번호', '종류', '폭 × 높이', '하단')):
+            # one key for a header in every column: renaming it renames them all
+            out.append(f'<text data-edit="P:일람표:머리글:{label_}" x="{c:.1f}" y="{lfs * 1.2 + unit * 2.6:.1f}" fill="#4a596a">{label_}</text>')
+        out.append('</g>')
     for i, item in enumerate(openings):
-        yy = ty + unit * (5.2 + i * 2.1)
-        out.append(f'<path d="M{tx:.1f},{yy-unit*1.3:.1f} H{tx+w_:.1f}" stroke="#c4ccd8" stroke-width="{sw*.6:.1f}"/>'
-                   f'<text x="{tx+cols[0]:.1f}" y="{yy:.1f}">{item["id"]}</text>'
-                   f'<text x="{tx+cols[1]:.1f}" y="{yy:.1f}">{"문" if item["kind"] == "door" else "창"}</text>'
-                   f'<text x="{tx+cols[2]:.1f}" y="{yy:.1f}">{fmt(item["width"])} × {fmt(item["height"])}</text>'
-                   f'<text x="{tx+cols[3]:.1f}" y="{yy:.1f}">{fmt(item["base"])}</text>')
+        k, r = divmod(i, sched_rows)
+        out.append(f'<g data-part="cell" transform="translate({tx + k * step:.1f} {SCHED_Y + head_h + r * unit * 2.1:.1f})">'
+                   f'<path data-stretch="1" d="M0,0 H{SCHED_W:.1f}" stroke="#c4ccd8" stroke-width="{sw*.6:.1f}"/>'
+                   f'<text x="{opening_cols[0]:.1f}" y="{unit * 1.3:.1f}">{item["id"]}</text>'
+                   f'<text x="{opening_cols[1]:.1f}" y="{unit * 1.3:.1f}">{"문" if item["kind"] == "door" else "창"}</text>'
+                   f'<text x="{opening_cols[2]:.1f}" y="{unit * 1.3:.1f}">{fmt(item["width"])} × {fmt(item["height"])}</text>'
+                   f'<text x="{opening_cols[3]:.1f}" y="{unit * 1.3:.1f}">{fmt(item["base"])}</text></g>')
     out.append('</g>')
-caption(x0, y1 + pad + unit * 5.3, 'FLOOR PLAN', '1/100', 'P')
+caption(x0, BY1 + unit * 5.3, 'FLOOR PLAN', '1/100', 'P')
 sheet_frame(sheet_x, sheet_y0, 'D - 01', '평면도', ' data-edit="P:도면 제목"', 'P', f'1 / {n_sheets}')
 
+# Elevation sheets fill their border too: the elevation at the largest usual scale that fits (on a sheet printed at
+# 1/100 a 1/50 view is drawn twice as large; its text and line sizes stay those of the other sheets), centred above a
+# band along the bottom with the caption and the key plan (both can be moved in the viewer). The view is drawn in its
+# own coordinates inside <g data-elev-scale transform="translate scale">.
+STD_SCALES = (1, 4 / 3, 2, 10 / 3, 5)                        # 1/100, 1/75, 1/50, 1/30, 1/20
 for idx, (code, title, axis, view, placements, measures) in enumerate(elevations, 1):
     sx_, sy_ = sheet_pos[idx]
-    cw, chh = ev_sizes[idx - 1]
-    cx0 = sx_ + FRAME + (area_w - cw) / 2
-    cy0 = sy_ + FRAME + (area_h - chh) / 2
+    AX, AY = sx_ + FRAME, sy_ + FRAME
+    cap_name = f'ELEVATION {code}'
+    band_h = BAND_H - GAP
+    f_ = max([1] + [c for c in STD_SCALES if view['w'] * c + 2 * pad <= area_w
+                    and view['d'] * c + 2 * pad <= area_h - band_h - GAP])
+    dw, dh = view['w'] * f_ + 2 * pad, view['d'] * f_ + 2 * pad
+    top_h = area_h - band_h - GAP
+    ox, oy = AX + (area_w - dw) / 2, AY + max(0, (top_h - dh) / 2)  # drawing block corner on the sheet
+    band_y = AY + area_h - band_h
+    saved_sizes = unit, fs, sw, pad
+    unit, fs, sw, pad = unit / f_, fs / f_, sw / f_, pad / f_       # sizes inside the scaled view: as on paper
     vx, vy = view['xmin'], view['ymin']
-    left = cx0 + (cw - view['w']) / 2
-    top = cy0 + pad
+    left, top = pad, pad
     right, bottom = left + view['w'], top + view['d']
     bounds = (left, top, right, bottom)
     dx, dy = left - vx, top - vy
-    name_attr = (f' data-view-name="{title}" data-code="{code}" data-edit="{code}:도면 제목" '
-                 f'data-box="{sx_:.1f} {sy_:.1f} {sheet_w:.1f} {sheet_h:.1f}"')
+    out.append(f'<g data-elev-scale="{f_:.4f}" transform="translate({ox:.1f} {oy:.1f}) scale({f_:.6f})">')
     out.append(f'<g data-elevation="{html.escape(title, quote=True)}" '
                f'transform="translate({dx:.2f} {dy:.2f})" stroke-linejoin="round">'
                f'<path fill="none" stroke="#838e9e" stroke-width="{sw:.1f}" d="{" ".join(path(l) for l in view["loops"])}"/>'
@@ -1368,8 +1493,13 @@ for idx, (code, title, axis, view, placements, measures) in enumerate(elevations
     floor_y = dy - z0 * MM
     out.append(f'<path d="M{left:.1f},{floor_y:.1f} H{right+unit*1.3:.1f}" stroke-dasharray="{unit*.28:.1f} {unit*.18:.1f}"/>'
                f'<text x="{right+unit*1.5:.1f}" y="{floor_y:.1f}" stroke="none" font-size="{fs*.58:.1f}">±0</text></g>')
-    caption(cx0 + unit * .5, cy0 + chh - unit * 3, f'ELEVATION {code}', '1/100', code)
-    key_plan(cx0 + cw - KBOX_W, cy0 + chh - KBOX_H, axis, code)
+    out.append('</g>')
+    unit, fs, sw, pad = saved_sizes
+    # bottom band: caption on the left, key plan on the right
+    caption(AX + unit * .5, band_y + band_h - unit * 3, cap_name, f'1/{round(100 / f_)}', code)
+    key_plan(AX + area_w - KBOX_W, AY + area_h - KBOX_H, axis, code)
+    name_attr = (f' data-view-name="{title}" data-code="{code}" data-edit="{code}:도면 제목" '
+                 f'data-box="{sx_:.1f} {sy_:.1f} {sheet_w:.1f} {sheet_h:.1f}"')
     sheet_frame(sx_, sy_, f'E - {idx:02d}', title, name_attr, code, f'{idx + 1} / {n_sheets}')
 out.append(f'<!-- corner_gaps {n_corner_gaps} -->')
 out.append('</svg>')
