@@ -43,6 +43,22 @@ SEAM = os.environ.get('ISM_SEAM', '0') == '1'
 t_start = time.perf_counter()
 
 
+def _cpus():
+    """CPU quota of this container (cgroup cpu.max), else the CPUs this process may run on."""
+    try:
+        q, period = open('/sys/fs/cgroup/cpu.max').read().split()
+        if q != 'max':
+            return max(1, int(int(q) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+
+
+# ISM_THREADS: threads for the id raster (one sheet each) and the blur (one block of texels each). numpy drops
+# the GIL in the array work, and every thread writes its own sheet / texels, so the result is the same bits.
+THREADS = max(1, int(os.environ.get('ISM_THREADS', '0')) or min(_cpus(), 8))
+
+
 def mem(tag):
     """resident / peak memory (GB) at a step: where a heavy floorplan peaks"""
     try:
@@ -135,8 +151,8 @@ def raster_ids(tile, w, h):
     tri_face = np.repeat(faces, n)
     k = np.arange(len(tri_face)) - np.repeat(np.cumsum(n) - n, n)   # triangle number inside its face
     first = ls[tri_face]
-    P = (uv.astype(np.float64) - (ox, oy)) * (w, h)
-    a, b, c = P[first], P[first + 1 + k], P[first + 2 + k]
+    # only this sheet's corners in float64 (was the whole UV layer per sheet: 0.9 GB on a 19 M-face office)
+    a, b, c = ((uv[i].astype(np.float64) - (ox, oy)) * (w, h) for i in (first, first + 1 + k, first + 2 + k))
     d = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
     sgn = np.sign(d)
     # edges p -> q with the inside on the left (counter-clockwise after the sign)
@@ -317,7 +333,9 @@ if ID is None:
     if use_bake:
         ID, t_bake = bake_ids()
     else:
-        ID = {t: raster_ids(t, *SIZES[t]) for t in tiles}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(THREADS) as ex:
+            ID = dict(zip(tiles, ex.map(lambda t: raster_ids(t, *SIZES[t]), tiles)))
 if cfile and cache_needs_write:
     os.makedirs(CACHE, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=CACHE, suffix='.npz', delete=False) as tmp:
@@ -388,8 +406,9 @@ def smooth_selected(rgb, ids, wgt):
                 gaussian = np.exp(-distance_squared / (2 * SIGMA * SIGMA))
                 offsets.append((dy * stride + dx, gaussian))
 
-    # Batch centres so the accumulators and gathered neighbours fit in CPU cache.
-    for start in range(0, rows.size, 65536):
+    # Batch centres so the accumulators and gathered neighbours fit in CPU cache; batches run on THREADS threads
+    # (each writes only its own texels, the sum per texel keeps the offset order).
+    def batch(start):
         y = rows[start:start + 65536]
         x = cols[start:start + 65536]
         centre = (y + radius) * stride + x + radius
@@ -404,6 +423,10 @@ def smooth_selected(rgb, ids, wgt):
         smoothed = acc / np.maximum(wsum, 1e-8)[:, None]
         blend = wgt[y, x, None]
         out[y, x] = rgb[y, x] * (1 - blend) + smoothed * blend
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(THREADS) as ex:
+        list(ex.map(batch, range(0, rows.size, 65536)))
     return out
 
 
