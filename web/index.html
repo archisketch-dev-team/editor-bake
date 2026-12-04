@@ -37,9 +37,8 @@
   // before anything draws: debug panel on/off, and the loading card's progress (window.__pvLoad(share, text))
   (() => {
     const q = new URLSearchParams(location.search);
-    // TEMP (2026-12-04): panel shown by default while the author retunes the look; ?debug=0 hides it.
-    // Back to: q.get('debug') === '1' || localStorage sceneBakeDebug === '1'.
-    let on = q.get('debug') !== '0';
+    let on = q.get('debug') === '1';
+    try { on = on || localStorage.getItem('sceneBakeDebug') === '1'; } catch (e) {}
     if (on) document.documentElement.classList.add('eb-debug');
     let shown = 0, goal = 0.05, t0 = Date.now();
     window.__pvLoad = (share, text) => {
@@ -2118,7 +2117,7 @@ await (async function presentation() {
   const DEBUG_KEY = 'sceneBakeDebug';
   const EMBED = qs.get('embed') === '1';
   const DASH = qs.get('mode') === 'dashboard';
-  let debug = qs.get('debug') !== '0';   // TEMP (2026-12-04): shown by default, see the head script
+  let debug = qs.get('debug') === '1' || localStorage.getItem(DEBUG_KEY) === '1';
   const setDebug = on => {
     debug = on; document.documentElement.classList.toggle('eb-debug', on); errBox.style.opacity = on ? '1' : '0';
     localStorage.setItem(DEBUG_KEY, on ? '1' : '0');
