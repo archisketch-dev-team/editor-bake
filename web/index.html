@@ -228,7 +228,14 @@ const DELIV = manifest.delivery || null;
 // LOD0/1/2 sharing LOD0's UVs and lightmap (pipeline/furn_lod.py). ?lod=0 turns it off; ?lod=1|2 pins a level.
 const LODS = DELIV && DELIV.lods && !qs.get('glb') && qs.get('lod') !== '0' ? DELIV.lods : null;
 let LOD_PIN = LODS && ['1', '2'].includes(qs.get('lod')) ? +qs.get('lod') : null;
-window.__lodPin = v => { LOD_PIN = v; requestRender(); };   // DevTools: pin a level (0/1/2) or null = auto, to compare
+// 화질 '자동' (2026-12-04): 최상(모든 가구 LOD0)에서 시작해, 움직이는 동안 화면이 느리면 상급(거리별) -> 보통 -> 낮음으로
+// 한 단계씩 내린다(governQuality). 폰과 메모리 4 GB 이하 기기는 LOD0 전부가 메모리를 넘길 수 있어 상급에서 시작한다.
+// ?lod= 로 단계를 고정하면 자동은 꺼진다.
+const QUALITY_TIERS = [0, null, 1, 2], QUALITY_NAMES = ['최상', '상급', '보통', '낮음'];
+const QUALITY_START = LOW || (navigator.deviceMemory && navigator.deviceMemory <= 4) ? 1 : 0;
+let qualityAuto = !!LODS && !qs.has('lod'), qualityTier = QUALITY_START, onQualityStep = null;
+if (qualityAuto) LOD_PIN = QUALITY_TIERS[qualityTier];
+window.__lodPin = v => { qualityAuto = false; LOD_PIN = v; requestRender(); };   // DevTools: pin a level (0/1/2) or null = auto, to compare
 // Before / After compare (?ab=<other web dir>/) loads the original PNG sheets on both sides
 // Before / After compare loads the original PNG sheets on both sides; ?ab=..&ktx=1 compares the
 // delivered KTX2 sheets instead (with ?lm=2k: the 2048 sheets)
@@ -1503,7 +1510,8 @@ let flyEnding = false, lodPending = false;
 // A flight (room click, tour) knows where it ends: load the finer LOD files as it starts, so they are there on arrival.
 async function prefetchLods() {
   if (!canLoadLods) return;
-  const levels = LOD_PIN === null ? [1, 0] : [LOD_PIN];
+  // auto quality starting at 최상 also takes LOD1 first: it arrives sooner and is the next step down
+  const levels = LOD_PIN === null || (qualityAuto && LOD_PIN === 0) ? [1, 0] : [LOD_PIN];
   for (const l of levels) {
     const c = LODS ? canonLod[l] : 2;
     if (c < 2 && !lodRequested[c] && !loadingLod) await loadLod(c);
@@ -1861,7 +1869,9 @@ let controlsDragging = false;
 controls.addEventListener('start', () => { controlsDragging = true; });
 controls.addEventListener('change', () => { lastMoveAt = performance.now(); });   // wheel zoom updates inside its handler
 controls.addEventListener('end', () => { controlsDragging = false; captureOnRest = true; requestRender(); });
+let pivotOnRest = null;   // presentation(): after a pan or zoom the pivot moves to what is at the screen centre
 function controlsAtRest() {
+  pivotOnRest?.();
   if (shared.uEnvRoom.value === 1 && (!lastCap || camera.position.distanceTo(lastCap) > 1.0)) captureRoom();
 }
 window.__capture = () => { if (shared.uEnvRoom.value === 1) captureRoom(); };
@@ -2072,6 +2082,24 @@ function autoClip() {
 // ?perf=1: per-frame timings in window.__perf (cull / render incl. GPU via gl.finish, draw calls, shader programs)
 const PERF_LOG = qs.get('perf') === '1' ? (window.__perf = []) : null;
 const gl = renderer.getContext();
+// 화질 자동: 사용자가 움직이는 동안 연달아 그린 프레임 45개의 중앙값이 22 fps보다 느리면 한 단계 내린다. 파일을 읽거나 GPU에
+// 처음 올리는 프레임은 튀므로 평균 대신 중앙값을 쓴다. 내린 뒤 다시 올리지 않는다(오르내리며 화질이 깜빡이지 않게).
+const qualityFrames = [];
+function governQuality(dt) {
+  if (!qualityAuto || qualityTier >= QUALITY_TIERS.length - 1 || !lodState.ready) return;
+  if (!cameraMoving || dt >= 250) return;
+  qualityFrames.push(dt);
+  if (qualityFrames.length < 45) return;
+  qualityFrames.sort((a, b) => a - b);
+  const median = qualityFrames[22];
+  qualityFrames.length = 0;
+  if (median <= 1000 / 22) return;
+  qualityTier++;
+  LOD_PIN = QUALITY_TIERS[qualityTier];
+  console.info(`화질 자동: ${QUALITY_NAMES[qualityTier]} (프레임 중앙값 ${median.toFixed(1)} ms)`);
+  onQualityStep?.();
+  requestRender();
+}
 function renderFrame() {
   renderRequest = 0;
   const changed = controls.update();
@@ -2097,6 +2125,7 @@ function renderFrame() {
   const dt = now - lastT;
   fps = dt < 250 ? (fps * 0.8 + 200 / Math.max(1, dt)) : 0;
   lastT = now;
+  governQuality(dt);
   if (frame === 1 || frame % 10 === 0 || dt >= 250) {
     const i = renderer.info.render;
     $('perf').textContent = `${LOW ? '모바일 모드 · ' : ''}${fps.toFixed(0)} fps · draw ${i.calls} · 삼각형 ${(i.triangles / 1e6).toFixed(2)}M`
@@ -2950,6 +2979,9 @@ await (async function presentation() {
   .schedule-detail-stats div { min-width:0; }
   .schedule-detail-stats dt { color:var(--sub); font-size:11px; }
   .schedule-detail-stats dd { margin:2px 0 0; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
+  .pv-cad-picture { margin:8px 0; aspect-ratio:4 / 3; border:1px solid var(--line); border-radius:8px; background:#fff; overflow:hidden; }
+  .pv-cad-picture img, .pv-cad-thumb.picture img { display:block; width:100%; height:100%; object-fit:contain; }
+  .pv-cad-thumb.picture { padding:2px; overflow:hidden; background:#fff; }
   .schedule-view-title { margin:8px 0 6px; font-size:11px; font-weight:650; color:var(--sub); }
   .schedule-view-list { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
   .schedule-view { min-width:0; padding:7px; border:1px solid var(--line); border-radius:8px; background:#fff; }
@@ -3118,7 +3150,7 @@ await (async function presentation() {
         <div class="pv-orow" id="pvOptPickM"><span class="pv-oi">${ds('cube')}</span><span class="pv-ol">가구 선택</span><button class="pv-sw" id="pvSwPickM" role="switch" aria-checked="true" aria-label="가구 선택"><i></i></button></div></section>
       <h3 class="pv-kicker"><span class="pv-ki">${ds('cube')}</span>렌더링 품질</h3>
       <div class="pv-qcard"><div class="pv-qtop"><label for="pvQuality">화질 단계</label><span class="pv-badge" id="pvBadge">자동</span></div>
-        <div class="pv-selw"><select id="pvQuality"><option value="0">최고 품질</option><option value="auto" selected>높음 · 자동</option><option value="1">보통</option><option value="2">낮음</option></select>${ds('chevron')}</div>
+        <div class="pv-selw"><select id="pvQuality"><option value="best" selected>자동 · 최상부터</option><option value="0">최상</option><option value="auto">상급 · 거리별</option><option value="1">보통</option><option value="2">낮음</option></select>${ds('chevron')}</div>
         <p id="pvWarning" role="status"></p></div>
       <h3 class="pv-kicker"><span class="pv-ki">${ds('sun')}</span>조명 밝기</h3>
       <div class="pv-lcard"><div class="pv-ltop"><span class="pv-ll"><span class="pv-sun">${ds('sun')}</span>장면 밝기</span><output class="pv-lv" id="pvBrightnessValue">75%</output></div>
@@ -3650,21 +3682,30 @@ await (async function presentation() {
     if (!settings.hidden && !settings.contains(e.target) && !options.contains(e.target)) toggleSettings(false);
   });
   quality.disabled = !LODS;
-  quality.value = LOD_PIN === null ? 'auto' : String(LOD_PIN);
+  quality.value = qualityAuto ? 'best' : LOD_PIN === null ? 'auto' : String(LOD_PIN);
   const QUALITY_TEXT = {
-    '0': ['선명도 우선', '먼 곳의 가구까지 선명하게 표시해요. 큰 도면에서는 화면 반응이 느려질 수 있어요.'],
-    auto: ['자동', '보는 거리에 맞춰 알아서 화질을 정해요.'],
-    '1': ['균형', '멀리 있는 가구는 단순하게 표시해 더 가볍게 보여요.'],
-    '2': ['속도 우선', '모든 가구를 단순하게 표시해 가장 가볍게 보여요.'],
+    best: ['자동', '최상 화질로 시작해요. 화면이 느려지면 한 단계씩 낮춰요.'],
+    '0': ['최상', '먼 곳의 가구까지 선명하게 표시해요. 큰 도면에서는 화면 반응이 느려질 수 있어요.'],
+    auto: ['상급', '보는 거리에 맞춰 알아서 화질을 정해요.'],
+    '1': ['보통', '멀리 있는 가구는 단순하게 표시해 더 가볍게 보여요.'],
+    '2': ['낮음', '모든 가구를 단순하게 표시해 가장 가볍게 보여요.'],
   };
   const warn = () => {
-    const [badge, note] = QUALITY_TEXT[quality.value];
+    let [badge, note] = QUALITY_TEXT[quality.value];
+    if (quality.value === 'best') {
+      badge = '자동 · ' + QUALITY_NAMES[qualityTier];
+      if (qualityTier > QUALITY_START) note = `화면이 느려서 ${QUALITY_NAMES[qualityTier]} 화질로 낮췄어요.`;
+      else if (QUALITY_START > 0) note = '이 기기는 상급 화질로 시작해요. 화면이 느려지면 한 단계씩 낮춰요.';
+    }
     el('pvBadge').textContent = badge;
     el('pvWarning').textContent = note;
   };
   warn();
+  onQualityStep = warn;
   quality.onchange = () => {
-    LOD_PIN = quality.value === 'auto' ? null : Number(quality.value);
+    qualityAuto = quality.value === 'best';
+    if (qualityAuto) qualityTier = QUALITY_START;
+    LOD_PIN = qualityAuto ? QUALITY_TIERS[qualityTier] : quality.value === 'auto' ? null : Number(quality.value);
     warn();
     requestRender();
   };
@@ -3683,7 +3724,7 @@ await (async function presentation() {
   };
   fillRange(el('pvBrightness'));
   el('pvReset').onclick = () => {
-    quality.value = 'auto'; quality.onchange();
+    quality.value = LODS ? 'best' : 'auto'; quality.onchange();
     const b = el('pvBloom'); b.checked = bloomDefault; b.onchange({ target:b });
     const r = el('pvBrightness'); r.value = 75; r.oninput({ target:r });
     const f = el('pvFast'); f.checked = true; f.onchange({ target:f });
@@ -4876,10 +4917,27 @@ await (async function presentation() {
       const image = width > height * 4 ? miniView(item, null, '평면').querySelector('svg') || svg : svg;
       return image?.cloneNode(true);
     };
+    // the first picture: the product's main preview image, the one made when its 3D model was uploaded (the planner
+    // shows the same; scene_info previews, pipeline/product_previews.py). A box keeps the drawing until it has loaded.
+    const previewUrl = item => {
+      const id = item.row.dataset.product || item.targets.find(member => member.piece)?.piece.p.id;
+      return id ? info?.previews?.[id] || null : null;
+    };
+    const withPreview = (box, item) => {
+      const url = previewUrl(item);
+      if (!url) return box;
+      const img = new Image();
+      img.alt = ''; img.decoding = 'async';
+      img.onload = () => { box.classList.add('picture'); box.replaceChildren(img); };
+      img.src = url;
+      return box;
+    };
     const summaryThumb = el('pvCadSummaryThumb');
+    summaryThumb.classList.remove('picture');
     const compactItem = phone && cadPane === 'selection' && cadHeight === 'compact' && grouped.get(cadSelection?.scheduleKey);
     const compactImage = compactItem && previewImage(compactItem, miniView(compactItem, '실내 정면도', '정면'));
     summaryThumb.replaceChildren(...(compactImage ? [compactImage] : []));
+    if (compactItem) withPreview(summaryThumb, compactItem);
     if (expandedItem) {
       const roomText = filter.value ? roomShown(filter.value) : expandedItem.roomNames
         .map(room => roomShown(room) + ' · x ' + expandedItem.roomCounts[room] + ' EA').join(' / ');
@@ -4900,11 +4958,17 @@ await (async function presentation() {
         thumb.setAttribute('aria-hidden', 'true');
         const image = previewImage(expandedItem, front);
         if (image) thumb.append(image);
+        withPreview(thumb, expandedItem);
         const copy = h('div');
         copy.append(heading, stats);
         summary.append(thumb, copy);
         selectedDetail.append(summary);
-      } else selectedDetail.append(heading, stats);
+      } else {
+        // desktop: the product picture first, under the name, then the sizes and the drawings
+        const picture = h('div', 'pv-cad-picture');
+        picture.setAttribute('role', 'img'); picture.setAttribute('aria-label', expandedItem.name + ' 상품 이미지');
+        selectedDetail.append(heading, previewUrl(expandedItem) ? withPreview(picture, expandedItem) : '', stats);
+      }
       const views = h('div', 'schedule-view-list');
       views.append(front, miniView(expandedItem, '실내 우측면도', '측면'));
       selectedDetail.append(txt('p', 'schedule-view-title', '정면 · 측면 보기'), views);
@@ -5430,6 +5494,27 @@ await (async function presentation() {
     eye.y = Math.max(eye.y, 0.6);
     return { eye, target: look, fov };
   }
+  // 회전 중심 (2026-12-04): 가구·공간을 고르면 그 자리가 회전 중심이 되는데, 그 뒤 이동(팬)하거나 확대·축소해도 중심이 처음
+  // 자리에 남아 엉뚱한 곳을 축으로 돌았다. 이동·확대가 끝나 카메라가 멈추면 화면 가운데에 보이는 면으로 중심을 옮긴다.
+  // 카메라가 보는 방향 위에서만 옮기므로 화면은 그대로다. 돌리기만 한 경우와 평면도·CAD·비행·투어 중에는 그대로 둔다.
+  let gesture = null;
+  controls.addEventListener('start', () => {
+    gesture = { target: controls.target.clone(), dist: camera.position.distanceTo(controls.target) };
+  });
+  pivotOnRest = () => {
+    const g = gesture; gesture = null;
+    if (!g || fly || touring || cad.on || mode === 'plan') return;
+    const dist = camera.position.distanceTo(controls.target);
+    if (controls.target.distanceTo(g.target) < 0.02 && Math.abs(dist - g.dist) < g.dist * 0.02) return;   // a turn only
+    const dir = controls.target.clone().sub(camera.position).normalize();
+    ray.set(camera.position, dir); ray.near = camera.near; ray.far = camera.far;
+    const hit = ray.intersectObjects(visibleMeshes(), false).find(h => h.object.visible && h.object.isMesh
+      && !(h.object.material?.transparent && h.object.material.opacity < 0.5));   // see through glass
+    ray.near = 0;
+    if (!hit || hit.distance < Math.max(controls.minDistance, 0.2) || hit.distance > controls.maxDistance) return;
+    controls.target.copy(camera.position).addScaledVector(dir, hit.distance);
+    controls.update();
+  };
   // outline of the selected piece: the silhouette of its box on screen (an SVG over the picture)
   const _c = new THREE.Vector3(), svgSel = el('pvSel'), tag = el('pvTag');
   function drawSel() {
