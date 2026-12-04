@@ -107,11 +107,20 @@ EB_LOD0_ERROR="${EB_LOD0_ERROR-0.001}"
 # Parts no ray can see from outside their mesh (inner rails, frames) go too (glb-lod-optimizer hidden_parts.py).
 # Millimetres; the scene unit is 0.1 m. 0 keeps every part.
 DROP_PART=$(awk -v mm="${EB_DROP_PART_MM:-15}" 'BEGIN { printf "%g", mm / 100 }')
+# LOD0 keeps the uploaded mesh (2026-12-04, quality over triangle count): meshes of EB_LOD0_KEEP_MAX_TRIS triangles or
+# fewer stay exactly as uploaded (no part drop, no decimation); heavier ones lose only hidden parts and are simplified
+# within EB_LOD0_ERROR with every UV seam locked (build_reduced_blend.py REDUCE_KEEP_MAX_TRIS). 0 = the old rule
+# (bolt drop + permissive decimation of every mesh). The BDCG office: 16.6 M placed triangles -> about 29 M.
+# EB_LOD0_PLACED_BUDGET bounds the bake memory (alpha_bake peak 23.7 GB of 28 at 16.6 M placed): over it, the kept
+# meshes with the most placed triangles get the same UV-locked, shading-guarded reduction until the scene fits. 0 = off.
+LOD0_KEEP="${EB_LOD0_KEEP_MAX_TRIS-100000}"
+LOD0_BUDGET="${EB_LOD0_PLACED_BUDGET-18000000}"
 LOD_TOOL="${EB_LOD_TOOL:-$HOME/.local/webopt/glb-lod-optimizer}"
 if [ -n "$EB_LOD0_ERROR" ]; then
   L0="$R/lod0/scene.lod0.blend"
   K_L0=$(key "$SRC_SCENE" "$LOD_TOOL/scripts/build_reduced_blend.py" "$LOD_TOOL/scripts/hidden_parts.py" "$LOD_TOOL/scripts/geometry_glb.js" \
-    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}" "drop $DROP_PART" "scene ${EB_LOD0_SCENE_MIN_TRIS:-5000000}")
+    "$LOD_TOOL/src/geometry-budget.js" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}" "drop $DROP_PART" "scene ${EB_LOD0_SCENE_MIN_TRIS:-5000000}" \
+    "keep ${LOD0_KEEP:-0}" "budget ${LOD0_BUDGET:-0}")
   if want space_unwrap && fresh lod0 "$K_L0" "$L0"; then
     require_file "$SRC_SCENE" "scene for LOD0"
     mkdir -p "$R/lod0"; rm -f "$L0" "$L0.json"          # the script refuses to overwrite
@@ -120,6 +129,7 @@ if [ -n "$EB_LOD0_ERROR" ]; then
     # EB_LOD0_SCENE_MIN_TRIS (5 M): a scene with fewer placed triangles keeps its meshes (bolts / hidden parts still go).
     # The reduction took a 415 k-triangle flat to 94 k (130 k-face sofa -> 10 %, faceted cushions, 2026-11-25).
     step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" REDUCE_SCENE_MIN_TRIS="${EB_LOD0_SCENE_MIN_TRIS:-5000000}" \
+      REDUCE_KEEP_MAX_TRIS="${LOD0_KEEP:-0}" REDUCE_KEEP_PLACED_BUDGET="${LOD0_BUDGET:-0}" \
       REDUCE_CACHE="${EB_LOD0_CACHE-${EB_MODEL_CACHE:+$EB_MODEL_CACHE/lod0}}" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
       --python "$LOD_TOOL/scripts/build_reduced_blend.py" -- "$L0" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}"
     require_file "$L0" "LOD0 scene"
