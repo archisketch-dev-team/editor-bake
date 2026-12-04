@@ -166,10 +166,11 @@ def _back_copy(me, mask, uvname, name):
 
 
 def _spatial_groups(me, obj, cap, reach, occ_cap):
-    """Heavy scenes: whole furniture pieces in groups of at most cap faces, split by position (k-d halves along
-    the longer side), each with the nearby pieces (boxes within reach) as shadow casters, nearest first, at most
-    occ_cap faces. A probe bake then holds one group, its back copy and its neighbours instead of the whole
-    furniture mesh: 20 M faces in Cycles passed the 18 GB memory limit (1p-kTB62TB6DyX4-mV4jFA)."""
+    """Heavy scenes: whole furniture pieces in groups of at most cap faces, split by position into about
+    ceil(faces / cap) parts of even size (k-d cuts along the longer side), each with the nearby pieces (boxes
+    within reach) as shadow casters, nearest first, at most occ_cap faces. A probe bake then holds one group,
+    its back copy and its neighbours instead of the whole furniture mesh: 20 M faces in Cycles passed the
+    18 GB memory limit (1p-kTB62TB6DyX4-mV4jFA)."""
     nf = len(me.polygons)
     if 'lm_piece' in me.attributes:
         piece = np.empty(nf, np.int32); me.attributes['lm_piece'].data.foreach_get('value', piece)
@@ -187,15 +188,25 @@ def _spatial_groups(me, obj, cap, reach, occ_cap):
     faces_of = np.bincount(piece, minlength=npc)
     mid = (lo + hi) / 2
 
-    def split(ids):
-        if faces_of[ids].sum() <= cap or len(ids) == 1:
+    def split(ids, n=1):
+        # n parts, cut at nl / n of the faces (nl = n // 2). Halving until a part fit could double the group
+        # count: BDCG dev at an 850 k cap made 30 groups (median 435 k faces) where 17 near-cap parts hold the
+        # same faces, and BDCG production probed 32 groups. Every group pays its own copies, shadow casters and
+        # Cycles sessions.
+        n = max(n, -(-int(faces_of[ids].sum()) // cap))
+        if n == 1 or len(ids) == 1:
             return [ids]
         ext = hi[ids].max(0) - lo[ids].min(0)
         ax = int(np.argmax(ext[:2]))                   # floor plan axes only
         o = ids[np.argsort(mid[ids, ax], kind='stable')]
         c = np.cumsum(faces_of[o])
-        k = int(np.clip(np.searchsorted(c, c[-1] / 2), 1, len(o) - 1))
-        return split(o[:k]) + split(o[k:])
+        nl = n // 2
+        t = c[-1] * nl / n
+        k = int(np.searchsorted(c, t))                 # c[k - 1] < t <= c[k]
+        if k < len(o) and c[k] - t <= t - (c[k - 1] if k else 0):
+            k += 1                                     # the piece across the cut goes left when that is closer
+        k = int(np.clip(k, 1, len(o) - 1))
+        return split(o[:k], nl) + split(o[k:], n - nl)
 
     order = np.argsort(piece, kind='stable')
     bounds = np.r_[0, np.cumsum(faces_of)]
@@ -308,6 +319,12 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     t_bake = 0.0
     clear_keep = scene.render.bake.use_clear
     scene.render.bake.use_clear = False
+    # The probe reads one texel per face (its UV centre); the bake margin only fills texels no face covers.
+    # ADJACENT_FACES (the lightmap's margin) rasterizes the faces of every tile for that: 21 % of the probe bake
+    # time on BDCG dev, while EXTEND gave the same flipped and sheet faces (0 of 2.57 M differ; a seed change
+    # moved 34 k flipped faces).
+    margin_keep = scene.render.bake.margin_type
+    scene.render.bake.margin_type = 'EXTEND'
     hide_keep = obj.hide_render
     fa = np.zeros(nf, np.float32); fb = np.zeros(nf, np.float32)
     sizes = []
@@ -363,6 +380,7 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     print('ORIENT_PROBE_TILES', probe_tile_count, 'of', len(groups) * full_tile_count, flush=True)
     scene.cycles.samples = spp
     scene.render.bake.use_clear = clear_keep
+    scene.render.bake.margin_type = margin_keep
     for m in mats:
         m.node_tree.nodes['BAKE_TARGET'].image = keep[m.name]
     # region vote (area weighted)
