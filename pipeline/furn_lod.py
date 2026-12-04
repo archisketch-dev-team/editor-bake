@@ -47,11 +47,8 @@ ERRORS = {'lod1': float(os.environ.get('EB_LOD1_ERROR', '0.002')),
           'lod2': float(os.environ.get('EB_LOD2_ERROR', '0.006'))}
 RATIO = float(os.environ.get('EB_LOD_RATIO', '0.5'))          # triangles of a level / the level it is built from
 SOURCE = {'lod1': 'lod0', 'lod2': 'lod1'}
-# Seam mode per level (see the docstring). LOD1 keeps the lightmap-island borders (seen fairly close, must not
-# read black). LOD2 frees them (EB_LOD2_MODE, default --permissive): with lightmap-lock the 19 M-face office kept
-# 88 % of LOD0 at LOD2 (2026-11-24, 27 M locked vertices), so far views were as heavy as close ones. Its faces may
-# now cross an island gap, which reads the filled gap (combined_post.py fill, EB_FURN_LM_ZERO=classify) instead of
-# the black buried texels of 2026-11-22; a little darkening is accepted at this distance.
+# Seam mode per level (see the docstring). History: LOD2 ran --permissive from 2026-11-24 (with lightmap-lock the
+# 19 M-face office kept 88 % of LOD0 at LOD2, 27 M locked vertices), then --lightmap-lock like LOD1.
 # --uv-lock (2026-12-04, user: keep the UVs and the form, quality over triangle count): the borders of every UV set
 # are locked, texture islands as well as lightmap islands. --lightmap-lock let texture-UV seams move, so a face could
 # span two texture islands (stretched / swapped wood grain and fabric). Normal-only splits stay free, held by
