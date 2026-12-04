@@ -509,7 +509,7 @@ blocks_by_key, shapes = {}, []
 block_geometry = {}
 
 
-def place(cls, name, placement, M, key, local_geometry):
+def place(cls, name, placement, M, key, local_geometry, product=''):
     spec = key
     rz, shape, xf = frame(M)
     key = (key, shape)
@@ -535,7 +535,7 @@ def place(cls, name, placement, M, key, local_geometry):
     poly = hull(xf_apply(xf, blk['hull']))
     if len(poly) >= 3 and area_mm2(poly) > 2500:       # skip specks under 5 x 5 cm
         shapes.append({'kind': 'opening' if cls in OPENING else 'furniture', 'name': name, 'poly': poly,
-                       'xf': xf, 'block': blk, 'placement': placement, 'spec': spec,
+                       'xf': xf, 'block': blk, 'placement': placement, 'spec': spec, 'product': product,
                        'room': room_for_placement.get(str(placement), ''), 'z': M[2, 3] * MM,
                        'top': blk['zmax'] / MM + M[2, 3]})
 
@@ -631,7 +631,7 @@ for top in (items.children if items else []):
             symbols.append(sym)
             continue
     place(cls, name, top.name, M, ('item', prop(top, 'id') or name.strip(), cls, material_signature(meshes)),
-          lambda meshes=meshes, M=M: gather(meshes, np.linalg.inv(M)))
+          lambda meshes=meshes, M=M: gather(meshes, np.linalg.inv(M)), prop(top, 'id'))
 for inst in bpy.context.scene.objects:
     if inst.instance_type != 'COLLECTION' or not inst.instance_collection or inst.hide_render:
         continue
@@ -651,7 +651,8 @@ for inst in bpy.context.scene.objects:
         record_opening(cls, name, M, local @ M[:3, :3].T + M[:3, 3], triangles)
     placement = inst.name
     product = (prop(src, 'id') if src else '') or col.name
-    place(cls, name, placement, M, ('col', product, cls, material_signature(meshes)), lambda meshes=meshes: gather(meshes))
+    place(cls, name, placement, M, ('col', product, cls, material_signature(meshes)), lambda meshes=meshes: gather(meshes),
+          prop(src, 'id') if src else '')
 
 # One number per product name and size, shown on the plan and in the furniture schedule.
 # drawn low to high: a rug first, the armchair standing on it over the rug
@@ -668,7 +669,7 @@ def furniture_key(sh):
 kinds = {}
 for sh in furn:
     key = furniture_key(sh)
-    k = kinds.setdefault(key, {'count': 0, 'name': sh['name'], 'rooms': {}, **sh['block']})
+    k = kinds.setdefault(key, {'count': 0, 'name': sh['name'], 'rooms': {}, 'product': sh['product'], **sh['block']})
     k['count'] += 1
     room = sh['room'] or '미분류'
     k['rooms'][room] = k['rooms'].get(room, 0) + 1
@@ -1249,7 +1250,8 @@ if order:
                    f'data-name="{html.escape(k["name"], quote=True)}" '
                    f'data-room="{html.escape(room_names[0], quote=True)}" '
                    f'data-room-counts="{html.escape(room_counts, quote=True)}" '
-                   f'data-size="{html.escape(size, quote=True)}" data-count="{k["count"]}">'
+                   f'data-size="{html.escape(size, quote=True)}" data-count="{k["count"]}" '
+                   f'data-product="{html.escape(str(k["product"] or ""), quote=True)}">'   # product id: viewer's picture
                    f'<title>{html.escape(k["name"])} × {k["count"]} · {html.escape(size)}</title>'
                    f'<rect data-stretch="1" x="0" y="0" width="{furniture_col_w:.0f}" height="{furniture_row_h:.0f}" '
                    f'rx="{lfs * .12:.1f}" fill="#fff" stroke="#cbd2dd" stroke-width="{sw * .7:.1f}"/>'

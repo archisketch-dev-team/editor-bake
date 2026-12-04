@@ -228,6 +228,10 @@ LOGO_ENTERPRISE="${BAKE_SOURCE_ENTERPRISE:-${SHOT_ENTERPRISE:-}}"
 [ "$LOGO_ENTERPRISE" != - ] || LOGO_ENTERPRISE=
 python3 "$EB/pipeline/enterprise_logo.py" "$API" "$CDN" "$LOGO_ENTERPRISE" "$RUN/web" \
   || echo "enterprise logo failed (CAD sheet without logo)" >&2
+# Each product's main preview image (the one made when its 3D model was uploaded) into scene_info.json, for the
+# first picture of the viewer's CAD product detail. Optional: without it the detail shows the drawing.
+python3 "$EB/pipeline/product_previews.py" "$API" "$CDN" "$RUN/web" \
+  || echo "product previews failed (CAD detail without pictures)" >&2
 
 if [ "${BAKE_PUBLISH:-1}" = 0 ]; then
   printf '%s\t%s\t%s\t%s\tscene %ss\tbake %ss\tpeak %sGB\tlocal %s\n' "$(date -Is)" "$ENV_NAME" "$PROJECT" "$UUID" \
