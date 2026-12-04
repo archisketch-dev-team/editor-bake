@@ -3,6 +3,8 @@
 A bake worker keeps no logs after a success, so this goes into metadata/bake_timing.json ("fixes") next to the
 timings. Reading a production bake's result then shows if the ceiling flush, the anisotropic UV re-unwrap and the
 plan corner fill took effect, and how much memory the Blender processes peaked at, without the original logs.
+It also keeps where the furniture bake phases spent their time (Cycles sync / device / sampling per phase, and the
+inside-out probe's groups), so a slow production phase can be traced without its logs.
 """
 import ast
 import json
@@ -66,6 +68,45 @@ def peak_memory(logs):
     return peak
 
 
+def orientation(logs):
+    """The inside-out probe (orient_probe.py): spatial groups, its own Cycles bake seconds, region vote and total."""
+    for path in sorted(logs.glob('bake_*.blender.log')):
+        text = path.read_text(errors='replace')
+        info = re.search(r'^ORIENT (\{.*\})$', text, re.M)
+        if not info:
+            continue
+        try:
+            report = ast.literal_eval(info.group(1))
+        except (ValueError, SyntaxError):
+            return {}
+        groups = re.search(r'^ORIENT_PROBE_GROUPS (\d+) ', text, re.M)
+        if groups:
+            report['groups'] = int(groups.group(1))
+        return report
+    return {}
+
+
+def bake_calls(qa):
+    """Per furniture bake phase, over the setup and page processes (qa/bake_timing_furniture_*.json): wall seconds,
+    Cycles bake calls and their scene sync, BVH / device upload and sampling seconds, and the rest of the phase
+    (mesh copies, image files, Python) as other. Tells where a slow phase such as orient_probe spends its time."""
+    out = {}
+    for path in sorted(qa.glob('bake_timing_furniture_*.json')):
+        try:
+            phases = json.loads(path.read_text()).get('phases') or []
+        except (OSError, ValueError):
+            continue
+        for phase in phases:
+            sums = out.setdefault(phase.get('name', '?'), dict.fromkeys(('wall', 'sync', 'device', 'sampling', 'other'), 0.0))
+            sums['calls'] = sums.get('calls', 0) + len(phase.get('calls') or [])
+            sums['wall'] += phase.get('wall') or 0
+            sums['other'] += phase.get('other') or 0
+            for call in phase.get('calls') or []:
+                for key in ('sync', 'device', 'sampling'):
+                    sums[key] += call.get(key) or 0
+    return {name: {k: round(v, 1) if isinstance(v, float) else v for k, v in sums.items()} for name, sums in out.items()}
+
+
 def plan_corner_gaps(plan_svg):
     """Wall-corner gaps filled in the CAD plan (the white triangles); scene_plan.py leaves a comment in plan.svg."""
     if plan_svg.is_file():
@@ -78,7 +119,8 @@ def plan_corner_gaps(plan_svg):
 def bake_fix_report(logs, plan_svg):
     report = {}
     for key, value in (('ceiling_flush', ceiling_flush(logs)), ('furniture_uv', furniture_uv(logs)),
-                       ('peak_memory', peak_memory(logs)), ('plan_corner_gaps', plan_corner_gaps(plan_svg))):
+                       ('peak_memory', peak_memory(logs)), ('plan_corner_gaps', plan_corner_gaps(plan_svg)),
+                       ('orientation', orientation(logs)), ('furniture_bake_calls', bake_calls(logs.parent / 'qa'))):
         if value or value == 0:
             report[key] = value
     return report

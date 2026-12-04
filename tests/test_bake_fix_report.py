@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -48,3 +49,24 @@ def test_unparsable_detail_does_not_break_the_report(tmp_path):
     write(tmp_path / 'furn_unwrap.log', FURN_UV.format(i=0, method='reunwrap_aniso', detail="{'aniso': <bad}"))
     assert bake_fix_report(tmp_path, tmp_path / 'plan.svg') == {
         'furniture_uv': {'models': 1, 'methods': {'reunwrap_aniso': 1}}}
+
+
+def test_orientation_and_bake_calls(tmp_path):
+    logs, qa = tmp_path / 'logs', tmp_path / 'qa'
+    logs.mkdir(); qa.mkdir()
+    write(logs / 'bake_furniture_setup.blender.log',
+          "ORIENT_PROBE_GROUPS 3 faces / shadow casters [(1, 0)]\n"
+          "ORIENT {'probe_bake_s': 7.8, 'regions_s': 0.5, 'total_s': 12.3, 'probe_light_paths': 'scene'}\n")
+    call = {'sync': 0.1, 'device': 2.0, 'sampling': 0.5, 'tiles_sampling': [0.5]}
+    write(qa / 'bake_timing_furniture_setup.json', json.dumps({'phases': [
+        {'name': 'orient_probe', 'calls': [call, call], 'wall': 12.0, 'other': 6.0},
+        {'name': 'setup', 'calls': [], 'wall': 0.4}]}))
+    write(qa / 'bake_timing_furniture_page0.json', json.dumps({'phases': [
+        {'name': 'combined_bake', 'calls': [call], 'wall': 60.0, 'other': 12.0}]}))
+    write(qa / 'bake_timing_furniture_page2.json', 'not json')
+    report = bake_fix_report(logs, tmp_path / 'plan.svg')
+    assert report['orientation'] == {'probe_bake_s': 7.8, 'regions_s': 0.5, 'total_s': 12.3,
+                                     'probe_light_paths': 'scene', 'groups': 3}
+    calls = report['furniture_bake_calls']
+    assert calls['orient_probe'] == {'wall': 12.0, 'sync': 0.2, 'device': 4.0, 'sampling': 1.0, 'other': 6.0, 'calls': 2}
+    assert calls['combined_bake']['calls'] == 1 and calls['setup']['calls'] == 0
