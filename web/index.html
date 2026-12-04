@@ -15,8 +15,10 @@
   #ui label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
   #ui input[type=range] { flex: 1; }
   #stat { margin-top: 6px; color: #9aa0a6; white-space: pre-line; }
-  /* the tuning panel is the author's look-dev setting: hidden for users (?debug=1 / Shift+D shows it) */
-  html.eb-debug #ui { display: block; }
+  /* the tuning panel is the author's look-dev setting: hidden for users (?debug=1 / Shift+D shows it).
+     Beside the room list (pvSide, z 5, 252 px) and under the top bar (56 px): at 10/10 it sat behind both. */
+  html.eb-debug #ui { display: block; z-index: 7; top: 66px; left: 262px; max-height: calc(100vh - 76px); }
+  #ui #copyLook { width: 100%; margin: 4px 0 8px; padding: 5px; border: 0; border-radius: 4px; background: #3d3df5; color: #fff; cursor: pointer; }
   /* first load: a small card with steps and a bar instead of an empty grey screen */
   #pvLoad { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
             background: radial-gradient(circle at 50% 40%, #eceef1, #d5d6d8); transition: opacity .6s;
@@ -35,8 +37,9 @@
   // before anything draws: debug panel on/off, and the loading card's progress (window.__pvLoad(share, text))
   (() => {
     const q = new URLSearchParams(location.search);
-    let on = q.get('debug') === '1';
-    try { on = on || localStorage.getItem('sceneBakeDebug') === '1'; } catch (e) {}
+    // TEMP (2026-12-04): panel shown by default while the author retunes the look; ?debug=0 hides it.
+    // Back to: q.get('debug') === '1' || localStorage sceneBakeDebug === '1'.
+    let on = q.get('debug') !== '0';
     if (on) document.documentElement.classList.add('eb-debug');
     let shown = 0, goal = 0.05, t0 = Date.now();
     window.__pvLoad = (share, text) => {
@@ -72,6 +75,7 @@
   <button onclick="location.reload()">다시 불러오기</button></div></div>
 <div id="ui">
   <b>bake_merge (웹 재구성)</b>
+  <button id="copyLook" type="button">현재 값 복사 (JSON)</button>
   <label><input type="checkbox" id="useLight" checked> light (RGB 색 포함)</label>
   <label>light 합성 <select id="lightMode"><option value="6" selected>light strength (권장)</option><option value="0">add</option><option value="1">overlay</option><option value="2">multiply</option><option value="3">screen</option><option value="4">soft light</option><option value="5">linear light</option></select></label>
   <div id="lmStrBox">
@@ -2016,6 +2020,16 @@ renderCmp();
 if (!AB) void updateSideInfo.then(renderCmp);
 $('ui').addEventListener('input', requestRender);
 $('ui').addEventListener('change', requestRender);
+// every panel control as {id: value | checked} on the clipboard, to send back the retuned look
+$('copyLook').addEventListener('click', async () => {
+  const look = {};
+  for (const c of $('ui').querySelectorAll('input[id], select[id]')) {
+    look[c.id] = c.type === 'checkbox' ? c.checked : c.tagName === 'SELECT' ? (c.selectedOptions[0] || {}).text || c.value : +c.value;
+  }
+  const text = JSON.stringify(look);
+  try { await navigator.clipboard.writeText(text); } catch { prompt('복사해서 보내주세요', text); }
+  $('copyLook').textContent = '복사됨'; setTimeout(() => { $('copyLook').textContent = '현재 값 복사 (JSON)'; }, 1500);
+});
 
 // Clip range from the camera's distance to the flat (2026-11-23): a fixed far of 150 m hid a 79 m office on a
 // portrait phone, whose overview camera backs off to 211 m to fit the width. Near stays 0.3 m inside the flat and
@@ -2077,7 +2091,7 @@ await (async function presentation() {
   const DEBUG_KEY = 'sceneBakeDebug';
   const EMBED = qs.get('embed') === '1';
   const DASH = qs.get('mode') === 'dashboard';
-  let debug = qs.get('debug') === '1' || localStorage.getItem(DEBUG_KEY) === '1';
+  let debug = qs.get('debug') !== '0';   // TEMP (2026-12-04): shown by default, see the head script
   const setDebug = on => {
     debug = on; document.documentElement.classList.toggle('eb-debug', on); errBox.style.opacity = on ? '1' : '0';
     localStorage.setItem(DEBUG_KEY, on ? '1' : '0');
