@@ -5,6 +5,8 @@
 <!-- Without this, phones lay the page out 980 px wide and shrink it: every button came out tiny (2026-11-23). -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>고품질 3D 뷰어</title>
+<!-- no favicon on the CDN: the browser's /favicon.ico request was a 403 in every console (2026-12-04) -->
+<link rel="icon" href="data:,">
 <style>
   /* light like the scene background: the dark default showed as a black flash in the editor modal before the first frame */
   html, body { margin: 0; height: 100%; background: #d5d6d8; color: #e8eaed; font: 13px/1.4 sans-serif; overflow: hidden; }
@@ -978,8 +980,12 @@ function lodMaterial(name, level) {
   const base = lodMaterials.get(name);
   if (lodFull[level] || !base.isShaderMaterial || base.userData.mirror) return base;
   if (!lodCutMaterials.has(base)) {
+    // the cut variant shares the uniforms: clone() without them, it copied each one (and warned on every
+    // render-target texture: 202 console warnings on BDCG, 2026-12-04)
+    const uniforms = base.uniforms;
+    base.uniforms = {};
     const cut = base.clone();
-    cut.uniforms = base.uniforms;
+    base.uniforms = cut.uniforms = uniforms;
     cut.defines = { ...(base.defines || {}), LOD_CUT: 1 };
     cut.userData = base.userData;
     lodCutMaterials.set(base, cut);
@@ -2021,12 +2027,12 @@ function renderCmp() {
     }
   }
   const al = document.createElement('label');
-  al.innerHTML = 'Alpha <select><option value="side">각 결과 기본</option><option value="orig">원본 재질 (uAlphaTex/uAlpha)</option><option value="sheet">Alpha sheet (bake)</option></select>';
+  al.innerHTML = 'Alpha <select name="pvDebugAlpha"><option value="side">각 결과 기본</option><option value="orig">원본 재질 (uAlphaTex/uAlpha)</option><option value="sheet">Alpha sheet (bake)</option></select>';
   const sel2 = al.querySelector('select'); sel2.value = alphaMode;
   sel2.onchange = e => { alphaMode = e.target.value; applySide(); };
   cmpBox.appendChild(al);
   const cl = document.createElement('label');
-  cl.innerHTML = '카메라 <select><option value="">(현재)</option></select>';
+  cl.innerHTML = '카메라 <select name="pvDebugCamera"><option value="">(현재)</option></select>';
   const cs = cl.querySelector('select');
   for (const k of Object.keys(PRESETS)) { const o = document.createElement('option'); o.value = o.textContent = k; cs.appendChild(o); }
   cs.onchange = e => { const p = PRESETS[e.target.value]; if (p) window.__view(p[0], p[1]); };
@@ -3401,11 +3407,19 @@ await (async function presentation() {
     }
     return visList;
   }
-  function sideBlocked(eye, look, reach = 1.2) {
-    return [-1, 1].filter(s => {
-      ray.set(eye, look.clone().applyAxisAngle(UP, s * lensHalfW() * 0.8)); ray.far = reach;
-      return ray.intersectObjects(visibleMeshes(), false).some(h => h.object.visible && h.object.isMesh);
-    }).length;
+  // How much of the picture something near takes: 8 rays across the lens (the middle is the line of sight, already
+  // clear). A ray counts when it stops within `near` on something other than the furniture being framed (subject),
+  // or on a tall piece of it (`tall`: boxes). Two rays at 80 % of the half width with a 2.2 m reach missed a wall 3 m
+  // off that filled the right half of a wide screen: the BDCG 오피스 1 view looks 15 m across the office (2026-12-04).
+  const VIEW_RAYS = [-1, -.75, -.5, -.25, .25, .5, .75, 1];
+  function viewBlocked(eye, look, near, subject, tall = []) {
+    let blocked = 0;
+    for (const f of VIEW_RAYS) {
+      ray.set(eye, look.clone().applyAxisAngle(UP, f * lensHalfW() * .95)); ray.far = near;
+      const hit = ray.intersectObjects(visibleMeshes(), false).find(h => h.object.visible && h.object.isMesh);
+      if (hit && (!subject?.containsPoint(hit.point) || tall.some(b => b.containsPoint(hit.point)))) blocked++;
+    }
+    return blocked / VIEW_RAYS.length;
   }
   // Where a room's view looks: the middle of its furniture, not of its floor box. A bathroom with one toilet in a corner
   // looked at the empty middle of the room (BDCG dev scene, 2026-12-03). Rugs and wall-hung frames say nothing about where
@@ -3444,10 +3458,21 @@ await (async function presentation() {
       return Math.min(Math.max(across / 2 / Math.tan(hHalf), high / Math.tan(vHalf)) * 1.4, 4);
     };
     // The furniture's middle first (the camera stands outside the furniture box, looking in); the room box's grid points
-    // follow for a room without furniture, or one whose furniture leaves no clear line. The centre of an irregular
-    // room can be outside its floor or inside furniture.
+    // follow for a room without furniture, one whose furniture leaves no clear line, or one whose view has a wall close
+    // in (an open office whose furniture fills the floor leaves no room outside its box: the BDCG 오피스 1 camera stood
+    // in a gap between other rooms, a wall filling half the picture). The centre of an irregular room can be outside
+    // its floor or inside furniture. (The furniture's middle seen from inside the room was tried as a second spot: its
+    // line of sight ends in furniture from every side, 48 rays for nothing on 오피스 1.)
     const spots = [];
     const furniture = furnitureBox(r);
+    // Furniture standing from the floor to over head height (a column boxed in as furniture, a wardrobe, a tall shelf)
+    // hides what is behind it like a wall, though it is in the furniture box: the BDCG 오피스 2 phone view stood behind
+    // a 4.8 m white box with the TV on its far side, which filled half the picture (2026-12-04). Thin ones are left
+    // out: glass partitions (3.6 m by 22 cm in 미팅룸 _ 04, whose view looks through them) and curtains.
+    const tall = pieces.filter(q => q.room === r && !q.box.isEmpty() && q.box.min.y < floorY + .3 && q.box.max.y > floorY + 2 &&
+                                    Math.min(q.box.max.x - q.box.min.x, q.box.max.z - q.box.min.z) >= .3)
+      .map(q => q.box.clone().expandByScalar(.02));
+    const tallAt = new THREE.Vector3();
     if (furniture) {
       const c = furniture.getCenter(new THREE.Vector3());
       spots.push({ target: new THREE.Vector3(c.x, Math.min(targetY, Math.max(floorY + .5, c.y)), c.z), box: furniture.clone().expandByScalar(.05) });
@@ -3455,9 +3480,21 @@ await (async function presentation() {
     for (const [x, z] of [[.5, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75],
                           [.25, .5], [.75, .5], [.5, .25], [.5, .75]])
       spots.push({ target: new THREE.Vector3(min.x + x * size.x, targetY, min.z + z * size.z), box: null });
+    let fallback = null;
     for (const { target, box } of spots) {
       const start = target.clone().setY(eyeY);
-      let best = null;
+      // Where the camera would stand in each of 16 directions (one ray to the wall each), then the other checks from
+      // the best of them down. A furniture view is scored by how much of the wanted distance the walls leave (the side
+      // facing the long face of the furniture wins a tie, it has the shortest way out of the box), a room view by the
+      // distance; then by how much of the picture is near (a wall or column before 40 % of the way to the target, at
+      // least 2.2 m / 1.2 m, at most 5 m). That only lowers a score (also a negative one: a wide furniture box makes
+      // `- .05 * out` large), so the first view the rest cannot beat ends the search: the BDCG 오피스 1 tried 3 spots
+      // in 150 rays at 3 ms each (2026-12-04).
+      // A direction's ray to the wall is cast only when it comes up: until then it holds the score the room box allows
+      // (no wall short of that), never below its real one; the highest goes first, an uncast one before a measured one
+      // of the same score, then the first direction. The same views as measuring all 16 and sorting, without the rays
+      // that cannot win: the 오피스 1 room view measured 16 walls up to 23 m away to use one.
+      const stands = [];
       for (let i = 0; i < 16; i++) {
         const angle = i * Math.PI / 8;
         const direction = new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle));
@@ -3472,12 +3509,33 @@ await (async function presentation() {
                          direction.z > 0 ? (box.max.z - start.z) / direction.z : direction.z < 0 ? (box.min.z - start.z) / direction.z : Infinity);
           if (!(out >= 0) || out > limit - .6) continue;
         }
-        const begin = start.clone().addScaledVector(direction, out);
-        ray.set(begin, direction); ray.far = limit - out;
-        const wall = ray.intersectObjects(meshes, false)[0];
         const want = box ? Math.min(desired, out + fitFrom(box, direction, target)) : desired;
-        const distance = Math.min(Math.max(want, out + .9), limit - .28, out + (wall?.distance ?? Infinity) - .32);
-        if (distance < out + .55) continue;
+        const reach = Math.max(want, out + .9);
+        const most = Math.min(reach, limit - .28);
+        if (most < out + .55) continue;
+        stands.push({ i, direction, out, want, reach, limit, distance: most, base: box ? most / want - .05 * out : most, cast: false });
+      }
+      let best = null;
+      while (stands.length) {
+        let k = 0;
+        for (let j = 1; j < stands.length; j++) {
+          const a = stands[j], b = stands[k];
+          if (a.base > b.base || (a.base === b.base && (a.cast < b.cast || (a.cast === b.cast && a.i < b.i)))) k = j;
+        }
+        const s = stands[k];
+        if (best && s.base <= best.score) break;
+        if (!s.cast) {
+          // a wall past the wanted distance does not move the camera: the ray stops there
+          ray.set(start.clone().addScaledVector(s.direction, s.out), s.direction); ray.far = Math.min(s.limit, s.reach + .32) - s.out;
+          const wall = ray.intersectObjects(meshes, false)[0];
+          s.distance = Math.min(s.reach, s.limit - .28, s.out + (wall?.distance ?? Infinity) - .32);
+          s.base = box ? s.distance / s.want - .05 * s.out : s.distance;
+          s.cast = true;
+          if (s.distance < s.out + .55) stands.splice(k, 1);
+          continue;
+        }
+        stands.splice(k, 1);
+        const { direction, out, distance, base } = s;
         const eye = start.clone().addScaledVector(direction, distance);
         ray.set(eye, down); ray.far = eyeY - floorY + .35;
         const surface = ray.intersectObjects(meshes, false)[0];
@@ -3486,14 +3544,19 @@ await (async function presentation() {
         // the line of sight ends where it enters the furniture box (every ray to a furniture centre would hit its mesh)
         ray.set(eye, sight.clone().normalize()); ray.far = sight.length() * (1 - out / distance) - .1;
         if (ray.far > 0 && ray.intersectObjects(meshes, false).length) continue;
-        // a furniture view is scored by how much of the wanted distance the walls leave (the side facing the long face
-        // of the furniture wins a tie, it has the shortest way out of the box), a room view by the distance
-        // (a wall within 2.2 m of a side of a furniture view takes a third of the picture)
-        const score = (box ? distance / want - .05 * out : distance) * (1 - .32 * sideBlocked(eye, sight.normalize(), box ? 2.2 : 1.2));
-        if (!best || score > best.score) best = { eye, target, score };
+        // nor through a tall piece in the box (box tests only, no triangles)
+        if (box && tall.some(b => !b.containsPoint(target) && ray.ray.intersectBox(b, tallAt) && tallAt.distanceTo(eye) < sight.length())) continue;
+        const near = Math.min(Math.max(box ? 2.2 : 1.2, sight.length() * .4), 5);
+        const share = viewBlocked(eye, sight.normalize(), near, box, tall);
+        const score = base - Math.abs(base) * .6 * share;
+        if (!best || score > best.score) best = { eye, target, score, share };
       }
-      if (best) return best;
+      // A spot's best view stands unless something near covers more than a quarter of it; then the next spots are
+      // tried, and the least covered view of all wins (the first spot on a tie: a corridor is narrow from anywhere).
+      if (best && best.share <= .25) return best;
+      if (best && (!fallback || best.share < fallback.share)) fallback = best;
     }
+    if (fallback) return fallback;
     const target = min.clone().lerp(max, .5);
     const eye = planPose(min, max, 1.12).eye;
     eye.set(target.x + .001, Math.max(eye.y, flat.max.y + .6), target.z);
@@ -5903,7 +5966,7 @@ await (async function presentation() {
     }
     if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
-  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView, selectPiece, clearSel, pieces, pickAt };
+  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView, selectPiece, clearSel, pieces, pickAt, roomPose };
   setTour(false);   // still until 둘러보기 is pressed
   if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
