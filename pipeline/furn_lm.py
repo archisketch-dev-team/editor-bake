@@ -655,6 +655,19 @@ def load_model_cache(key, fresh):
     return m
 
 
+def copy_loaded(first, fresh):
+    """A later placement of a model already loaded from the cache: a copy of that mesh with this placement's
+    materials (a product can come in other finishes), i.e. what load_model_cache gives without reading the file
+    again (0.11 s a placement: 238 s of BDCG's 2,045). The slots are replaced in place, materials.clear() would
+    reset the face material indices. None when the slot count differs (load the file then)."""
+    if first is None or len(first.materials) != len(fresh.materials):
+        return None
+    m = first.copy()
+    for i, mat in enumerate(fresh.materials):
+        m.materials[i] = mat
+    return m
+
+
 def save_model_cache(key, piece, mw=None, meta=None):
     """Write <key>.blend then <key>.json (the json is the 'complete' marker: a reader
     ignores a blend without it). Both via temp names + rename."""
@@ -890,6 +903,7 @@ def unwrap():
     ratios, budget = face_plan(srcs)
     tick('face_budget', **budget, decimated=len(ratios))
     light_memo = {}          # (model cache key, ratio) -> simplified mesh in scale space, shared by placements
+    loaded = {}              # model cache key -> the cached mesh as loaded (scale space), copied for later placements
     for o in {s[1] for s in srcs}:
         for m in o.modifiers:
             if m.type == 'SOLIDIFY' or (m.type == 'NODES' and 'fur' in m.name.lower()):
@@ -928,8 +942,13 @@ def unwrap():
                     scene.collection.objects.link(o)
                     prepared = (_uv_fill(o.data, UV), 'model_cache', {'face_budget': round(ratio, 3)})
                 else:
-                    transform_mesh(me, S)
-                    cached = load_model_cache(ckey, me)
+                    cached = copy_loaded(loaded.get(ckey), me)
+                    if cached is None:
+                        cached = load_model_cache(ckey, me)
+                        if cached is not None:
+                            loaded[ckey] = cached.copy()
+                    if cached is None:
+                        transform_mesh(me, S)   # only the fresh mesh is used (prepare_model); a cached one replaces it
                     o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
                     scene.collection.objects.link(o)
                     if cached is not None:
@@ -1028,6 +1047,8 @@ def unwrap():
             for k, n in lens.items():
                 del parts[k][n:]
             record_skipped(name, phase)
+    for m in loaded.values():
+        bpy.data.meshes.remove(m)
     for inst in instancers:
         inst.hide_render = True   # realised above
     for _, src, _ in srcs:
@@ -1490,6 +1511,57 @@ def mark_lamps(o, lights):
 
 
 BURIED_REACH = float(os.environ.get('LM_BURIED_REACH', 3.0))   # 30 cm
+
+
+def _cpus():
+    """CPU quota of this container (cgroup cpu.max), else the CPUs this process may run on."""
+    try:
+        q, period = open('/sys/fs/cgroup/cpu.max').read().split()
+        if q != 'max':
+            return max(1, int(int(q) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+
+
+# LM_FORK_WORKERS: processes for the per-face ray loops (mark_buried). A BVH ray cast holds the GIL, so threads do
+# not help; forked children share the tree and the arrays (copy on write, read only) and each writes its own rows.
+FORK_WORKERS = max(1, int(os.environ.get('LM_FORK_WORKERS', '0')) or min(_cpus(), 8))
+
+
+def fork_rows(n, rows, workers=FORK_WORKERS):
+    """rows(lo, hi) -> uint8 array of hi - lo, run for n rows in `workers` forked children (a shared anonymous
+    mapping carries the results back). The same rows give the same bytes as rows(0, n) here. A child that fails
+    (or a platform without fork) gives None: the caller runs it in this process."""
+    import mmap
+    if workers < 2 or n < 100_000 or not hasattr(os, 'fork'):
+        return None
+    sys.stdout.flush(); sys.stderr.flush()
+    out = mmap.mmap(-1, n)
+    pids, ok = [], True
+    try:
+        for w in range(workers):
+            lo, hi = n * w // workers, n * (w + 1) // workers
+            pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    np.frombuffer(out, np.uint8, hi - lo, lo)[:] = rows(lo, hi)
+                    code = 0
+                finally:
+                    os._exit(code)   # no Blender / Python shutdown in the child
+            pids.append(pid)
+    except OSError as error:   # out of processes / memory: finish what started, then the caller runs it here
+        print('FURN_LM fork_rows:', error, flush=True)
+        ok = False
+    ok = all([os.waitpid(p, 0)[1] == 0 for p in pids]) and ok
+    res = None
+    if ok:
+        view = np.frombuffer(out, np.uint8, n)
+        res = view.copy()
+        del view
+    out.close()
+    return res
 
 
 DUP_TOL = 0.005   # 0.5 mm in 10 cm scene units
@@ -1989,13 +2061,19 @@ def mark_buried(obj):
     nrm = np.empty(n * 3, np.float32); me.polygons.foreach_get('normal', nrm)
     cen, nrm = cen.reshape(-1, 3), nrm.reshape(-1, 3)
     org = cen + nrm * 0.002
-    flag = np.zeros(n, np.float32)
     cast = tree.ray_cast
-    for i in range(n):
-        d = Vector(nrm[i])
-        hit = cast(Vector(org[i]), d, BURIED_REACH)
-        if hit[2] is not None and hit[1].dot(d) > 0:
-            flag[i] = 1.0
+
+    def rows(lo, hi):
+        f = np.zeros(hi - lo, np.uint8)
+        for i in range(lo, hi):
+            d = Vector(nrm[i])
+            hit = cast(Vector(org[i]), d, BURIED_REACH)
+            if hit[2] is not None and hit[1].dot(d) > 0:
+                f[i - lo] = 1
+        return f
+    # one ray per face: 13.8 M rays took 118 s on BDCG in one process
+    got = fork_rows(n, rows)
+    flag = (got if got is not None else rows(0, n)).astype(np.float32)
     att = me.attributes.get('lm_buried') or me.attributes.new('lm_buried', 'FLOAT', 'FACE')
     att.data.foreach_set('value', flag)
     return int(flag.sum())
