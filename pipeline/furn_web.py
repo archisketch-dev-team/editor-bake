@@ -742,10 +742,14 @@ def export_space(packed_file):
         part.location *= UNIT
         part.scale *= UNIT
         part.select_set(True)
+        # rough / metal / rome: the finish's own roughness (Render_structure RO map or value). Without them the
+        # viewer gave every floor and wall one global roughness (0.3): a matte 0.5 floor read as glossy (BDCG 2026-12-04).
         entries.append({'name': part.name, 'tile': tile, 'ceiling': bool(ceiling_kind),
                         'ceiling_double_sided': ceiling_kind == 2, 'color': material['color'],
                         'color_factor': material['color_factor'], 'normal': material['normal'],
-                        'mapping': material['mapping'], 'color_repeat': True})
+                        'mapping': material['mapping'], 'color_repeat': True,
+                        'rough': material['rough'], 'metal': material['metal'], 'rome': material['rome'],
+                        'rome_mapping': material.get('rome_mapping', material['mapping'])})
 
     bpy.ops.export_scene.gltf(filepath=str(web / 'space.glb'), export_format='GLB', use_selection=True,
                               export_materials='PLACEHOLDER', export_texcoords=True, export_normals=True,

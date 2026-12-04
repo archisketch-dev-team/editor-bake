@@ -166,8 +166,9 @@ for e in man['meshes']:                       # space materials
     for k in ('color',):
         if e.get(k):
             kind[e[k]] = 'srgb'
-    if e.get('normal'):
-        kind.setdefault(e['normal'], 'data')
+    for k in ('normal', 'rome'):
+        if e.get(k):
+            kind.setdefault(e[k], 'data')
 ext = man.get('lm_ext', 'png')
 import re as _re
 _SHEET = _re.compile(r'^[a-z]+(_[a-z]+)*\.\d{4}\.' + ext + '$')   # sheets only, not previews (_p) / temp
