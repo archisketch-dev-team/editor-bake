@@ -67,6 +67,9 @@ if [ -n "${BAKE_JOB_ID:-}" ]; then
   mkdir -p "$RUN"
   export BAKE_PROGRESS_FILE="$RUN/progress.jsonl"
 fi
+# Products left out of the bake; the queue consumer reports them as warnings. Both the scene build
+# (render-package-fast: a model path it may not load) and the pipeline (pipeline/furn_lm.py) add to it.
+export EB_SKIPPED_MODELS="$RUN/skipped_models.json"
 t0=$(date +%s)
 
 # 1) Load the request-specific scene input, or the render version for older requests.
@@ -193,8 +196,6 @@ export LM_MODEL_CACHE_S3_WRITE="$WRITE"
 # 3) bake -> LOD (one job at a time on this PC)
 { cat "$BASE_ENV"; echo "EB_INPUT_BLEND=$SCENE"; echo "EB_RUN_ROOT=$RUN"; } > "$ROOT/runs/$NAME.env"
 t1=$(date +%s)
-# Products the pipeline had to leave out (pipeline/furn_lm.py); the queue consumer reports them as warnings.
-export EB_SKIPPED_MODELS="$RUN/skipped_models.json"
 /usr/bin/time -v -o "$ROOT/runs/$NAME.time" "$EB/run_pipeline.sh" --config "$ROOT/runs/$NAME.env" \
   > "$ROOT/runs/$NAME.run.out" 2>&1 || {
     show_log_tail "$ROOT/runs/$NAME.run.out"
