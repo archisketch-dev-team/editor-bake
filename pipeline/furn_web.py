@@ -94,6 +94,7 @@ def fill(values, covered, size, iterations=64):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import base_floor  # noqa: E402  (too-dark base colours raised to a floor)
 import color_eval  # noqa: E402  (base colour of node chains the web cannot read)
 import lm_clean  # noqa: E402  (coverage raster, despeckle, seam-safe blur)
 
@@ -307,6 +308,38 @@ def save_tex(img):
     return saved_tex[img.name]
 
 
+tex_stats = {}
+
+
+def colour_stats(img):
+    """(mean linear RGB, 99th percentile of the largest channel) of a colour texture, from a 64 px copy.
+
+    Image.pixels are the stored values: an 8-bit sRGB image reads sRGB, a float image linear.
+    Called before save_tex, which then copies the decoded pixels and frees them (one decode per texture)."""
+    if img.name not in tex_stats:
+        c = img.copy()
+        c.scale(64, 64)
+        px = np.empty(len(c.pixels), np.float32)
+        c.pixels.foreach_get(px)
+        srgb = not c.is_float and 'srgb' in c.colorspace_settings.name.lower()
+        bpy.data.images.remove(c)
+        if img.name in saved_tex:
+            img.buffers_free()          # save_tex will not decode it again
+        rgb = px.reshape(-1, 4)[:, :3].astype(np.float64)
+        rgb = color_eval.srgb_to_linear(rgb) if srgb else rgb
+        tex_stats[img.name] = rgb.mean(0), float(np.percentile(rgb.max(1), 99))
+    return tex_stats[img.name]
+
+
+def lift_dark(info, img):
+    """Raise a too-dark base colour to base_floor.FLOOR (colour factor only, the texture is kept)."""
+    mean, top = colour_stats(img) if img is not None else (None, None)
+    lifted = base_floor.lift(info['color_factor'], mean, top)
+    if lifted != info['color_factor']:
+        print(f"[base floor] {info['name']}: colour factor {info['color_factor']} -> {lifted}", flush=True)
+        info['color_factor'] = lifted
+
+
 def value(socket, ch=0):
     v = socket.default_value
     return float(v[ch] if hasattr(v, '__len__') else v)
@@ -487,17 +520,21 @@ def high_material(mat):
     s = source_image(di)
     ev = None if s or not di.is_linked else color_eval.evaluate(di, mat.name, TEX_MAX)
     if s:
-        info['color'], info['mapping'] = save_tex(s[0]), s[2]
         info['color_factor'] = [1, 1, 1]
+        lift_dark(info, s[0])
+        info['color'], info['mapping'] = save_tex(s[0]), s[2]
     elif ev and ev[0] == 'image':
         # a colour chain on the texture (Hue/Sat, Mix, Color Ramp ...): the evaluated result is the texture
-        info['color'], info['mapping'] = save_tex(ev[1]), ev[2]
         info['color_factor'] = [1, 1, 1]
+        lift_dark(info, ev[1])
+        info['color'], info['mapping'] = save_tex(ev[1]), ev[2]
         bpy.data.images.remove(ev[1])
     elif ev:
         info['color_factor'] = ev[1]
+        lift_dark(info, None)
     else:
         info['color_factor'] = colour(di)
+        lift_dark(info, None)
     s = source_image(nm)
     if s:
         info['normal'] = save_tex(s[0])
