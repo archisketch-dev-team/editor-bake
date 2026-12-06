@@ -868,10 +868,22 @@ function farMaterial(tile, list) {
   }
   return farMaterials.get(tile);
 }
+// Space and wall-gap strips lose every exact tie with furniture (a piece flush with a wall, a lamp flush with the
+// ceiling, a bottom on the floor): drawn 16 depth steps back, a fixed amount far under any real gap (~0.3 mm at the
+// usual view distances) that costs nothing per frame. Units only, no slope factor: factor 1 pushed walls seen edge-on
+// back by centimetres, so what stood behind them showed through (+30 % flickering pixels, office, 2026-12-06).
+// From below 해강 (prod viewer, no floor shift) this alone cut the flickering pixels 50-88 %; views from above and
+// inside did not change (both flats). The 2 mm shifts below (shiftFlat) stay for the known planes: grazing views
+// need more than a fixed step.
+const BEHIND_FURNITURE = { polygonOffset: true, polygonOffsetFactor: 0, polygonOffsetUnits: 16 };
 // Space floors 2 mm down (see shiftFlat), before splitForCulling makes cells that share one position buffer.
-function lowerFloors(root) {
+function prepSpace(root) {
   const floorTop = new THREE.Box3().setFromObject(root).min.y + 0.3;
-  root.traverse(o => { if (o.isMesh && !o.userData.ceiling) shiftFlat(o.geometry, -0.002, y => y < floorTop, o.matrixWorld); });
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    Object.assign(o.material, BEHIND_FURNITURE);
+    if (!o.userData.ceiling) shiftFlat(o.geometry, -0.002, y => y < floorTop, o.matrixWorld);
+  });
 }
 async function addModel(model, list, named = false, prep = null) {
   const byName = new Map(list.map(m => [m.name, m]));
@@ -961,7 +973,7 @@ let fu = null, fh = null, fl = null;
 const furnModel = qs.get('glb') || (LODS ? LODS.lod2.model : DELIV ? (LOW ? DELIV.mobile_model : DELIV.high_model) : manifest.furniture_high?.model);
 window.__pvLoad?.(0.25, '공간과 가구를 불러오고 있어요');
 const [sp, firstFurn, filtersAsset] = await Promise.all([
-  addModel(manifest.model, manifest.meshes, false, lowerFloors),
+  addModel(manifest.model, manifest.meshes, false, prepSpace),
   manifest.furniture_high && addModel(furnModel, manifest.furniture_high.meshes, !!LODS),
   manifest.filters && gltfLoader().loadAsync(manifest.filters.model),
 ]);
@@ -1402,7 +1414,7 @@ function shiftFlat(geo, dy, keep, matrix = null) {
 }
 if (filtersAsset) {
   const g = filtersAsset;
-  const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide });
+  const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide, ...BEHIND_FURNITURE });
   // one mesh: the office had 1,933 strips of ~3 triangles, one draw call each (2026-11-25)
   g.scene.updateMatrixWorld(true);
   const parts = [];
@@ -1540,6 +1552,7 @@ function bloomMaterial(material) {
   const blackMaterial = bloomOccluders.get(material);
   Object.assign(blackMaterial, {
     side: material.side, depthTest: material.depthTest, depthWrite: material.depthWrite,
+    polygonOffset: material.polygonOffset, polygonOffsetFactor: material.polygonOffsetFactor, polygonOffsetUnits: material.polygonOffsetUnits,
     transparent: material.transparent, opacity: material.opacity, alphaTest: material.alphaTest,
     map: material.map || null, alphaMap: material.alphaMap || null,
   });
