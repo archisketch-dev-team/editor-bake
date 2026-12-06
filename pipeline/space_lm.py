@@ -30,6 +30,8 @@ SAMPLES = int(os.environ.get('LM_SAMPLES', 12))  # sweep 12/16/24/32/128: cleane
 # it caps sampling only, the scene sync / save / denoise of each pass come on top.
 TIME_LIMIT = float(os.environ.get('LM_TIME_LIMIT', 10))
 import numpy as np
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ceiling_ties  # noqa: E402
 UV = 'SimpleBake'  # SimpleBake bakes onto a UV map with this name
 CEILING = 'bake_ceiling'  # face attribute: 0 = other, 1 = flat roof, 2 = edited ceiling
 CONSTRUCTION_FINISHES = ('molecule-', 'tile-')
@@ -188,6 +190,9 @@ def unwrap():
     bpy.ops.object.parent_clear(type='CLEAR_KEEP_TRANSFORM')
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
     report['flipped_faces'] = orient_into_rooms(parts)
+    # Ceilings in one plane over the same area shade each other black in the bake (see ceiling_ties).
+    report['ceiling_ties'] = ceiling_ties.separate(parts, ceiling_kind)
+    print('SPACE_LM ceiling_ties', report['ceiling_ties'], flush=True)
     bpy.ops.object.select_all(action='DESELECT')
     for o in parts:
         o.select_set(True)

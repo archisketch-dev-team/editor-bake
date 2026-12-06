@@ -1,0 +1,105 @@
+"""Separate ceiling parts whose horizontal faces lie in one plane over the same area (space_lm.py unwrap).
+
+Two such faces shade each other in the bake: a ray leaving one hits the other at distance 0. Haegang
+(2026-12-06): two ceiling-editor slabs, both 3.1497-3.6003 m, overlapped over the hall in front of the
+entrance (5.9 m2) and over the study (13.2 m2). Each slab came out black where the other caught its rays,
+and the viewer drew whichever won the depth test, flickering black (the polygon offset of #34 cannot order
+two space faces). Parts are taken in name order; a part that shares a plane and area with one placed before
+it moves STEP down until it shares none. The lowest face is the one seen from the room and nothing covers it
+in the bake; the face above it is never seen. Works on mesh coordinates, so call it after transform_apply.
+"""
+import numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+MM = 0.01               # the scene unit is 0.1 m
+SAME_PLANE = 0.05 * MM  # flat ceilings 0.3 mm above an edited ceiling (the planner's own order) are not a tie
+STEP = 0.5 * MM         # 0.5 mm: depth-separable from 30 m away (near 0.3 m, 24-bit depth: 0.18 mm)
+MAX_STEPS = 8
+CELL = 10 * MM          # sample spacing 1 cm at the finest ...
+MAX_GRID = 128          # ... and at most 128 x 128 samples over the box two planes share
+MIN_SAMPLES = 3         # samples on a shared edge or corner are not an overlap
+UP = Vector((0, 0, 1))
+
+
+def flat_planes(obj):
+    """[(height, (min_x, min_y, max_x, max_y), BVHTree)] of the object's horizontal faces, one per plane."""
+    me = obj.data
+    co = np.empty(len(me.vertices) * 3, np.float64)
+    me.vertices.foreach_get('co', co)
+    co = co.reshape(-1, 3)
+    faces = []
+    for p in me.polygons:
+        idx = list(p.vertices)
+        z = co[idx, 2]
+        if z.max() - z.min() <= SAME_PLANE:
+            faces.append((float(z.mean()), idx))
+    faces.sort(key=lambda f: f[0])
+    groups = []
+    for z, idx in faces:
+        if groups and z - groups[-1][-1][0] <= SAME_PLANE:
+            groups[-1].append((z, idx))
+        else:
+            groups.append([(z, idx)])
+    planes = []
+    for group in groups:
+        used = sorted({i for _, idx in group for i in idx})
+        remap = {v: k for k, v in enumerate(used)}
+        pts = co[used]
+        tree = BVHTree.FromPolygons([Vector(p) for p in pts], [[remap[i] for i in idx] for _, idx in group])
+        box = (pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max())
+        planes.append((float(np.mean([z for z, _ in group])), box, tree))
+    return planes
+
+
+def shared_samples(a, b):
+    """Grid samples covered by both planes (0 when they are not one plane or their boxes do not overlap)."""
+    (za, ba, ta), (zb, bb, tb) = a, b
+    if abs(za - zb) > SAME_PLANE:
+        return 0
+    x0, y0 = max(ba[0], bb[0]), max(ba[1], bb[1])
+    x1, y1 = min(ba[2], bb[2]), min(ba[3], bb[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    nx = int(min(MAX_GRID, max(1, (x1 - x0) / CELL)))
+    ny = int(min(MAX_GRID, max(1, (y1 - y0) / CELL)))
+    reach = 6 * SAME_PLANE
+    both = 0
+    for i in range(nx):
+        x = x0 + (x1 - x0) * (i + 0.37) / nx   # off the round coordinates edges usually sit on
+        for j in range(ny):
+            y = y0 + (y1 - y0) * (j + 0.61) / ny
+            if ta.ray_cast(Vector((x, y, za - reach / 2)), UP, reach)[0] is not None \
+                    and tb.ray_cast(Vector((x, y, zb - reach / 2)), UP, reach)[0] is not None:
+                both += 1
+    return both
+
+
+def move(obj, dz):
+    me = obj.data
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get('co', co)
+    co = co.reshape(-1, 3)
+    co[:, 2] += dz
+    me.vertices.foreach_set('co', co.ravel())
+    me.update()
+
+
+def separate(parts, kind):
+    """Move ceiling parts (kind(obj) > 0) apart, see the module text.
+    Returns {name: {'mm': moved down, 'over': parts it shared a plane with, 'left': still shared after MAX_STEPS}}."""
+    placed, moved = [], {}
+    for obj in sorted((o for o in parts if kind(o)), key=lambda o: o.name):
+        mine, first, steps = flat_planes(obj), None, 0
+        while True:
+            over = [name for name, theirs in placed
+                    if any(shared_samples(a, b) >= MIN_SAMPLES for a in mine for b in theirs)]
+            first = first if first is not None else over
+            if not over or steps == MAX_STEPS:
+                break
+            move(obj, -STEP)
+            mine, steps = flat_planes(obj), steps + 1
+        if steps:
+            moved[obj.name] = {'mm': steps * STEP / MM, 'over': first, 'left': over or None}
+        placed.append((obj.name, mine))
+    return moved
