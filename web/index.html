@@ -868,7 +868,24 @@ function farMaterial(tile, list) {
   }
   return farMaterials.get(tile);
 }
-async function addModel(model, list, named = false) {
+// Space and wall-gap strips lose every exact tie with furniture (a piece flush with a wall, a lamp flush with the
+// ceiling, a bottom on the floor): drawn 16 depth steps back, a fixed amount far under any real gap (~0.3 mm at the
+// usual view distances) that costs nothing per frame. Units only, no slope factor: factor 1 pushed walls seen edge-on
+// back by centimetres, so what stood behind them showed through (+30 % flickering pixels, office, 2026-12-06).
+// From below 해강 (prod viewer, no floor shift) this alone cut the flickering pixels 50-88 %; views from above and
+// inside did not change (both flats). The 2 mm shifts below (shiftFlat) stay for the known planes: grazing views
+// need more than a fixed step.
+const BEHIND_FURNITURE = { polygonOffset: true, polygonOffsetFactor: 0, polygonOffsetUnits: 16 };
+// Space floors 2 mm down (see shiftFlat), before splitForCulling makes cells that share one position buffer.
+function prepSpace(root) {
+  const floorTop = new THREE.Box3().setFromObject(root).min.y + 0.3;
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    Object.assign(o.material, BEHIND_FURNITURE);
+    if (!o.userData.ceiling) shiftFlat(o.geometry, -0.002, y => y < floorTop, o.matrixWorld);
+  });
+}
+async function addModel(model, list, named = false, prep = null) {
   const byName = new Map(list.map(m => [m.name, m]));
   const gltf = await gltfLoader().loadAsync(model);
   let count = 0, tris = 0;
@@ -885,6 +902,7 @@ async function addModel(model, list, named = false) {
   });
   scene.add(gltf.scene);
   gltf.scene.updateMatrixWorld(true);
+  prep?.(gltf.scene);
   splitForCulling(gltf.scene, cullList, named);
   return { count, tris, root: gltf.scene };
 }
@@ -955,7 +973,7 @@ let fu = null, fh = null, fl = null;
 const furnModel = qs.get('glb') || (LODS ? LODS.lod2.model : DELIV ? (LOW ? DELIV.mobile_model : DELIV.high_model) : manifest.furniture_high?.model);
 window.__pvLoad?.(0.25, '공간과 가구를 불러오고 있어요');
 const [sp, firstFurn, filtersAsset] = await Promise.all([
-  addModel(manifest.model, manifest.meshes),
+  addModel(manifest.model, manifest.meshes, false, prepSpace),
   manifest.furniture_high && addModel(furnModel, manifest.furniture_high.meshes, !!LODS),
   manifest.filters && gltfLoader().loadAsync(manifest.filters.model),
 ]);
@@ -1360,31 +1378,43 @@ async function loadHigh() {
   }
   return fh;
 }
-// The wall-top strips lie in the plane of door / window frame tops and wall caps (해강 3.15 m, BDCG 4.8 m: 14 % of the
-// strip tops touched another surface within 2 mm). Two meshes in one plane z-fought: the band flickered black / white
-// as the view turned, worst on phones (2026-12-06). Horizontal strips above the floor zone go up 2 mm, so the dark
-// band always wins (flickering pixels -84 % close up, -91 % overview, 해강 mobile); floor-level strips stay put.
-function liftStripTops(geo, lift = 0.002) {
+// Moves the horizontal faces whose world height passes keep(y) by dy metres (world). Two meshes in one plane z-fight:
+// the pixels swap between them as the view turns, worst on phones. A 2 mm step decides which one is in front.
+// - Wall-top strips lie in the plane of door / window frame tops and wall caps (해강 3.15 m, BDCG 4.8 m: 14 % of the
+//   strip tops touched another surface within 2 mm): they go up, so the dark band always wins (flickering pixels
+//   -84 % close up, -91 % overview, 해강 mobile, 2026-12-06). Floor-level strips go down 1 mm: still above the floor,
+//   below the skirting bottoms they shared 0 m with.
+// - Floors seen from below (the camera can orbit under the flat) lie in the plane of the furniture bottoms (0 m): the
+//   floor's shadowed texels under each piece (black) and the furniture bottom (grey) swapped (해강, 2026-12-06).
+//   Floor-zone faces of the space go down: from above the furniture still wins, from below the floor does.
+function shiftFlat(geo, dy, keep, matrix = null) {
   const pos = geo.attributes.position, idx = geo.index;
-  const tris = (idx ? idx.count : pos.count) / 3, up = new Uint8Array(pos.count);
+  const tris = (idx ? idx.count : pos.count) / 3, hit = new Uint8Array(pos.count);
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
-  geo.computeBoundingBox();
-  const floorTop = geo.boundingBox.min.y + 0.3;
+  const at = (v, i) => (matrix ? v.fromBufferAttribute(pos, i).applyMatrix4(matrix) : v.fromBufferAttribute(pos, i));
+  let moved = 0;
   for (let t = 0; t < tris; t++) {
     const i0 = idx ? idx.getX(3 * t) : 3 * t, i1 = idx ? idx.getX(3 * t + 1) : 3 * t + 1, i2 = idx ? idx.getX(3 * t + 2) : 3 * t + 2;
-    a.fromBufferAttribute(pos, i0); b.fromBufferAttribute(pos, i1); c.fromBufferAttribute(pos, i2);
+    at(a, i0); at(b, i1); at(c, i2);
     n.subVectors(b, a).cross(c.sub(a));
     const len = n.length();
-    if (len < 1e-10 || Math.abs(n.y) < 0.9 * len || a.y < floorTop) continue;
-    up[i0] = up[i1] = up[i2] = 1;
+    if (len < 1e-10 || Math.abs(n.y) < 0.9 * len || !keep(a.y)) continue;
+    hit[i0] = hit[i1] = hit[i2] = 1;
   }
-  for (let v = 0; v < pos.count; v++) if (up[v]) pos.setY(v, pos.getY(v) + lift);
+  const back = matrix && matrix.clone().invert();
+  for (let v = 0; v < pos.count; v++) {
+    if (!hit[v]) continue;
+    at(a, v).y += dy;
+    if (back) a.applyMatrix4(back);
+    pos.setXYZ(v, a.x, a.y, a.z); moved++;
+  }
   pos.needsUpdate = true;
   geo.computeBoundingBox(); geo.computeBoundingSphere();
+  return moved;
 }
 if (filtersAsset) {
   const g = filtersAsset;
-  const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide });
+  const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(manifest.filters.color), side: THREE.DoubleSide, ...BEHIND_FURNITURE });
   // one mesh: the office had 1,933 strips of ~3 triangles, one draw call each (2026-11-25)
   g.scene.updateMatrixWorld(true);
   const parts = [];
@@ -1398,7 +1428,10 @@ if (filtersAsset) {
   const flat = parts.some(p => !p.index) ? parts.map(p => (p.index ? p.toNonIndexed() : p)) : parts;
   const merged = parts.length > 1 ? mergeGeometries(flat, false) : parts[0] || null;
   if (merged) {
-    liftStripTops(merged);
+    merged.computeBoundingBox();
+    const floorTop = merged.boundingBox.min.y + 0.3;
+    shiftFlat(merged, 0.002, y => y >= floorTop);
+    shiftFlat(merged, -0.001, y => y < floorTop);   // between the lowered floor (-2 mm) and skirting bottoms (0)
     const root = new THREE.Group(); root.name = 'filters';
     root.add(new THREE.Mesh(merged, m));
     for (const p of parts) if (p !== merged) p.dispose();
@@ -1519,6 +1552,7 @@ function bloomMaterial(material) {
   const blackMaterial = bloomOccluders.get(material);
   Object.assign(blackMaterial, {
     side: material.side, depthTest: material.depthTest, depthWrite: material.depthWrite,
+    polygonOffset: material.polygonOffset, polygonOffsetFactor: material.polygonOffsetFactor, polygonOffsetUnits: material.polygonOffsetUnits,
     transparent: material.transparent, opacity: material.opacity, alphaTest: material.alphaTest,
     map: material.map || null, alphaMap: material.alphaMap || null,
   });
