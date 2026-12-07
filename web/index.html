@@ -3128,6 +3128,21 @@ await (async function presentation() {
     .pv-cad-more[open] .pv-cad-export { margin:4px 0 0; }
     #pvCadMobileDl { display:inline-flex; }
   }
+  /* 1인칭 보기: touch screens get a direction pad bottom left, above the view bar and the piece sheet */
+  .pv-fppad { display:none; position:absolute; z-index:5; left:calc(14px + env(safe-area-inset-left)); bottom:calc(84px + var(--sheet) + env(safe-area-inset-bottom));
+              grid-template-columns:repeat(3,44px); grid-template-rows:repeat(3,44px); gap:4px; touch-action:none; user-select:none; -webkit-user-select:none; }
+  .pv-fppad button { display:flex; align-items:center; justify-content:center; width:44px; height:44px; padding:0; border-radius:12px; border:1px solid rgba(224,227,235,.94);
+                     background:rgba(255,255,255,.9); color:#424958; box-shadow:0 3px 10px rgba(24,34,54,.1); touch-action:none; -webkit-touch-callout:none; cursor:pointer; }
+  .pv-fppad button.on { background:var(--weak); border-color:#dadaff; color:var(--brand); }
+  .pv-fppad svg { width:20px; height:20px; }
+  .pv-fppad [data-go=f] { grid-area:1 / 2; } .pv-fppad [data-go=f] svg { transform:rotate(180deg); }
+  .pv-fppad [data-go=l] { grid-area:2 / 1; } .pv-fppad [data-go=l] svg { transform:rotate(90deg); }
+  .pv-fppad [data-go=r] { grid-area:2 / 3; } .pv-fppad [data-go=r] svg { transform:rotate(-90deg); }
+  .pv-fppad [data-go=b] { grid-area:3 / 2; }
+  .pv.fp .pv-stools #pvFpM, .pv.fp #pvFp { color:var(--brand); border-color:#dadaff; background:var(--weak); }
+  .pv.fp .pv-stools #pvFpM svg, .pv.fp #pvFp svg { color:var(--brand); }
+  @media (pointer:coarse), (max-width:760px) { .pv.fp .pv-fppad { display:grid; } .pv.fp .pv-fixed { display:none; } }
+  @media (max-width:760px) { .pv .pv-actions #pvFp { display:none !important; } }   /* phones: the stage tools carry it (#pvFpM) */
   `;
   document.head.appendChild(css2);
   document.documentElement.classList.toggle('pv-dash', qs.get('mode') === 'dashboard');
@@ -3151,7 +3166,8 @@ await (async function presentation() {
   });
   const ds = (id, cls) => `<svg${cls ? ' class="' + cls + '"' : ''} viewBox="0 0 24 24" aria-hidden="true"><use href="#ds-${id}"/></svg>`;
   Object.assign(I, { play: ds('compass'), down: ds('download'), share: ds('share'), quote: ds('quote'), close: ds('close'),
-    fit: ds('expand'), layers: ds('layer'), cube: ds('3d'), grid: ds('plan'), cadI: ds('cad'), chev: ds('chevron') });
+    fit: ds('expand'), layers: ds('layer'), cube: ds('3d'), grid: ds('plan'), cadI: ds('cad'), chev: ds('chevron'),
+    walk: icon('<circle cx="13" cy="4.5" r="1.8"/><path d="M12.5 8l-1 5.5-2.5 7M11.5 13.5l3 2.5.5 4.5M8.5 11l3.8-3 3.2 3.2"/>') });
   const LOGO = `<svg class="pv-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 632 96" role="img" aria-label="Archisketch" preserveAspectRatio="xMinYMid meet">  <g transform="translate(0 96) scale(0.1 -0.1)" stroke="none"> <g fill="#2E2EE8"> <path d="M505 948 c-11 -6 -31 -20 -44 -32 -24 -22 -399 -568 -439 -640 -49 -89 -18 -207 68 -255 55 -31 149 -27 198 8 18 13 103 128 199 269 258 383 262 386 329 384 22 -1 37 4 40 13 9 24 -131 219 -175 243 -43 24 -141 30 -176 10z"/> <path d="M3470 800 c-41 -41 -10 -110 50 -110 37 0 70 31 70 65 0 34 -33 65 -70 65 -17 0 -39 -9 -50 -20z"/> <path d="M984 453 c-14 -47 -34 -70 -82 -96 -174 -94 -119 -357 75 -357 64 0 108 17 145 56 36 38 48 74 48 139 0 56 -8 72 -120 228 -35 49 -57 59 -66 30z"/> </g> <g fill="#000000"> <path d="M2947 814 c-4 -4 -7 -151 -7 -326 l0 -318 59 0 60 0 3 145 c3 139 4 146 28 170 38 38 81 42 116 12 l29 -25 3 -151 4 -151 60 0 60 0 -4 179 c-3 196 -6 206 -72 255 -39 30 -137 29 -188 -1 l-37 -22 -3 117 -3 117 -50 3 c-28 2 -54 0 -58 -4z"/> <path d="M4107 814 c-4 -4 -7 -151 -7 -326 l0 -318 60 0 60 0 0 68 c0 63 2 71 30 97 26 25 33 27 41 15 5 -8 32 -52 60 -97 l50 -83 65 0 c45 0 64 4 64 13 -1 6 -36 70 -80 142 l-79 130 75 75 c41 42 74 79 74 83 0 4 -31 7 -69 7 l-69 0 -78 -81 -79 -80 -5 178 -5 178 -50 3 c-28 2 -54 0 -58 -4z"/> <path d="M5910 495 l0 -326 58 3 57 3 5 142 c5 139 6 143 32 170 20 19 38 27 63 27 63 0 69 -15 75 -187 l5 -152 58 -3 57 -3 0 178 c0 200 -7 225 -72 260 -48 25 -134 23 -180 -4 l-37 -22 -3 117 -3 117 -57 3 -58 3 0 -326z"/> <path d="M1553 503 c-68 -164 -125 -306 -129 -315 -5 -16 1 -18 64 -18 l69 0 22 60 22 60 128 0 127 0 21 -58 20 -57 73 -3 c45 -2 71 1 68 7 -1 6 -59 148 -128 316 l-125 305 -55 0 -55 0 -122 -297z m218 9 l36 -97 -75 -3 c-41 -2 -76 -1 -78 1 -2 2 13 49 34 105 20 55 39 98 42 96 2 -3 21 -49 41 -102z"/> <path d="M5087 743 c-4 -3 -7 -33 -7 -65 l0 -58 -35 0 -35 0 0 -55 0 -55 34 0 34 0 4 -117 c7 -167 32 -215 121 -230 55 -9 103 5 137 38 42 42 39 63 -11 83 -39 16 -43 16 -60 0 -44 -40 -69 9 -69 137 l0 89 60 0 60 0 0 55 0 55 -60 0 -60 0 0 65 0 65 -53 0 c-30 0 -57 -3 -60 -7z"/> <path d="M2585 619 c-83 -20 -136 -77 -157 -167 -14 -64 -1 -143 32 -198 46 -73 169 -111 270 -84 53 14 130 87 130 123 0 20 -8 25 -47 35 -46 10 -49 9 -74 -18 -48 -52 -119 -52 -163 1 -21 24 -26 41 -26 83 0 63 23 99 74 116 44 14 79 5 114 -31 27 -27 29 -28 72 -15 24 7 45 17 47 22 6 21 -45 90 -83 111 -47 26 -132 36 -189 22z"/> <path d="M3785 621 c-94 -24 -136 -101 -101 -185 18 -43 59 -72 143 -100 52 -18 68 -27 68 -42 0 -15 -8 -20 -41 -22 -33 -2 -48 2 -74 24 -31 26 -34 27 -78 15 -26 -7 -49 -14 -51 -17 -11 -11 36 -78 71 -101 67 -45 200 -41 261 8 37 29 53 88 38 138 -15 53 -56 84 -141 110 -70 22 -96 45 -69 62 25 16 59 9 85 -16 28 -29 33 -29 85 -13 22 6 39 17 39 26 0 28 -40 80 -75 96 -42 20 -118 28 -160 17z"/> <path d="M4713 621 c-51 -13 -96 -44 -127 -88 -38 -54 -48 -168 -22 -237 54 -141 254 -183 366 -77 54 51 53 75 -5 91 -42 12 -46 11 -75 -14 -45 -37 -102 -36 -141 3 -16 16 -29 34 -29 40 0 7 50 11 150 11 174 0 170 -3 152 94 -14 72 -52 132 -102 157 -42 21 -123 31 -167 20z m111 -122 c48 -38 35 -49 -59 -49 -82 0 -85 1 -75 19 27 51 89 65 134 30z"/> <path d="M5556 619 c-100 -24 -156 -96 -164 -208 -4 -55 0 -77 17 -116 29 -65 46 -83 106 -111 109 -52 253 -14 301 77 21 42 13 56 -38 67 -40 8 -45 6 -81 -25 -64 -57 -142 -39 -173 42 -33 87 16 168 101 168 37 0 52 -5 78 -30 30 -29 34 -30 72 -19 28 8 41 18 43 33 4 25 -47 87 -89 108 -36 19 -124 26 -173 14z"/> <path d="M2107 613 c-4 -3 -7 -105 -7 -225 l0 -218 60 0 60 0 0 121 c0 89 4 130 16 154 20 43 73 69 120 60 l34 -6 0 62 0 61 -60 -4 c-44 -3 -66 -10 -84 -27 l-24 -22 -6 25 c-6 23 -11 26 -55 26 -26 0 -51 -3 -54 -7z"/> <path d="M3460 395 l0 -225 60 0 60 0 0 225 0 225 -60 0 -60 0 0 -225z"/> </g> </g> </svg> `;
   const root = document.createElement('div'); root.className = EMBED ? 'pv embed' : 'pv';
   root.innerHTML = `
@@ -3187,6 +3203,7 @@ await (async function presentation() {
       <div class="pv-actions">
         <button class="pv-btn pv-mob" id="pvSpaces" aria-label="공간 선택 열기">${I.layers}<span class="lb">공간</span></button>
         <button class="pv-btn pv-desk js-tour" id="pvTour">${I.play}<span class="lb">둘러보기</span></button>
+        <button class="pv-btn pv-desk js-fp" id="pvFp" aria-pressed="false">${I.walk}<span class="lb">1인칭 보기</span></button>
         <button class="pv-btn pv-shotbtn" id="pvShotTop" aria-label="이미지 저장">${I.down}<span class="lb"><span class="lg">이미지 저장</span><span class="sh">저장</span></span></button>
         <button class="pv-btn soft pv-desk js-share" id="pvShare">${I.share}<span class="lb">공유</span></button>
         <button class="pv-btn primary" id="pvQuote" aria-label="전체 견적">${I.quote}<span class="lb"><span class="lg">전체 견적</span><span class="sh">견적</span></span></button>
@@ -3209,6 +3226,7 @@ await (async function presentation() {
     <div class="pv-stagehead" id="pvStageHead">
       <div class="pv-cap" id="pvCap" role="button" tabindex="0" aria-label="공간 선택 열기">${ds('bed', 'pv-capi')}<span class="pv-capt"><strong id="pvCapT">전체 공간</strong><span id="pvCapS"></span></span>${ds('chevron', 'pv-capi')}</div>
       <div class="pv-stools">
+        <button class="pv-btn pv-mob js-fp" id="pvFpM" aria-pressed="false" aria-label="1인칭 보기">${I.walk}<span class="lb">1인칭 보기</span></button>
         <button class="pv-btn" id="pvAllBtn" aria-label="전체 공간 보기">${ds('expand', 'ic-expand')}${ds('close', 'ic-close')}<span class="lb">전체 공간 보기</span></button>
         <div class="pv-options">
           <button class="pv-btn" id="pvOptions" aria-expanded="false" aria-controls="pvSettings" aria-label="옵션">${ds('settings')}<span class="lb">옵션</span></button>
@@ -3295,6 +3313,9 @@ await (async function presentation() {
     <div class="pv-fixed">${'<i></i>'}고정된 3D 모델</div>
     <div class="pv-tourbar" id="pvTourBar" aria-hidden="true"></div>
     <div class="pv-hint" id="pvHint">${matchMedia('(pointer:coarse)').matches ? '드래그로 회전 · 두 손가락으로 확대' : '드래그로 회전 · 휠로 확대'}</div>
+    <div class="pv-fppad" id="pvFpPad" role="group" aria-label="1인칭 이동">
+      <button type="button" data-go="f" aria-label="앞으로">${I.chev}</button><button type="button" data-go="l" aria-label="왼쪽으로">${I.chev}</button>
+      <button type="button" data-go="r" aria-label="오른쪽으로">${I.chev}</button><button type="button" data-go="b" aria-label="뒤로">${I.chev}</button></div>
     <div class="pv-scrim" id="pvQuoteScrim"><div class="pv-modal pv-quote" role="dialog" aria-label="견적서">
       <div class="pv-qhead"><h3>견적서</h3><button class="pv-btn" id="pvQuoteX" aria-label="닫기">${I.close}</button></div>
       <div class="pv-qbody" id="pvQuoteBody"></div>
@@ -3323,6 +3344,9 @@ await (async function presentation() {
   const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const UP = new THREE.Vector3(0, 1, 0);
   let fly = null, mode = 'overview', touring = false, raf = 0;
+  // 1인칭 보기 state (see setFp): keys / pad hold the directions pressed ('f' 'b' 'l' 'r'), turn a look at a piece
+  const fp = { on: false, saved: null, yaw: 0, pitch: 0, floorY: 0, keys: new Map(), pad: new Set(), fast: false, drag: null, turn: null, raf: 0, last: 0,
+               btns: root.querySelectorAll('.js-fp') };
   // Portrait phones see a narrow slice of the landscape framing: back off until the flat fits the width.
   if (camera.aspect < 1 && !qs.get('cam')) {
     const s = new THREE.Box3().setFromObject(sp?.root || scene).getBoundingSphere(new THREE.Sphere());
@@ -3430,6 +3454,7 @@ await (async function presentation() {
   const tourBtns = root.querySelectorAll('.js-tour');
   function setTour(on) {
     if (mode === 'plan' || cad.on) on = false;   // the plan and the drawing stay still
+    if (on && fp.on) setFp(false);               // the tour starts from the view before 1인칭
     const was = touring;
     touring = on;
     tour.dwell = null;
@@ -3448,7 +3473,7 @@ await (async function presentation() {
   }
   // the user takes over: stop the automatic motion (the button turns it back on). Capture runs before OrbitControls'
   // own listener on the canvas, so a press during a flight already drags (it used to be dropped).
-  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; flyEnding = false; controls.enabled = true; }, true);
+  renderer.domElement.addEventListener('pointerdown', () => { if (touring) setTour(false); fly = null; flyEnding = false; controls.enabled = !fp.on; }, true);
   renderer.domElement.addEventListener('wheel', () => { if (touring) setTour(false); }, { passive: true });
   tourBtns.forEach(b => { b.onclick = () => { setTour(!touring); closeDrawer(); }; });
 
@@ -3638,6 +3663,10 @@ await (async function presentation() {
     if (cad.on && !viewMenu.hidden) viewMenu.value = planLabel;
     refreshUi();
     if (cad.on) { cad.fit(r); return; }
+    if (fp.on) {                 // 1인칭: a room pick walks there; 전체 공간 leaves 1인칭 for the overview
+      if (r) { fpPlace(r); return; }
+      setFp(false);
+    }
     if (mode === 'plan') {
       roomBeforePlan = null;     // a room picked on the drawing is where the 3D view goes back to
       const p = planPose(r ? V(r.min) : planBox.min, r ? V(r.max) : planBox.max, r ? 1.15 : 1.04);
@@ -3719,6 +3748,7 @@ await (async function presentation() {
   }
   controls.addEventListener('change', () => { if (mode === 'plan' && !fly) planClip(); placeLabels(); });
   function setPlan(on, pose = null) {
+    if (on && fp.on) setFp(false);
     if ((mode === 'plan') === on) return;
     planView = on;
     setTour(false);
@@ -4410,6 +4440,7 @@ await (async function presentation() {
     cadApply();
   };
   function setView(view) {
+    if (fp.on && view !== '3d') setFp(false);
     root.querySelectorAll('.pv-chip[data-view]').forEach(b => b.classList.toggle('on', b.dataset.view === view));
     const toCad = view === 'cad';
     const toPlan = view === 'plan';
@@ -4445,6 +4476,7 @@ await (async function presentation() {
       if (fromCad && toPlan && mode === 'plan') mode = 'overview';
       setPlan(toPlan, pose);
     }
+    fp.btns.forEach(b => b.setAttribute('aria-disabled', toCad || toPlan ? 'true' : 'false'));   // 1인칭 is a 3D view
     requestRender();
     dashSync();
   }
@@ -5577,7 +5609,8 @@ await (async function presentation() {
     selected = s;
     if (!fromCad) active = s.room;
     refreshUi();
-    if (fly && !cad.on && mode !== 'plan') {
+    if (fly && fp.on) fpFocus(s);   // 1인칭: turn to the piece where one stands (the panel opens as for any pick)
+    else if (fly && !cad.on && mode !== 'plan') {
       mode = 'room';
       const { eye, target, fov } = piecePose(s);
       flyTo(eye, target, 1400, () => drawSel(), fov, { arc: true });
@@ -5695,6 +5728,171 @@ await (async function presentation() {
     }
     return null;
   }
+  // ---- 1인칭 보기 (2026-12-07): walk the space at eye height (1.6 m over the room's floor) with W A S D / the arrow keys
+  // (Shift: faster) or, on a touch screen, the direction pad; a drag turns the view (the picture follows the finger, no
+  // pointer lock, so a click still picks a piece). OrbitControls is off meanwhile: the camera is placed here and
+  // controls.target kept 1 m ahead, so the controls.update() of every frame looks where it already looks. A step stops
+  // 0.4 m short of a wall or piece at knee and head height (near plane 0.3 m) and slides along its face for the rest.
+  // A piece clicked turns the view to its middle (and walks closer when it is over 4 m away); the panel opens as for
+  // any pick. Leaving puts back the camera from before.
+  const FP_EYE = 1.6, FP_SPEED = 1.4, FP_FAST = 3.2, FP_GAP = 0.4;
+  const FP_CODES = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r' };
+  const fpDir = () => new THREE.Vector3(-Math.sin(fp.yaw) * Math.cos(fp.pitch), Math.sin(fp.pitch), -Math.cos(fp.yaw) * Math.cos(fp.pitch));
+  const fpYaw = d => (Math.hypot(d.x, d.z) > 1e-4 ? Math.atan2(-d.x, -d.z) : fp.yaw);
+  function fpAim() {
+    controls._sphericalDelta?.set(0, 0, 0); controls._panOffset?.set(0, 0, 0);
+    controls.target.copy(camera.position).add(fpDir());
+    camera.lookAt(controls.target);
+    placeLabels(); requestRender();
+  }
+  // How far one can walk from `from` along the level unit vector `dir`, up to `dist`; fpWall: the level normal of what stops it
+  const _fpO = new THREE.Vector3(), fpWall = new THREE.Vector3();
+  function fpFree(from, dir, dist) {
+    let free = dist;
+    fpWall.set(0, 0, 0);
+    for (const h of [0.45, FP_EYE - 0.15]) {
+      ray.set(_fpO.set(from.x, fp.floorY + h, from.z), dir); ray.far = dist + FP_GAP;
+      const hit = ray.intersectObjects(visibleMeshes(), false).find(o => o.object.visible && o.object.isMesh);
+      if (hit && hit.distance - FP_GAP < free) {
+        free = hit.distance - FP_GAP;
+        if (hit.face) fpWall.copy(hit.face.normal).transformDirection(hit.object.matrixWorld).setY(0);
+      }
+    }
+    // the normal facing back at the walker (a face seen from behind still stops it)
+    if (fpWall.lengthSq() > 1e-6) { fpWall.normalize(); if (fpWall.dot(dir) > 0) fpWall.negate(); } else fpWall.copy(dir).negate();
+    return Math.max(0, free);
+  }
+  // Where to stand in a room: its middle; the room view's spot when the middle is off the floor or in furniture (L-shaped rooms)
+  function fpStand(r) {
+    fp.floorY = r ? r.min[1] : flat.min.y;
+    const c = (r ? new THREE.Box3(V(r.min), V(r.max)) : planBox).getCenter(new THREE.Vector3()).setY(fp.floorY + FP_EYE);
+    if (!r) return c;
+    ray.set(c, new THREE.Vector3(0, -1, 0)); ray.far = FP_EYE + 0.35;
+    const floor = ray.intersectObjects(visibleMeshes(), false)[0];
+    const knee = c.clone().setY(fp.floorY + 0.5);
+    if (!floor || Math.abs(floor.point.y - fp.floorY) > 0.3 || pieces.some(q => !q.box.isEmpty() && q.box.containsPoint(knee)))
+      c.copy(roomPose(r).eye).setY(fp.floorY + FP_EYE);
+    return c;
+  }
+  // stand in room r looking at its furniture (no furniture: the way the camera looked)
+  function fpPlace(r) {
+    camera.position.copy(fpStand(r));
+    const fb = r && furnitureBox(r);
+    fp.yaw = fpYaw(fb ? fb.getCenter(new THREE.Vector3()).sub(camera.position) : camera.getWorldDirection(new THREE.Vector3()));
+    fp.pitch = 0; fp.turn = null;
+    fpAim();
+  }
+  const biggestRoom = () => rooms.reduce((a, r) => (!a || (r.max[0] - r.min[0]) * (r.max[2] - r.min[2]) > (a.max[0] - a.min[0]) * (a.max[2] - a.min[2]) ? r : a), null);
+  function setFp(on) {
+    if (on === fp.on || (on && (cad.on || mode === 'plan'))) return;
+    if (on) {
+      if (touring) setTour(false);
+      fly = null; flyEnding = false;
+      fp.saved = { pos: camera.position.clone(), target: controls.target.clone(), fov: camera.fov, mode, active };
+      fp.on = true; mode = 'fp';
+      controls.enabled = false;
+      camera.fov = roomFov(); camera.updateProjectionMatrix();
+      const r = selected?.room || active || biggestRoom();
+      if (r && r !== active) { active = r; refreshUi(); }
+      fpPlace(r);
+      const hint = el('pvHint');
+      hint.textContent = matchMedia('(pointer:coarse)').matches ? '방향 패드로 이동 · 드래그로 둘러보기 · 가구를 누르면 정보'
+        : 'W A S D·방향키로 이동 (Shift 빠르게) · 드래그로 둘러보기 · Esc로 나가기';
+      hint.style.opacity = '1'; clearTimeout(hint._t); hint._t = setTimeout(() => { hint.style.opacity = '0'; }, 4500);
+    } else {
+      const s = fp.saved;
+      Object.assign(fp, { on: false, saved: null, drag: null, turn: null, fast: false });
+      fp.keys.clear(); fp.pad.clear();
+      mode = s.mode;
+      if (!selected && active !== s.active) { active = s.active; refreshUi(); }   // the room picked for 1인칭 was not the user's
+      camera.position.copy(s.pos); controls.target.copy(s.target);
+      camera.fov = s.fov; camera.updateProjectionMatrix();
+      controls._sphericalDelta?.set(0, 0, 0); controls._panOffset?.set(0, 0, 0);
+      controls.enabled = true; controls.update();
+      placeLabels(); requestRender();
+    }
+    root.classList.toggle('fp', fp.on);
+    fp.btns.forEach(b => {
+      b.classList.toggle('on', fp.on); b.setAttribute('aria-pressed', String(fp.on));
+      const label = fp.on ? '1인칭 끄기' : '1인칭 보기';
+      b.querySelector('.lb').textContent = label; if (b.hasAttribute('aria-label')) b.setAttribute('aria-label', label);
+    });
+    el('pvFpPad').querySelectorAll('button').forEach(b => b.classList.remove('on'));
+  }
+  fp.btns.forEach(b => { b.onclick = () => { setFp(!fp.on); closeDrawer(); }; });
+  function fpFocus(s) {
+    const c = s.box.getCenter(new THREE.Vector3()), from = camera.position.clone(), to = from.clone();
+    const level = new THREE.Vector3(c.x - from.x, 0, c.z - from.z), dist = level.length();
+    const want = Math.max(1.5, s.box.getSize(new THREE.Vector3()).length() * 1.1);
+    let go = 0;
+    if (dist > 4 && dist > want + 0.5) { level.normalize(); go = Math.min(dist - want, fpFree(from, level, dist - want)); to.addScaledVector(level, go); }
+    const d = c.clone().sub(to), yaw = fpYaw(d);
+    fp.turn = { t0: performance.now(), ms: REDUCED ? 1 : Math.min(1800, 650 + 180 * go), from, to,
+                y0: fp.yaw, y1: fp.yaw + Math.atan2(Math.sin(yaw - fp.yaw), Math.cos(yaw - fp.yaw)),   // the short way round
+                p0: fp.pitch, p1: THREE.MathUtils.clamp(Math.atan2(d.y, Math.hypot(d.x, d.z)), -1.2, 1.2) };
+    fpRun();
+  }
+  function fpStep(now) {
+    fp.raf = 0;
+    if (!fp.on) return;
+    const dt = fp.last ? Math.min(0.2, (now - fp.last) / 1000) : 0;   // a slow frame still walks (up to 0.64 m a step)
+    fp.last = now;
+    const held = new Set([...fp.keys.values(), ...fp.pad]);
+    const f = held.has('f') - held.has('b'), s = held.has('r') - held.has('l');
+    if (f || s) fp.turn = null;   // walking takes over from a look at a piece
+    const t = fp.turn;
+    if (t) {
+      const k = THREE.MathUtils.clamp((now - t.t0) / t.ms, 0, 1), e = ease(k);
+      fp.yaw = THREE.MathUtils.lerp(t.y0, t.y1, e); fp.pitch = THREE.MathUtils.lerp(t.p0, t.p1, e);
+      camera.position.lerpVectors(t.from, t.to, e);
+      if (k >= 1) fp.turn = null;
+    }
+    if ((f || s) && dt > 0) {
+      const pos = camera.position, sn = Math.sin(fp.yaw), cs = Math.cos(fp.yaw);
+      const move = new THREE.Vector3(-sn * f + cs * s, 0, -cs * f - sn * s).normalize();
+      const dist = (fp.fast ? FP_FAST : FP_SPEED) * dt;
+      // up to the gap, then the rest of the step along the face that stopped it (its distance stays the same)
+      const free = fpFree(pos, move, dist);
+      pos.addScaledVector(move, free);
+      if (free < dist) {
+        const along = move.clone().addScaledVector(fpWall, -move.dot(fpWall)), d = (dist - free) * along.length();
+        if (d > 1e-3) { along.normalize(); pos.addScaledVector(along, fpFree(pos, along, d)); }
+      }
+      pos.x = THREE.MathUtils.clamp(pos.x, planBox.min.x - 0.5, planBox.max.x + 0.5);
+      pos.z = THREE.MathUtils.clamp(pos.z, planBox.min.z - 0.5, planBox.max.z + 0.5);
+      pos.y = fp.floorY + FP_EYE;
+    }
+    if (f || s || t) fpAim();
+    if (f || s || fp.turn) fp.raf = requestAnimationFrame(fpStep); else fp.last = 0;
+  }
+  const fpRun = () => { if (!fp.raf) fp.raf = requestAnimationFrame(fpStep); };
+  addEventListener('keydown', e => {
+    if (!fp.on || !FP_CODES[e.code] || e.ctrlKey || e.metaKey || e.altKey || /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName)) return;
+    e.preventDefault();          // the arrow keys would scroll a list
+    fp.keys.set(e.code, FP_CODES[e.code]); fp.fast = e.shiftKey; fpRun();
+  });
+  addEventListener('keyup', e => { fp.keys.delete(e.code); fp.fast = e.shiftKey; });
+  addEventListener('blur', () => { fp.keys.clear(); fp.pad.clear(); });
+  // a drag turns the view: the picture follows the pointer (a full screen height turns by the lens angle)
+  renderer.domElement.addEventListener('pointerdown', e => { if (fp.on && !fp.drag) fp.drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; });
+  addEventListener('pointermove', e => {
+    const g = fp.drag;
+    if (!fp.on || !g || g.id !== e.pointerId) return;
+    const k = THREE.MathUtils.degToRad(camera.fov) / innerHeight;
+    fp.yaw += (e.clientX - g.x) * k;
+    fp.pitch = THREE.MathUtils.clamp(fp.pitch + (e.clientY - g.y) * k, -1.3, 1.3);
+    g.x = e.clientX; g.y = e.clientY;
+    fp.turn = null; fpAim();
+  });
+  const fpUp = e => { if (fp.drag?.id === e.pointerId) fp.drag = null; };
+  addEventListener('pointerup', fpUp); addEventListener('pointercancel', fpUp);
+  // the direction pad: held down, it keeps walking (pointer capture: a finger sliding off still lets go here)
+  el('pvFpPad').querySelectorAll('button').forEach(b => {
+    const go = b.dataset.go, stop = () => { fp.pad.delete(go); b.classList.remove('on'); };
+    b.addEventListener('pointerdown', e => { e.preventDefault(); b.setPointerCapture(e.pointerId); fp.pad.add(go); b.classList.add('on'); fpRun(); });
+    b.addEventListener('pointerup', stop); b.addEventListener('pointercancel', stop); b.addEventListener('lostpointercapture', stop);
+    b.addEventListener('contextmenu', e => e.preventDefault());
+  });
   let down = null;
   renderer.domElement.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId }; });
   renderer.domElement.addEventListener('pointerup', e => {
@@ -6028,12 +6226,13 @@ await (async function presentation() {
       else if (el('pvScrim').classList.contains('show')) closeShare();
       else if (el('pvQuoteScrim').classList.contains('show')) closeQuote();
       else if (el('pvSide').classList.contains('open')) closeDrawer();
+      else if (fp.on) setFp(false);
       else if (selected || cadSelection) clearSel();
       else if (EMBED) window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*');
     }
-    if (e.key === 'D' && e.shiftKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
+    if (e.key === 'D' && e.shiftKey && !fp.on && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);   // Shift+D runs right in 1인칭
   });
-  window.__present = { rooms, show, setTour, setDebug, openQuote, setPlan, setView, selectPiece, clearSel, pieces, pickAt, roomPose };
+  window.__present = { rooms, show, setTour, setFp, fp, setDebug, openQuote, setPlan, setView, selectPiece, clearSel, pieces, pickAt, roomPose };
   setTour(false);   // still until 둘러보기 is pressed
   if (quotePath && qs.get('open') === 'quote') void openQuote();
 })();
