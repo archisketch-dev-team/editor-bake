@@ -103,3 +103,29 @@ def separate(parts, kind):
             moved[obj.name] = {'mm': steps * STEP / MM, 'over': first, 'left': over or None}
         placed.append((obj.name, mine))
     return moved
+
+
+def separate_crossed_beams(parts):
+    """Large-scene fallback: lower a simple beam where the two outer caps overlap."""
+    by_axis = ([], [])
+    for obj in parts:
+        if not 0 < len(obj.data.polygons) <= 1024:
+            continue
+        box = np.asarray(obj.bound_box)
+        low, high = box.min(0), box.max(0)
+        x, y, z = high - low
+        if max(x, y) < 4 * max(min(x, y), z) or min(x, y, z) <= STEP:
+            continue
+        planes = flat_planes(obj)
+        if len(planes) < 2 or abs(planes[0][0] - low[2]) > SAME_PLANE or abs(planes[-1][0] - high[2]) > SAME_PLANE:
+            continue
+        by_axis[int(y > x)].append((obj, (planes[0], planes[-1])))
+
+    moved = []
+    for obj, caps in by_axis[0]:
+        # Both outer caps must tie. A beam resting on another beam is a real contact.
+        if any(all(shared_samples(a, b) >= MIN_SAMPLES for a, b in zip(caps, other))
+               for _, other in by_axis[1]):
+            move(obj, -STEP)
+            moved.append(obj.name)
+    return moved

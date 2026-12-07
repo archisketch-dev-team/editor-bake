@@ -181,7 +181,7 @@ if want space_prebake && fresh space_prebake "$K_SP" "$P/space_prebake_4k_white.
 fi
 
 # ---------------------------------------------------------------- furniture
-K_FU=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code furn_lm.py auto_chart.py orient_parts.py)" "${FURN_ENV[*]}")
+K_FU=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code furn_lm.py auto_chart.py orient_parts.py ceiling_ties.py)" "${FURN_ENV[*]}")
 if want furn_unwrap && fresh furn_unwrap "$K_FU" "$FW/furn_unwrap_high.blend"; then
   step furn_unwrap "${FURN_ENV[@]}" "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_lm.py" -- \
     unwrap "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY"
