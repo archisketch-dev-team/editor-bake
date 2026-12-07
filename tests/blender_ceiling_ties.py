@@ -1,0 +1,126 @@
+"""ceiling_ties.separate: ceiling parts that share a plane and area move apart, others stay; and the bake
+reason for it: two coincident downward faces each bake black where the other catches their rays, and after
+separate() the lower face bakes lit.
+
+Run: blender -b --factory-startup --python-exit-code 1 --python tests/blender_ceiling_ties.py
+"""
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
+import ceiling_ties  # noqa: E402
+
+MM, STEP = ceiling_ties.MM, ceiling_ties.STEP
+CEIL = 31.497   # an edited ceiling bottom (3.1497 m), scene units of 0.1 m
+
+
+def kind(obj):
+    return int(obj.name.startswith('roof'))
+
+
+def slab(name, x0, y0, x1, y1, z0=CEIL, z1=CEIL + 4.506):
+    bpy.ops.mesh.primitive_cube_add()
+    obj = bpy.context.object
+    obj.name = name
+    for v in obj.data.vertices:
+        v.co.x = x0 if v.co.x < 0 else x1
+        v.co.y = y0 if v.co.y < 0 else y1
+        v.co.z = z0 if v.co.z < 0 else z1
+    return obj
+
+
+def plane(name, x0, y0, x1, y1, z, down=True):
+    bpy.ops.mesh.primitive_plane_add()
+    obj = bpy.context.object
+    obj.name = name
+    for v in obj.data.vertices:
+        v.co.x = x0 if v.co.x < 0 else x1
+        v.co.y = y0 if v.co.y < 0 else y1
+        v.co.z = z
+    if down:
+        obj.data.flip_normals()
+    return obj
+
+
+def zmin(obj):
+    return min(v.co.z for v in obj.data.vertices)
+
+
+def clear():
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o, do_unlink=True)
+
+
+def test_separate():
+    clear()
+    a = slab('roof-a', 0, 0, 40, 30)
+    b = slab('roof-b', 20, 0, 60, 30)            # 20 x 30 units shared with a: one step down
+    c = slab('roof-c', 0, 30, 40, 50)            # shares only an edge with a: stays
+    d = slab('roof-d', 30, 10, 50, 20)           # inside a and b: two steps down
+    e = plane('roof_room', 0, 0, 40, 30, CEIL + 0.3 * MM)   # flat ceiling 0.3 mm above (planner order): stays
+    f = slab('roof-f', 70, 0, 90, 30)            # alone
+    wall = slab('edge_w', 0, -1, 40, 0, 0, CEIL)  # not a ceiling, never moved
+    moved = ceiling_ties.separate([a, b, c, d, e, f, wall], kind)
+    print('moved', moved)
+    assert set(moved) == {'roof-b', 'roof-d'}, moved
+    assert moved['roof-b']['over'] == ['roof-a'] and moved['roof-b']['mm'] == 1.0, moved
+    assert moved['roof-d']['mm'] == 2.0 and moved['roof-d']['left'] is None, moved
+    for o, want in ((a, CEIL), (c, CEIL), (f, CEIL), (b, CEIL - STEP), (d, CEIL - 2 * STEP)):
+        assert abs(zmin(o) - want) < 1e-5, (o.name, zmin(o), want)
+    assert abs(zmin(e) - (CEIL + 0.3 * MM)) < 1e-5
+    assert abs(zmin(wall)) < 1e-5
+    # no ceiling shares a plane and area any more
+    planes = {o.name: ceiling_ties.flat_planes(o) for o in (a, b, c, d, e, f)}
+    names = sorted(planes)
+    for i, n in enumerate(names):
+        for m in names[i + 1:]:
+            assert not any(ceiling_ties.shared_samples(p, q) >= ceiling_ties.MIN_SAMPLES
+                           for p in planes[n] for q in planes[m]), (n, m)
+
+
+def bake_dark(obj, res=48):
+    """Share of the overlap texels (u > 0.5 for 'a', u < 0.5 for 'b') that bake dark (diffuse light, no colour)."""
+    img = bpy.data.images.new(obj.name + '_lm', res, res, float_buffer=True)
+    mat = bpy.data.materials.new(obj.name)
+    node = mat.node_tree.nodes.new('ShaderNodeTexImage')
+    node.image = img
+    mat.node_tree.nodes.active = node
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    bpy.ops.object.select_all(action='DESELECT')
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.bake(type='DIFFUSE', pass_filter={'DIRECT', 'INDIRECT'}, margin=0)
+    px = np.array(img.pixels[:], np.float32).reshape(res, res, 4)[..., 0]
+    half = px[:, res // 2 + 2:] if obj.name.endswith('a') else px[:, :res // 2 - 2]
+    lit = np.median(px[:, :res // 2 - 2] if obj.name.endswith('a') else px[:, res // 2 + 2:])
+    return float((half < 0.25 * lit).mean())
+
+
+def test_bake():
+    clear()
+    scene = bpy.context.scene
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
+    scene.cycles.samples = 16
+    scene.world = scene.world or bpy.data.worlds.new('w')
+    scene.world.color = (0, 0, 0)
+    plane('floor', -10, -10, 30, 20, 0, down=False)
+    bpy.ops.object.light_add(type='POINT', location=(10, 5, 15))
+    bpy.context.object.data.energy = 200000
+    a = plane('roof-a', 0, 0, 10, 10, CEIL)        # shares x 5..10 with b
+    b = plane('roof-b', 5, 0, 15, 10, CEIL)
+    before = (bake_dark(a), bake_dark(b))
+    moved = ceiling_ties.separate([a, b], kind)
+    after = (bake_dark(a), bake_dark(b))
+    print('dark share of the shared half: before', before, 'after', after, moved)
+    assert max(before) > 0.2, before            # coincident: at least one bakes black over the shared area
+    assert after[1] < 0.02, after               # moved down: the lower face (seen from the room) bakes lit
+
+
+test_separate()
+test_bake()
+print('blender_ceiling_ties OK')

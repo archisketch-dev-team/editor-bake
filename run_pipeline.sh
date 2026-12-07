@@ -137,7 +137,7 @@ if [ -n "$EB_LOD0_ERROR" ]; then
   fi
   SRC_SCENE="$L0"
 fi
-K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py)")
+K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py ceiling_ties.py)")
 FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4
   # scene face budget (pipeline/furn_lm.py face_plan), 0 = off (default): part of the furn_unwrap cache key
   LM_FACE_BUDGET="${EB_FACE_BUDGET:-0}" LM_MIN_REPEAT_RATIO="${EB_MIN_REPEAT_RATIO:-0.04}"
