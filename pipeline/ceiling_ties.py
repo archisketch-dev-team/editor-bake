@@ -14,7 +14,7 @@ from mathutils.bvhtree import BVHTree
 
 MM = 0.01               # the scene unit is 0.1 m
 SAME_PLANE = 0.05 * MM  # flat ceilings 0.3 mm above an edited ceiling (the planner's own order) are not a tie
-STEP = 0.5 * MM         # 0.5 mm: depth-separable from 30 m away (near 0.3 m, 24-bit depth: 0.18 mm)
+STEP = 1.0 * MM         # 1 mm (2026-12-07): 24-bit depth with near 0.3 m still tells 1 mm apart 70 m away
 MAX_STEPS = 8
 CELL = 10 * MM          # sample spacing 1 cm at the finest ...
 MAX_GRID = 128          # ... and at most 128 x 128 samples over the box two planes share

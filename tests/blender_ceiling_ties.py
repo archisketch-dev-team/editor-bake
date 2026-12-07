@@ -66,8 +66,8 @@ def test_separate():
     moved = ceiling_ties.separate([a, b, c, d, e, f, wall], kind)
     print('moved', moved)
     assert set(moved) == {'roof-b', 'roof-d'}, moved
-    assert moved['roof-b']['over'] == ['roof-a'] and moved['roof-b']['mm'] == 0.5, moved
-    assert moved['roof-d']['mm'] == 1.0 and moved['roof-d']['left'] is None, moved
+    assert moved['roof-b']['over'] == ['roof-a'] and moved['roof-b']['mm'] == 1.0, moved
+    assert moved['roof-d']['mm'] == 2.0 and moved['roof-d']['left'] is None, moved
     for o, want in ((a, CEIL), (c, CEIL), (f, CEIL), (b, CEIL - STEP), (d, CEIL - 2 * STEP)):
         assert abs(zmin(o) - want) < 1e-5, (o.name, zmin(o), want)
     assert abs(zmin(e) - (CEIL + 0.3 * MM)) < 1e-5
