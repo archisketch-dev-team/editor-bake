@@ -16,16 +16,17 @@ def run(tmp_path, *extra):
 
 def test_lod0_shared_answers_are_reported(tmp_path):
     lod0 = tmp_path / 'scene.lod0.blend.json'
-    lod0.write_text(json.dumps({'summary': {'meshes': 1215, 'cache_hits': 1215,
-                                            'shared_cache': {'get_hit': 172}}, 'meshes': []}))
+    lod0.write_text(json.dumps({'summary': {'meshes': 1215, 'cache_hits': 705, 'budget_cache_hits': 126,
+                                            'shared_cache': {'get_hit': 129}}, 'meshes': []}))
     report, printed = run(tmp_path, str(lod0))
-    assert report['lod0_cache'] == {'meshes': 1215, 'hits': 1215, 'shared': {'get_hit': 172}}
-    assert 'LOD0 1215/1215 meshes cached' in printed
+    assert report['lod0_cache'] == {'meshes': 1215, 'hits': 705, 'budget_hits': 126, 'shared': {'get_hit': 129}}
+    assert 'LOD0 705/1215 meshes + 126 budget reductions cached' in printed
 
 
 def test_missing_inputs_count_as_empty(tmp_path):
+    empty = {'meshes': 0, 'hits': 0, 'budget_hits': 0, 'shared': {}}
     report, _ = run(tmp_path, str(tmp_path / 'missing.json'))
-    assert report['lod0_cache'] == {'meshes': 0, 'hits': 0, 'shared': {}}
+    assert report['lod0_cache'] == empty
     report, _ = run(tmp_path)          # older callers pass three arguments
-    assert report['lod0_cache'] == {'meshes': 0, 'hits': 0, 'shared': {}}
+    assert report['lod0_cache'] == empty
     assert report['model_cache'] == {} and report['placements']['total'] == 0

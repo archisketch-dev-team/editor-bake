@@ -6,8 +6,9 @@ The work folder is emptied after a queue job, so this is the record of the run:
   model_cache   furn_lm.py prepared models (clean-up + UV2) in <bucket>/projects/_bake-assets/model-cache:
                 get_hit / get_miss / put_ok answers of pipeline/model_cache_s3.py
   placements    per furniture placement, where its UV2 came from (model_cache = loaded, not unwrapped again)
-  lod0_cache    glb-lod-optimizer build_reduced_blend.py per-mesh LOD0 (<model-cache>/lod0): meshes, local hits and
-                the shared answers (get_hit / get_miss / put_ok) for the heavy meshes, from <run>/lod0/scene.lod0.blend.json
+  lod0_cache    glb-lod-optimizer build_reduced_blend.py per-mesh LOD0 (<model-cache>/lod0): meshes, cached records
+                used (hits: per mesh, budget_hits: placed-budget reductions) and the shared answers (get_hit / get_miss /
+                put_ok) for the heavy meshes, from <run>/lod0/scene.lod0.blend.json
 
 usage: cache_report.py <product-lods.json> <furn_out dir> <out.json> [<scene.lod0.blend.json>]
        (missing inputs count as empty)
@@ -53,7 +54,7 @@ def build(product_lods_path, furn_out, lod0_path=None):
         'model_cache': dict(shared),
         'placements': {'total': len(uv), 'uv_source': dict(sources)},
         'lod0_cache': {'meshes': lod0.get('meshes', 0), 'hits': lod0.get('cache_hits', 0),
-                       'shared': lod0.get('shared_cache') or {}},
+                       'budget_hits': lod0.get('budget_cache_hits', 0), 'shared': lod0.get('shared_cache') or {}},
     }
 
 
@@ -62,7 +63,8 @@ def summary(report):
     return (f"cache: product LOD {p['reused']} reused / {p['created']} created / {p['skipped']} skipped of {p['products']}; "
             f"model cache hit {m.get('get_hit', 0)} miss {m.get('get_miss', 0)} put {m.get('put_ok', 0)}; "
             f"placements {u['total']} uv {u['uv_source']}; "
-            f"LOD0 {l0['hits']}/{l0['meshes']} meshes cached, shared {l0['shared']}")
+            f"LOD0 {l0['hits']}/{l0['meshes']} meshes + {l0['budget_hits']} budget reductions cached, "
+            f"shared {l0['shared']}")
 
 
 if __name__ == '__main__':
