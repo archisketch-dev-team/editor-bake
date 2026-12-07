@@ -213,6 +213,7 @@ t_bake=$(( $(date +%s) - t1 ))
 # What came from the shared caches (product LODs, model clean-up + UV2) and what this run added.
 # Uploaded with the result (web/cache_report.json), since the work folder is emptied after the job.
 python3 "$EB/pipeline/cache_report.py" "$ROOT/runs/$NAME.product-lods.json" "$RUN/furn_out" "$RUN/web/cache_report.json" \
+  "$RUN/lod0/scene.lod0.blend.json" \
   || echo "cache report failed" >&2
 peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs/$NAME.time")
 

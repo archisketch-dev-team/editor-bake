@@ -126,11 +126,20 @@ if [ -n "$EB_LOD0_ERROR" ]; then
     mkdir -p "$R/lod0"; rm -f "$L0" "$L0.json"          # the script refuses to overwrite
     # Each product mesh's LOD0 is taken from the cache first (EB_LOD0_CACHE, default <model cache>/lod0);
     # a mesh not there yet is reduced and stored, so the next scene with that product skips it.
+    # A queue Job starts with an empty disk (emptyDir), so the heavy meshes' entries (over the keep limit, or reduced
+    # for the placed budget) are also shared through S3 next to the furn_lm model cache: <LM_MODEL_CACHE_S3>/lod0,
+    # same helper and write rule (LM_MODEL_CACHE_S3_WRITE). Without it every bake reduced them again (BDCG lod0 151 s).
+    L0_CACHE="${EB_LOD0_CACHE-${EB_MODEL_CACHE:+$EB_MODEL_CACHE/lod0}}"
+    L0_SHARED=
+    if [ -n "$L0_CACHE" ] && [ -n "${LM_MODEL_CACHE_S3:-}" ]; then
+      L0_SHARED=$(python3 -c 'import json, sys; b, _, p = sys.argv[3].partition("/"); print(json.dumps(sys.argv[1:3] + [b, (p.strip("/") + "/lod0").lstrip("/")] + sys.argv[4:]))' \
+        python3 "$EB_PIPE/model_cache_s3.py" "$LM_MODEL_CACHE_S3" "$L0_CACHE" "${LM_MODEL_CACHE_S3_WRITE:-0}" --optional-blend)
+    fi
     # EB_LOD0_SCENE_MIN_TRIS (5 M): a scene with fewer placed triangles keeps its meshes (bolts / hidden parts still go).
     # The reduction took a 415 k-triangle flat to 94 k (130 k-face sofa -> 10 %, faceted cushions, 2026-11-25).
     step lod0 env KIROCREW_SCRATCH="$R/lod0" REDUCE_DROP_PART="$DROP_PART" REDUCE_SCENE_MIN_TRIS="${EB_LOD0_SCENE_MIN_TRIS:-5000000}" \
       REDUCE_KEEP_MAX_TRIS="${LOD0_KEEP:-0}" REDUCE_KEEP_PLACED_BUDGET="${LOD0_BUDGET:-0}" \
-      REDUCE_CACHE="${EB_LOD0_CACHE-${EB_MODEL_CACHE:+$EB_MODEL_CACHE/lod0}}" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
+      REDUCE_CACHE="$L0_CACHE" REDUCE_CACHE_SHARED="$L0_SHARED" "$EB_BLENDER" -b "$SRC_SCENE" --python-exit-code 1 \
       --python "$LOD_TOOL/scripts/build_reduced_blend.py" -- "$L0" "$EB_LOD0_ERROR" "${EB_LOD0_MIN_TRIS:-2000}"
     require_file "$L0" "LOD0 scene"
     done_stage lod0 "$K_L0"
