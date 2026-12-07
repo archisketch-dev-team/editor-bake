@@ -419,8 +419,8 @@ def island_filter(rgb, ids, guide=None):
     return acc / np.maximum(wsum, 1e-8)[..., None]
 
 
-def smooth_selected(rgb, ids, wgt):
-    """Apply the same Gaussian in offset order, only where it contributes to the blend."""
+def smooth_selected(rgb, ids, wgt, guide=None):
+    """Apply the same-island filter in offset order, only where it contributes to the blend."""
     rows, cols = np.nonzero(wgt)
     out = rgb.copy()
     if not rows.size:
@@ -432,6 +432,7 @@ def smooth_selected(rgb, ids, wgt):
     stride = labels.shape[1]
     labels = labels.ravel()
     pixels = np.pad(rgb, ((radius, radius), (radius, radius), (0, 0)), mode='wrap').reshape(-1, 3)
+    guidance = None if guide is None else np.pad(guide, radius, mode='wrap').ravel()
     offsets = []
     for dy in range(-radius, radius + 1):
         for dx in range(-radius, radius + 1):
@@ -447,11 +448,17 @@ def smooth_selected(rgb, ids, wgt):
         x = cols[start:start + 65536]
         centre = (y + radius) * stride + x + radius
         centre_label = labels[centre]
+        if guidance is not None:
+            centre_lum = guidance[centre]
+            range_scale = np.maximum(RANGE * centre_lum, 1e-4)
         acc = np.zeros((y.size, 3), np.float32)
         wsum = np.zeros(y.size, np.float32)
         for offset, gaussian in offsets:
             neighbour = centre - offset
             weight = (labels[neighbour] == centre_label).astype(np.float32) * gaussian
+            if guidance is not None:
+                delta = (guidance[neighbour] - centre_lum) / range_scale
+                weight *= np.exp(-0.5 * delta ** 2)
             acc += pixels[neighbour] * weight[:, None]
             wsum += weight
         smoothed = acc / np.maximum(wsum, 1e-8)[:, None]
@@ -623,8 +630,12 @@ for p in paths:
             wgt = np.clip((loc - T0) / (T1 - T0), 0, 1) * m
         if SELECT == 'narrow' or EDGE_LOG > 0:
             wgt = wgt * select_mask(rgb, ids, inside)
-        if RANGE <= 0 and MODE == 'noisy' and np.isfinite(wgt).all() and np.isfinite(rgb).all():
-            out = smooth_selected(rgb, ids, wgt)
+        if MODE == 'noisy' and np.isfinite(wgt).all() and np.isfinite(rgb).all():
+            guide = None
+            if RANGE > 0 and wgt.any():
+                # Follow the same two-pass filter without gathering the final pass at unweighted texels.
+                guide = smooth_selected(rgb, ids, inside.astype(np.float32)).mean(2)
+            out = smooth_selected(rgb, ids, wgt, guide)
         else:
             sm = island_filter(rgb, ids)
             if RANGE > 0:                                         # edge-aware second pass, guided by the first
