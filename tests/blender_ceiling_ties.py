@@ -4,11 +4,13 @@ separate() the lower face bakes lit.
 
 Run: blender -b --factory-startup --python-exit-code 1 --python tests/blender_ceiling_ties.py
 """
+import math
 import sys
 from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
 import ceiling_ties  # noqa: E402
@@ -98,6 +100,61 @@ def test_crossed_beams():
     assert all(ceiling_ties.shared_samples(p, q) == 0 for p, q in zip(a_caps, b_caps))
 
 
+def test_crossed_beams_moved_into_place():
+    """furn_lm makes a fresh piece in its own space, Blender evaluates it, then me.transform() moves it into place:
+    obj.bound_box keeps the old box until the next depsgraph update, so the beams must be measured from the mesh."""
+    clear()
+    beams = [slab(name, -45, -4.5, 45, 4.5, 0, 4.506) for name in ('beam-y', 'beam-x')]
+    bpy.context.view_layer.update()
+    beams[0].data.transform(Matrix.Translation((4.5, 25, CEIL)) @ Matrix.Rotation(math.pi / 2, 4, 'Z'))
+    beams[1].data.transform(Matrix.Translation((5, 4.5, CEIL)))
+    for obj in beams:
+        obj.data.update()
+    assert ceiling_ties.separate_crossed_beams(beams) == ['beam-x']
+    assert abs(zmin(beams[1]) - (CEIL - STEP)) < 1e-5
+
+
+def strip_beam(name, x0, y0, x1, y1, offsets_mm):
+    """A beam whose bottom is strips along y at CEIL + offset (mm). They chain into one plane (SAME_PLANE apart)
+    whose mean height is above the lowest corner, like BDCG box 3's bottom (0.056 mm, 2026-12-07)."""
+    z0, z1 = CEIL, CEIL + 4.506
+    verts, faces = [], []
+    for i, off in enumerate(offsets_mm):
+        ya, yb = y0 + (y1 - y0) * i / len(offsets_mm), y0 + (y1 - y0) * (i + 1) / len(offsets_mm)
+        k = len(verts)
+        verts += [(x0, ya, z0 + off * MM), (x1, ya, z0 + off * MM), (x1, yb, z0 + off * MM), (x0, yb, z0 + off * MM)]
+        faces.append((k, k + 3, k + 2, k + 1))
+    top = len(verts)
+    verts += [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+    faces.append((top, top + 1, top + 2, top + 3))
+    low = len(verts)
+    verts += [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)]
+    faces += [(low + a, low + b, top + b, top + a) for a, b in ((0, 1), (1, 2), (2, 3), (3, 0))]
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    obj = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def test_crossed_beams_uneven_cap():
+    clear()
+    a = strip_beam('beam-y', 0, -20, 9, 70, (-0.04, 0.0, 0.04, 0.08))
+    b = slab('beam-x', -40, 0, 50, 9)
+    assert ceiling_ties.separate_crossed_beams([a, b]) == ['beam-x']
+    assert abs(zmin(b) - (CEIL - STEP)) < 1e-5
+
+
+def test_crossed_beams_stepped_cap():
+    """The part of beam-y's bottom under the crossing is 0.8 mm below its wider rest: still a tie."""
+    clear()
+    a = strip_beam('beam-y', 0, -20, 9, 70, (0.0, 0.8, 0.8))
+    b = slab('beam-x', -40, 0, 50, 9)
+    assert ceiling_ties.separate_crossed_beams([a, b]) == ['beam-x']
+    assert abs(zmin(b) - (CEIL - STEP)) < 1e-5
+
+
 def bake_dark(obj, res=48):
     """Share of the overlap texels (u > 0.5 for 'a', u < 0.5 for 'b') that bake dark (diffuse light, no colour)."""
     img = bpy.data.images.new(obj.name + '_lm', res, res, float_buffer=True)
@@ -140,5 +197,8 @@ def test_bake():
 
 test_separate()
 test_crossed_beams()
+test_crossed_beams_moved_into_place()
+test_crossed_beams_uneven_cap()
+test_crossed_beams_stepped_cap()
 test_bake()
 print('blender_ceiling_ties OK')

@@ -36,11 +36,11 @@ def flat_planes(obj):
             faces.append((float(z.mean()), idx))
     faces.sort(key=lambda f: f[0])
     groups = []
-    for z, idx in faces:
-        if groups and z - groups[-1][-1][0] <= SAME_PLANE:
-            groups[-1].append((z, idx))
+    for face in faces:
+        if groups and face[0] - groups[-1][-1][0] <= SAME_PLANE:
+            groups[-1].append(face)
         else:
-            groups.append([(z, idx)])
+            groups.append([face])
     planes = []
     for group in groups:
         used = sorted({i for _, idx in group for i in idx})
@@ -105,27 +105,44 @@ def separate(parts, kind):
     return moved
 
 
+def beam_caps(obj, low, high):
+    """(bottoms, tops) of a beam: its horizontal planes within STEP of the lowest and of the highest point, or None.
+    A modelled beam's caps are not exactly flat: BDCG box 3 (2026-12-07) had its bottom plane 0.056 mm above its
+    lowest corner, past SAME_PLANE, so it was taken for no beam and box 14 crossing it never moved. A cap may also
+    come in steps (the part under the crossing 0.8 mm below the rest), so every plane near the end counts."""
+    planes = flat_planes(obj)
+    bottoms = [p for p in planes if p[0] - low <= STEP]
+    tops = [p for p in planes if high - p[0] <= STEP]
+    return (bottoms, tops) if bottoms and tops else None
+
+
+def ties(mine, theirs):
+    return any(shared_samples(a, b) >= MIN_SAMPLES for a in mine for b in theirs)
+
+
 def separate_crossed_beams(parts):
     """Large-scene fallback: lower a simple beam where the two outer caps overlap."""
     by_axis = ([], [])
     for obj in parts:
         if not 0 < len(obj.data.polygons) <= 1024:
             continue
-        box = np.asarray(obj.bound_box)
-        low, high = box.min(0), box.max(0)
+        # Mesh coordinates, not obj.bound_box: furn_lm moves a freshly prepared piece into place with
+        # me.transform() after Blender has evaluated it, and bound_box keeps the old box until the next update.
+        co = np.empty(len(obj.data.vertices) * 3, np.float64)
+        obj.data.vertices.foreach_get('co', co)
+        co = co.reshape(-1, 3)
+        low, high = co.min(0), co.max(0)
         x, y, z = high - low
         if max(x, y) < 4 * max(min(x, y), z) or min(x, y, z) <= STEP:
             continue
-        planes = flat_planes(obj)
-        if len(planes) < 2 or abs(planes[0][0] - low[2]) > SAME_PLANE or abs(planes[-1][0] - high[2]) > SAME_PLANE:
-            continue
-        by_axis[int(y > x)].append((obj, (planes[0], planes[-1])))
+        caps = beam_caps(obj, low[2], high[2])
+        if caps is not None:
+            by_axis[int(y > x)].append((obj, caps))
 
     moved = []
     for obj, caps in by_axis[0]:
         # Both outer caps must tie. A beam resting on another beam is a real contact.
-        if any(all(shared_samples(a, b) >= MIN_SAMPLES for a, b in zip(caps, other))
-               for _, other in by_axis[1]):
+        if any(all(ties(a, b) for a, b in zip(caps, other)) for _, other in by_axis[1]):
             move(obj, -STEP)
             moved.append(obj.name)
     return moved
