@@ -146,7 +146,6 @@ def test_crossed_beams_uneven_cap():
     assert abs(zmin(b) - (CEIL - STEP)) < 1e-5
 
 
-
 def test_crossed_beams_stepped_cap():
     """The part of beam-y's bottom under the crossing is 0.8 mm below its wider rest: still a tie."""
     clear()
@@ -154,6 +153,7 @@ def test_crossed_beams_stepped_cap():
     b = slab('beam-x', -40, 0, 50, 9)
     assert ceiling_ties.separate_crossed_beams([a, b]) == ['beam-x']
     assert abs(zmin(b) - (CEIL - STEP)) < 1e-5
+
 
 def bake_dark(obj, res=48):
     """Share of the overlap texels (u > 0.5 for 'a', u < 0.5 for 'b') that bake dark (diffuse light, no colour)."""
