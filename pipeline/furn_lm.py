@@ -382,7 +382,7 @@ import auto_chart  # noqa: E402
 
 def stored_uv2(src, piece, use_npy=True):
     """UV2 made earlier for this model in the content-keyed .npy cache (use_npy, legacy runs only).
-    The model's own channel 2 is read by lightmap_uv (second_channel)."""
+    The model's own channel 2 is read by lightmap_uv (uv_channels)."""
     me = piece.data
     n = len(me.loops) * 2
     if not use_npy or UV2_CACHE is None:
@@ -754,22 +754,20 @@ def _model_side(me):
     return min(TILE - 16, math.sqrt(max(area_cm2, need)) * PX_PER_CM)
 
 
-def second_channel(me, render_name):
-    """Name of the model's channel 2 (the second UV layer, TEXCOORD_1) when it is a UV of its own, else None.
-    Found by position, not by name: the glTF import calls it 'UVMap.001', the upload's Blender file
-    'ArchiFurnitureUV'. The upload (render-package-fast modeling/bake/uvs.py) makes it from a checked channel 1.
-    Older uploads carry a plain copy of channel 1 there (all 8 models of YxXHHCIEC73E96173EF4CA2, 2026-12-07,
-    with 580-89,088 overlapping faces): no lightmap UV of its own, so channel 1 decides."""
-    if render_name is None or len(me.uv_layers) < 2:
-        return None
-    name = me.uv_layers[1].name
-    if name in (render_name, UV, MODEL_UV):
-        return None
+def uv_channels(me):
+    """(channel 1, channel 2) layer names by position: the model's first two UV layers (glTF TEXCOORD_0 / 1).
+    Not by name: the glTF import calls channel 2 'UVMap.001', the upload's Blender file 'ArchiFurnitureUV'.
+    The upload (render-package-fast modeling/bake/uvs.py) makes channel 2 from a checked channel 1. Older uploads
+    carry a plain copy of channel 1 there (all 8 models of YxXHHCIEC73E96173EF4CA2, 2026-12-07, with 580-89,088
+    overlapping faces): no lightmap UV of its own, so channel 2 is None and channel 1 decides."""
+    names = [l.name for l in me.uv_layers if l.name not in (UV, MODEL_UV)][:2]
+    if len(names) < 2:
+        return (names[0] if names else None), None
     a = np.empty(len(me.loops) * 2, np.float32)
     b = np.empty_like(a)
-    me.uv_layers[name].data.foreach_get('uv', a)
-    me.uv_layers[render_name].data.foreach_get('uv', b)
-    return None if np.array_equal(a, b) else name
+    me.uv_layers[names[0]].data.foreach_get('uv', a)
+    me.uv_layers[names[1]].data.foreach_get('uv', b)
+    return names[0], (None if np.array_equal(a, b) else names[1])
 
 
 def lightmap_uv(piece, stored=None, force=False):
@@ -777,8 +775,8 @@ def lightmap_uv(piece, stored=None, force=False):
 
     stored (flat UV array) = UV2 made earlier for this model: used as is ('stored').
 
-    The model's channel 2 (second_channel, 'channel2'), else its own unwrap (render UV,
-    'own'), is copied and re-packed when it is clean: inside 0-1 and no overlapping faces.
+    The model's channel 2 (uv_channels, 'channel2'; also not squeezed along one axis), else
+    channel 1 ('own'), is copied and re-packed when it is clean: inside 0-1 and no overlapping faces.
     Only otherwise (tiling coordinates past 1 like SKP, or overlaps) it is re-unwrapped:
     auto charts, else Smart UV with margin 0, then packed. (Smart UV's island_margin is
     added around EVERY island; on dense cloth a 0.02 margin left 0.1% of the square for
@@ -791,11 +789,14 @@ def lightmap_uv(piece, stored=None, force=False):
     reveal(me)
     render_name = next((l for l in me.uv_layers if l.active_render), me.uv_layers[0] if me.uv_layers else None)
     render_name = render_name.name if render_name else None
+    # Room for SimpleBake / UV2_Model (8 layers at most): extra layers go from the end, never the render UV or
+    # the two channels (a render UV at the end used to stop the trim, and the next layer.new() failed).
+    keep = {render_name, *[l.name for l in me.uv_layers[:2]]}
     while len(me.uv_layers) >= 6:
-        last = me.uv_layers[-1].name
-        if last == render_name:
+        drop = next((l.name for l in reversed(me.uv_layers) if l.name not in keep), None)
+        if drop is None:
             break
-        me.uv_layers.remove(me.uv_layers[last])
+        me.uv_layers.remove(me.uv_layers[drop])
     bpy.ops.object.select_all(action='DESELECT')
     piece.select_set(True)
     bpy.context.view_layer.objects.active = piece
@@ -811,16 +812,22 @@ def lightmap_uv(piece, stored=None, force=False):
             return _uv_fill(me, UV), 'stored', check
         check['stored_rejected'] = {'fill': round(fill, 4), 'degenerate': round(degen, 3)}
         me.uv_layers.remove(me.uv_layers[UV])
-    # Channel 2 (TEXCOORD_1) first, then channel 1 (the render UV): the first clean one is copied and re-packed.
-    second = second_channel(me, render_name) if not force else None
-    for name, how, pre in ((second, 'channel2', 'ch2_'), (render_name if not force else None, 'own', '')):
+    # Channel 2 (TEXCOORD_1) first, then channel 1: the first clean one is copied and re-packed.
+    first, second = uv_channels(me) if not force else (None, None)
+    for name, how, pre, key in ((second, 'channel2', 'ch2_', 'ch2_'), (first, 'own', '', 'own_')):
         if name is None:
             continue
         clean, oob, overlap = render_uv_check(piece, name)
         check.update({f'{pre}oob_loops': oob, f'{pre}overlap_faces': overlap})
         if clean:
             ok, fill, degen = uv2_usable(me, name)
-            check[f'{pre or "own_"}fill'], check[f'{pre or "own_"}degenerate'] = round(fill, 4), round(degen, 3)
+            check[f'{key}fill'], check[f'{key}degenerate'] = round(fill, 4), round(degen, 3)
+        if clean and ok and how == 'channel2':
+            # channel 1 follows the textures; a channel 2 of its own can be squeezed along one axis, which the
+            # area checks in prepare_model do not see on a uniform placement (stripes in the lightmap)
+            an = uv_aniso_share(me, name)
+            check['ch2_aniso'] = round(an, 3)
+            ok = an <= ANISO_MAX
         if clean and ok:
             buf = np.empty(len(me.loops) * 2, np.float32)
             me.uv_layers[name].data.foreach_get('uv', buf)
@@ -829,14 +836,22 @@ def lightmap_uv(piece, stored=None, force=False):
             me.uv_layers.active = me.uv_layers[UV]
             # The render UV keeps the modeller's layout (24-55% of the square on uploaded models).
             # Same islands, re-packed with UVPackmaster so the lightmap uses the whole square.
-            check[f'{pre or "own_"}repack'] = auto_chart.repack(piece, UV, _model_side(me), margin_px=2)
+            try:
+                check[f'{key}repack'] = auto_chart.repack(piece, UV, _model_side(me), margin_px=2)
+            except Exception as ex:   # a packer error: try the next channel, else unwrap below
+                check[f'{key}repack_error'] = str(ex)[:200]
+                if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                me.uv_layers.remove(me.uv_layers[UV])
+                continue
             fill = _uv_fill(me, UV)
-            check[f'{pre or "own_"}repacked_fill'] = round(fill, 4)
+            check[f'{key}repacked_fill'] = round(fill, 4)
             if 0.05 < fill <= 1.0:
                 buf = np.empty(len(me.loops) * 2, np.float32)
                 me.uv_layers[UV].data.foreach_get('uv', buf)
                 me.uv_layers[UV].data.foreach_set('uv', np.clip(buf, 0, 1))
-                me.uv_layers[render_name].active_render = True
+                if render_name is not None:
+                    me.uv_layers[render_name].active_render = True
                 return fill, how, check
             me.uv_layers.remove(me.uv_layers[UV])   # pack failed: try the next channel, else unwrap below
     me.uv_layers.new(name=UV)
