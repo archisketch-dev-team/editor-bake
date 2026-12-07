@@ -81,6 +81,23 @@ def test_separate():
                            for p in planes[n] for q in planes[m]), (n, m)
 
 
+def test_crossed_beams():
+    clear()
+    a = slab('beam-y', 0, -20, 9, 70)
+    b = slab('beam-x', -40, 0, 50, 9)
+    edge = slab('edge-x', -90, 9, 0, 18)
+    above = slab('above-x', -30, 18, 60, 27, CEIL + 4.506, CEIL + 9.012)
+    parallel = slab('parallel-x', 10, 0, 110, 9)
+    assert ceiling_ties.separate_crossed_beams([a, b, edge, above, parallel]) == ['beam-x']
+    assert abs(zmin(b) - (CEIL - STEP)) < 1e-5
+    for obj in (a, edge, parallel):
+        assert abs(zmin(obj) - CEIL) < 1e-5, obj.name
+    assert abs(zmin(above) - (CEIL + 4.506)) < 1e-5
+    a_caps = ceiling_ties.flat_planes(a)
+    b_caps = ceiling_ties.flat_planes(b)
+    assert all(ceiling_ties.shared_samples(p, q) == 0 for p, q in zip(a_caps, b_caps))
+
+
 def bake_dark(obj, res=48):
     """Share of the overlap texels (u > 0.5 for 'a', u < 0.5 for 'b') that bake dark (diffuse light, no colour)."""
     img = bpy.data.images.new(obj.name + '_lm', res, res, float_buffer=True)
@@ -122,5 +139,6 @@ def test_bake():
 
 
 test_separate()
+test_crossed_beams()
 test_bake()
 print('blender_ceiling_ties OK')

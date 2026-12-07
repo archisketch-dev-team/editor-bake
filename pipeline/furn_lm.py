@@ -1060,6 +1060,13 @@ def unwrap():
     tick('items', items=len(per_item), instances=len(instancers),
          faces_in=sum(p['faces_in'] for p in per_item), faces_out=sum(p['faces_out'] for p in per_item),
          special_items=sum(1 for p in per_item if p['special']), lights=len(lights), lamps=lamps)
+    high_parts = parts.get('Furniture_High', [])
+    if (os.environ.get('LM_CROSS_COPLANAR', '1') == '1'
+            and sum(len(piece.data.polygons) for piece, _ in high_parts) > BMESH_MAX_FACES):
+        # The joined BMesh pass cannot fit. Check crossing beams while pieces are still separate.
+        from ceiling_ties import separate_crossed_beams
+        report['crossed_beams'] = separate_crossed_beams(piece for piece, _ in high_parts)
+        print('FURN_LM crossed beams separated:', report['crossed_beams'], flush=True)
     packing = {}
     for kind, plist in parts.items():
         if not plist:
