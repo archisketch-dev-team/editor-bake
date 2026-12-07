@@ -22,9 +22,8 @@ MIN_SAMPLES = 3         # samples on a shared edge or corner are not an overlap
 UP = Vector((0, 0, 1))
 
 
-def flat_planes(obj, with_area=False):
-    """[(height, (min_x, min_y, max_x, max_y), BVHTree)] of the object's horizontal faces, one per plane
-    (with_area: [(plane, summed face area)])."""
+def flat_planes(obj):
+    """[(height, (min_x, min_y, max_x, max_y), BVHTree)] of the object's horizontal faces, one per plane."""
     me = obj.data
     co = np.empty(len(me.vertices) * 3, np.float64)
     me.vertices.foreach_get('co', co)
@@ -34,7 +33,7 @@ def flat_planes(obj, with_area=False):
         idx = list(p.vertices)
         z = co[idx, 2]
         if z.max() - z.min() <= SAME_PLANE:
-            faces.append((float(z.mean()), idx, p.area))
+            faces.append((float(z.mean()), idx))
     faces.sort(key=lambda f: f[0])
     groups = []
     for face in faces:
@@ -44,13 +43,12 @@ def flat_planes(obj, with_area=False):
             groups.append([face])
     planes = []
     for group in groups:
-        used = sorted({i for _, idx, _ in group for i in idx})
+        used = sorted({i for _, idx in group for i in idx})
         remap = {v: k for k, v in enumerate(used)}
         pts = co[used]
-        tree = BVHTree.FromPolygons([Vector(p) for p in pts], [[remap[i] for i in idx] for _, idx, _ in group])
+        tree = BVHTree.FromPolygons([Vector(p) for p in pts], [[remap[i] for i in idx] for _, idx in group])
         box = (pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max())
-        plane = (float(np.mean([z for z, _, _ in group])), box, tree)
-        planes.append((plane, sum(area for _, _, area in group)) if with_area else plane)
+        planes.append((float(np.mean([z for z, _ in group])), box, tree))
     return planes
 
 
@@ -108,17 +106,18 @@ def separate(parts, kind):
 
 
 def beam_caps(obj, low, high):
-    """(bottom, top) of a beam: its largest horizontal plane within STEP of the lowest and of the highest point,
-    or None. A modelled beam's caps are not exactly flat: BDCG box 3 (2026-12-07) had its bottom plane 0.056 mm
-    above its lowest corner, past SAME_PLANE, so it was taken for no beam and box 14 crossing it never moved."""
-    planes = flat_planes(obj, with_area=True)
+    """(bottoms, tops) of a beam: its horizontal planes within STEP of the lowest and of the highest point, or None.
+    A modelled beam's caps are not exactly flat: BDCG box 3 (2026-12-07) had its bottom plane 0.056 mm above its
+    lowest corner, past SAME_PLANE, so it was taken for no beam and box 14 crossing it never moved. A cap may also
+    come in steps (the part under the crossing 0.8 mm below the rest), so every plane near the end counts."""
+    planes = flat_planes(obj)
+    bottoms = [p for p in planes if p[0] - low <= STEP]
+    tops = [p for p in planes if high - p[0] <= STEP]
+    return (bottoms, tops) if bottoms and tops else None
 
-    def cap(z):
-        near = [(area, plane) for plane, area in planes if abs(plane[0] - z) <= STEP]
-        return max(near, key=lambda n: n[0])[1] if near else None
 
-    bottom, top = cap(low), cap(high)
-    return (bottom, top) if bottom is not None and top is not None and bottom is not top else None
+def ties(mine, theirs):
+    return any(shared_samples(a, b) >= MIN_SAMPLES for a in mine for b in theirs)
 
 
 def separate_crossed_beams(parts):
@@ -143,8 +142,7 @@ def separate_crossed_beams(parts):
     moved = []
     for obj, caps in by_axis[0]:
         # Both outer caps must tie. A beam resting on another beam is a real contact.
-        if any(all(shared_samples(a, b) >= MIN_SAMPLES for a, b in zip(caps, other))
-               for _, other in by_axis[1]):
+        if any(all(ties(a, b) for a, b in zip(caps, other)) for _, other in by_axis[1]):
             move(obj, -STEP)
             moved.append(obj.name)
     return moved
