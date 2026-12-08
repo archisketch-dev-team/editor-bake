@@ -8,7 +8,7 @@ Cycles는 굽기 전 준비(면 방향, 열린 시트 표시, 불투명도 시�
 
 ```
 (기존) space_unwrap ... furn_prebake
-glim_probe   engines/glim/selftest 를 구워 GPU(Vulkan ray query)와 OIDN을 확인 (2초). 안 되면 여기서 바로 실패
+glim_probe   (엔진이 GLIM으로 정해진 뒤, 웹 모델 만들기 전) engines/glim/selftest 를 구워 GPU(Vulkan ray query)와 OIDN을 확인 (2초). 안 되면 여기서 바로 실패
 glim_setup   Cycles 준비만(LM_SKIP_COMBINED): 안팎 뒤집힌 면 바로잡기, 열린 시트(lm_sheet) 표시, 불투명도 시트 굽기
 glim_export  pipeline/glim_export.py (Blender): 공간·가구 한 장면 + 조명 + 하늘 + 방출 + 알파 -> scene.json, meshes.bin
 glim_bake    pipeline/glim_run.py: glim-bake 실행, 결과를 raw/<Space_Lightmap|Furniture_High>_combined.<타일>.exr 로 옮김
@@ -63,9 +63,9 @@ denoise      GLIM이 이미 노이즈를 지웠으면 그대로 복사 (EB_GLIM_
 ## 직접 돌려 보기
 
 ```bash
-cd engines/glim/cli && cargo build --release          # slangc(Slang 2026.23.1)와 libOpenImageDenoise.so.2(OIDN 2.5.1)가 필요
-./target/release/glim-bake ../selftest /tmp/glim_out   # 점검용 장면
-EB_BAKE_ENGINE=glim EB_GLIM_BIN=$PWD/target/release/glim-bake ./run_pipeline.sh --config config/local.env --from bake_space --to denoise
+(cd engines/glim/cli && cargo build --release)         # slangc(Slang 2026.23.1)와 libOpenImageDenoise.so.2(OIDN 2.5.1)가 필요
+engines/glim/cli/target/release/glim-bake engines/glim/selftest /tmp/glim_out    # 점검용 장면
+EB_BAKE_ENGINE=glim EB_GLIM_BIN=$PWD/engines/glim/cli/target/release/glim-bake ./run_pipeline.sh --config config/local.env --from bake_space --to denoise
 ```
 
 GLIM 소스는 `engines/glim/upstream`(MIT, 원본 라이선스는 `LICENSE.md`)이고 editor-bake용 수정은 다음과 같다: 텍셀 래스터화 병렬화,

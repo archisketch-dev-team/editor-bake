@@ -52,21 +52,6 @@ export LM_MODEL_CACHE=1 LM_MODEL_CACHE_DIR="$EB_MODEL_CACHE" LM_DEVICE="$EB_DEVI
 POLICY="${EB_POLICY_DIR:--}"
 want() { local i; i=$(idx "$1"); [ "$i" -ge "$I0" ] && [ "$i" -le "$I1" ]; }
 
-# GLIM needs a GPU with Vulkan ray query and the OIDN library. Bake a 64x64 floor quad first (engines/glim/selftest, < 2 s) so a node
-# without them fails here, minutes into the job, not after the scene build and the unwrap.
-glim_probe_run() {
-  local out="$R/glim_probe"
-  rm -rf "$out"; mkdir -p "$out"
-  "$EB_GLIM_BIN" "$EB_REPO/engines/glim/selftest" "$out" > "$EB_LOG_DIR/glim_probe.out" 2>&1 || {
-    tail -n 25 "$EB_LOG_DIR/glim_probe.out" | cut -c1-300; echo "glim-bake cannot bake on this GPU (see logs/glim_probe.log)" >&2; return 1; }
-  [ -s "$out/Lightmap-0_Diffuse.exr" ] || { echo "glim-bake wrote no lightmap" >&2; return 1; }
-  grep -E 'Using Vulkan Device|ray.?query|Open Image Denoise|OIDN' "$EB_LOG_DIR/glim_probe.out" | cut -c1-200 | head -6
-  grep -q 'loaded with device' "$EB_LOG_DIR/glim_probe.out" || { echo "OIDN (libOpenImageDenoise.so.2) did not load: the GLIM denoise would be skipped" >&2; return 1; }
-}
-if [ "${EB_BAKE_ENGINE:-cycles}" = glim ] && { want bake_space || want bake_furniture; }; then
-  require_file "${EB_GLIM_BIN:-}" "glim-bake (EB_GLIM_BIN)"
-  step glim_probe glim_probe_run
-fi
 
 # atlas_hash: geometry + material index + UV2_Model + atlas UV of the repacked furniture mesh.
 # Same hash = an earlier web GLB + lightmap of that hash still fit this scene (preview_ready).
@@ -251,6 +236,20 @@ fi
 # EB_BAKE_ENGINE=glim: GLIM (Vulkan ray query, engines/glim, pipeline/glim_*.py) bakes space and furniture together in one
 # GPU run instead of the two Cycles bakes. Cycles still orients the faces and bakes the opacity sheet (setup only).
 # Furniture too heavy for one bake (FURNITURE_HEAVY) stays on the Cycles page workers.
+# GLIM needs a GPU with Vulkan ray query and, for its denoise, the OIDN library. Bake a 64x64 floor quad first (engines/glim/selftest,
+# < 2 s) so a node without them fails here, before the web model and the prebake, not after them. It runs once the engine is decided
+# (a furniture too heavy for GLIM bakes on Cycles and needs none of this).
+glim_probe_run() {
+  local out="$R/glim_probe"
+  rm -rf "$out"; mkdir -p "$out"
+  "$EB_GLIM_BIN" "$EB_REPO/engines/glim/selftest" "$out" > "$EB_LOG_DIR/glim_probe.out" 2>&1 || {
+    tail -n 25 "$EB_LOG_DIR/glim_probe.out" | cut -c1-300; echo "glim-bake cannot bake on this GPU (see logs/glim_probe.log)" >&2; return 1; }
+  [ -s "$out/Lightmap-0_Diffuse.exr" ] || { echo "glim-bake wrote no lightmap" >&2; return 1; }
+  grep -E 'Using Vulkan Device|ray.?query|Open Image Denoise|OIDN' "$EB_LOG_DIR/glim_probe.out" | cut -c1-200 | head -6
+  if [ "${EB_GLIM_DENOISE:-1}" = 1 ]; then
+    grep -q 'loaded with device' "$EB_LOG_DIR/glim_probe.out" || { echo "OIDN (libOpenImageDenoise.so.2) did not load: the GLIM denoise would be skipped" >&2; return 1; }
+  fi
+}
 USE_GLIM=0
 if [ "${EB_BAKE_ENGINE:-cycles}" = glim ]; then
   if [ "$FURNITURE_HEAVY" = 1 ]; then
@@ -266,6 +265,7 @@ GLIM_SPACE_PX="${EB_GLIM_SPACE_PX:-${EB_GLIM_PX:-$EB_TILE_PX}}" GLIM_FURN_PX="${
 if [ "$USE_GLIM" = 1 ]; then
   EB_BAKE_ENGINE_USED=glim
   require_file "${EB_GLIM_BIN:-}" "glim-bake (EB_GLIM_BIN)"
+  if want bake_space || want bake_furniture; then step glim_probe glim_probe_run; fi
   INSET_SPACE_PX="$GLIM_SPACE_PX" INSET_FURN_PX="$GLIM_FURN_PX"
   # GLIM already denoises (OIDN RTLightmap) and fixes seams, so the island smoothing of the Cycles noise is off unless asked
   export EB_ISLAND_SMOOTH="${EB_GLIM_ISLAND_SMOOTH:-0}"
@@ -441,7 +441,7 @@ K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py pag
   "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
-  GLIM_KEY="glim $(code glim_export.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" | cut -c1-12) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048}"
+  GLIM_KEY="glim $(code glim_export.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" | cut -c1-12) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0}"
   K_BS=$(key "$K_BS" "$GLIM_KEY")
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
@@ -504,6 +504,7 @@ if [ "$USE_GLIM" = 1 ]; then
     done_stage bake_space "$K_BS"
     done_stage bake_furniture "$K_BF"
   fi
+  if want bake_space; then bake_progress space done; fi
 else
 if want bake_space && fresh bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr"; then
   bake_progress space running

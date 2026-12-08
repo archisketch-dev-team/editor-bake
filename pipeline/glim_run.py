@@ -21,6 +21,8 @@ from bake_progress import report  # noqa: E402
 
 PREFIX = {'S': 'Space_Lightmap_combined', 'F': 'Furniture_High_combined'}
 STAGE = {'S': 'space', 'F': 'furniture'}
+# glim-bake 는 OIDN 이 안 되면 로그만 남기고 노이즈 있는 채로 저장한다. 노이즈 제거를 켠 굽기에서는 이것을 실패로 본다.
+OIDN_FAIL = re.compile(r'Failed to load Open Image Denoise|Denoise Failed|OIDN error|OIDN: failed')
 BACK_FROM = 1031        # 1001 + 10 * B_ROWS(3): 이 번호부터는 뒷면 시트
 
 
@@ -33,6 +35,11 @@ def group_table(scene_dir):
         if m and not g.get('discard'):
             rows.append((i, m.group(1), int(m.group(2))))
     return rows
+
+
+def wants_denoise(scene_dir):
+    scene = json.load(open(os.path.join(scene_dir, 'scene.json')))
+    return any(g.get('denoise') for g in scene['groups'] if not g.get('discard'))
 
 
 def collect(rows, out_dir, raw_dir):
@@ -74,12 +81,14 @@ def main():
     started = time.time()
     cmd = [A.bin, A.scene, A.out]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1)
-    tail, bench, seen = [], '', 0
+    tail, bench, seen, oidn_errors = [], '', 0, []
     for line in proc.stdout:
         if log:
             log.write(line)
         tail.append(line.rstrip())
         del tail[:-60]
+        if OIDN_FAIL.search(line):
+            oidn_errors.append(line.strip())
         if 'Benchmarks:' in line:
             bench = line.strip()
         m = re.search(r'Processing Lightmap (\d+)/(\d+)', line)
@@ -100,6 +109,10 @@ def main():
         print('\n'.join(tail[-40:]), file=sys.stderr)
         print(f'glim-bake 실패 (종료 코드 {rc})', file=sys.stderr)
         return rc
+    if oidn_errors and wants_denoise(A.scene):
+        print('GLIM 노이즈 제거(OIDN)가 실패했다 (EB_GLIM_DENOISE=0 이면 기존 노이즈 제거로 처리):', file=sys.stderr)
+        print('\n'.join(oidn_errors[:5]), file=sys.stderr)
+        return 4
     moved, missing = collect(rows, A.out, A.raw)
     if missing:
         print(f'glim-bake 결과가 빠진 그룹: {missing}', file=sys.stderr)

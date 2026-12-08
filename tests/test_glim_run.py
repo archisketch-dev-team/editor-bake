@@ -97,3 +97,25 @@ def test_run_fails_when_a_sheet_is_missing(tmp_path):
     done = run_glim(tmp_path, exe, ['F1001', 'S1001'], tmp_path / 'p.jsonl')
     assert done.returncode == 3
     assert 'S1001' in done.stderr
+
+
+def test_run_fails_when_denoise_wanted_but_oidn_failed(tmp_path):
+    d = tmp_path / 'scene'
+    d.mkdir()
+    (d / 'scene.json').write_text(json.dumps({'groups': [{'name': 'F1001', 'res': 16, 'denoise': True}], 'meshes': []}))
+    exe = fake_bake(tmp_path, 'mkdir -p "$2"; echo "Failed to load Open Image Denoise"; echo x > "$2/Lightmap-0_Diffuse.exr"\n')
+    done = subprocess.run([sys.executable, str(PIPE / 'glim_run.py'), '--scene', str(d), '--out', str(tmp_path / 'out'),
+                           '--raw', str(tmp_path / 'raw'), '--bin', str(exe)], capture_output=True, text=True)
+    assert done.returncode == 4
+    assert 'OIDN' in done.stderr
+    assert not (tmp_path / 'raw' / 'Furniture_High_combined.1001.exr').exists()
+
+
+def test_oidn_failure_is_ignored_when_denoise_is_off(tmp_path):
+    d = tmp_path / 'scene'
+    d.mkdir()
+    (d / 'scene.json').write_text(json.dumps({'groups': [{'name': 'F1001', 'res': 16, 'denoise': False}], 'meshes': []}))
+    exe = fake_bake(tmp_path, 'mkdir -p "$2"; echo "Failed to load Open Image Denoise"; echo x > "$2/Lightmap-0_Diffuse.exr"\n')
+    done = subprocess.run([sys.executable, str(PIPE / 'glim_run.py'), '--scene', str(d), '--out', str(tmp_path / 'out'),
+                           '--raw', str(tmp_path / 'raw'), '--bin', str(exe)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
