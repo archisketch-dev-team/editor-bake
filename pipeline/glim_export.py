@@ -43,6 +43,9 @@ def parse():
     p.add_argument('--res-prefix', default='', help='그룹 접두어별 해상도, 예: S=2048,F=4096 (--res-map이 우선)')
     p.add_argument('--sheet-flip', type=int, default=1,
                    help='1이면 combined_setup.py의 양면 시트(lm_sheet: 커튼·블라인드)에 뒷면 복사본을 만들어 타일+30(B_ROWS=3)에 굽는다')
+    p.add_argument('--alpha-sheet', default='',
+                   help="불투명도 시트(combined_setup.py LM_ALPHA_SHEET) 경로, {tile} 자리에 타일 번호. 웹처럼 재질에서 알파를 못 읽는 "
+                        "재질은 이 시트(라이트맵 UV)를 알파로 쓴다. 가구(F) 그룹만")
     p.add_argument('--group-tag', default='',
                    help='물체 이름 접두어=그룹 접두어, 예: Space_Lightmap=S,Furniture=F. 같은 UV 이름을 쓰는 물체들을 '
                         '다른 라이트맵 묶음으로 나눈다 (공간·가구를 한 번에 굽기)')
@@ -126,29 +129,71 @@ alpha_tex_idx = {}          # 이미지 이름 -> alphas 번호 (-1: 알파가 �
 mat_alpha = {}              # 재질 이름 -> None(불투명) 또는 dict
 
 
-def image_alpha(img):
-    if img.name in alpha_tex_idx:
-        return alpha_tex_idx[img.name]
+def _srgb_to_linear(x):
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def image_alpha(img, ch='a'):
+    """이미지 한 채널을 알파 그림(R8, 0행이 위)으로 써 두고 번호를 돌려준다(-1: 모두 1이거나 읽을 수 없음).
+    ch: 'a' 알파, 'r' 'g' 'b' 한 채널, 'y' 색 출력을 실수 입력에 꽂은 것(Blender 회색 변환 = 선형 휘도)"""
+    key = (img.name, ch)
+    if key in alpha_tex_idx:
+        return alpha_tex_idx[key]
     idx = -1
     try:
         w, h = img.size
-        if img.channels == 4 and w > 0 and h > 0 and img.alpha_mode != 'NONE':
+        if w > 0 and h > 0 and (ch != 'a' or (img.channels == 4 and img.alpha_mode != 'NONE')):
             px = np.empty(w * h * 4, np.float32)
             img.pixels.foreach_get(px)
-            a = px[3::4].reshape(h, w)
+            px = px.reshape(h, w, 4)
+            if ch == 'a':
+                a = px[..., 3]
+            else:
+                rgb = px[..., :3]
+                if not img.is_float and img.colorspace_settings.name == 'sRGB':
+                    rgb = _srgb_to_linear(rgb)
+                a = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32) if ch == 'y' else rgb[..., 'rgb'.index(ch)]
             if a.min() < 0.999:
                 step = max(1, math.ceil(max(w, h) / ALPHA_MAX))
                 a = np.ascontiguousarray(a[::step, ::step][::-1])     # 0행이 위 (GLIM은 v를 뒤집어 읽는다)
                 fn = f'alpha_{len(alpha_tex)}.r8'
                 (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8).tofile(os.path.join(A.out, fn))
                 idx = len(alpha_tex)
-                alpha_tex.append(dict(file=fn, w=int(a.shape[1]), h=int(a.shape[0]), image=img.name,
+                alpha_tex.append(dict(file=fn, w=int(a.shape[1]), h=int(a.shape[0]), image=img.name if ch == 'a' else f'{img.name}:{ch}',
                                       mean=round(float(a.mean()), 4)))
         elif w == 0 or h == 0:
             stats.setdefault('alpha_missing_images', []).append(img.name)
     except Exception as ex:      # 파일 없음 등
         stats.setdefault('alpha_missing_images', []).append(f'{img.name}: {ex}')
-    alpha_tex_idx[img.name] = idx
+    alpha_tex_idx[key] = idx
+    return idx
+
+
+SHEET_TILES = {}            # 타일 -> 불투명도 시트의 alphas 번호 (-1: 시트 없음)
+
+
+def sheet_alpha(tile):
+    """불투명도 시트(--alpha-sheet) 한 장을 알파 그림으로. 뒷면 시트(타일 +30)는 앞면 타일의 시트를 쓴다"""
+    tile = tile - 10 * B_ROWS if tile >= 1001 + 10 * B_ROWS else tile
+    if tile in SHEET_TILES:
+        return SHEET_TILES[tile]
+    idx = -1
+    path = A.alpha_sheet.replace('{tile}', str(tile)) if A.alpha_sheet else ''
+    if path and os.path.exists(path):
+        img = bpy.data.images.load(path, check_existing=False)
+        img.colorspace_settings.name = 'Non-Color'          # 불투명도 값 그대로 (combined_setup.py가 Non-Color로 저장)
+        w, h = img.size
+        px = np.empty(w * h * img.channels, np.float32)
+        img.pixels.foreach_get(px)
+        a = px.reshape(h, w, img.channels)[..., 0]
+        bpy.data.images.remove(img)
+        step = max(1, math.ceil(max(w, h) / ALPHA_MAX))
+        a = np.ascontiguousarray(a[::step, ::step][::-1])
+        fn = f'alpha_{len(alpha_tex)}.r8'
+        (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8).tofile(os.path.join(A.out, fn))
+        idx = len(alpha_tex)
+        alpha_tex.append(dict(file=fn, w=int(a.shape[1]), h=int(a.shape[0]), image=os.path.basename(path), mean=round(float(a.mean()), 4)))
+    SHEET_TILES[tile] = idx
     return idx
 
 
@@ -182,8 +227,92 @@ def tex_uv_source(node):
     return None
 
 
+def _alpha_source(sock):
+    """sock에 물린 (이미지 노드, 채널) — furn_web.source_image 와 같은 길: Reroute, 색 Mix의 A 입력, Separate Color.
+    모르는 연결이면 None"""
+    link = sock.links[0]
+    node, out = link.from_node, link.from_socket.name
+    hops = 0
+    while hops < 8:
+        hops += 1
+        if node.type == 'REROUTE' and node.inputs[0].is_linked:
+            link = node.inputs[0].links[0]
+        elif node.type in ('MIX', 'MIX_RGB'):
+            a = next((x for x in node.inputs if x.enabled and x.identifier in ('A_Color', 'Color1') and x.is_linked), None)
+            if a is None:
+                return None
+            link = a.links[0]
+        elif node.type in ('SEPARATE_COLOR', 'SEPRGB', 'SEPARATE_RGB') and node.inputs[0].is_linked:
+            ch = {'Red': 'r', 'R': 'r', 'Green': 'g', 'G': 'g', 'Blue': 'b', 'B': 'b'}.get(out)
+            if ch is None:
+                return None
+            link = node.inputs[0].links[0]
+            node = link.from_node
+            return (node, ch) if node.type == 'TEX_IMAGE' else None
+        else:
+            break
+        node, out = link.from_node, link.from_socket.name
+    if node.type != 'TEX_IMAGE' or node.image is None:
+        return None
+    return node, ('a' if out == 'Alpha' else 'y')
+
+
+def _vertex_alpha_is_one(mat, node, out_name):
+    """furn_web.vertex_alpha_is_one: 이 재질을 쓰는 면에서 색 속성이 모두 1이면 곱해도 그대로"""
+    attr = getattr(node, 'attribute_name', None) if node.type == 'ATTRIBUTE' else getattr(node, 'layer_name', None)
+    for o in bpy.data.objects:
+        if o.type != 'MESH' or mat.name not in o.data.materials:
+            continue
+        me = o.data
+        ca = me.color_attributes.get(attr) if attr else me.color_attributes.active_color
+        if ca is None or ca.domain not in ('CORNER', 'POINT'):
+            return False
+        slots = [i for i, x in enumerate(me.materials) if x is not None and x.name == mat.name]
+        mi = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('material_index', mi)
+        faces = np.isin(mi, slots)
+        if not faces.any():
+            continue
+        px = np.empty(len(ca.data) * 4, np.float32); ca.data.foreach_get('color', px); px = px.reshape(-1, 4)
+        st = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_start', st)
+        tt = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', tt)
+        idx = np.concatenate([np.arange(a, a + b) for a, b in zip(st[faces], tt[faces])])
+        if ca.domain == 'POINT':
+            lv = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', lv)
+            idx = np.unique(lv[idx])
+        sel = px[idx][:, 3] if out_name == 'Alpha' else px[idx][:, :3]
+        if sel.size and sel.min() < .999:
+            return False
+    return True
+
+
+def _alpha_product(sock, mat, depth=0):
+    """(이미지 노드와 채널 또는 None, 상수) — 알파 = 텍스처 하나 x 상수들 x 1인 색 속성 (furn_web.alpha_product). 모르면 None"""
+    if not sock.is_linked:
+        return None, float(sock.default_value)
+    if depth > 6:
+        return None
+    src = _alpha_source(sock)
+    if src is not None:
+        return src, 1.0
+    node, out = sock.links[0].from_node, sock.links[0].from_socket.name
+    if node.type in ('ATTRIBUTE', 'VERTEX_COLOR'):
+        return (None, 1.0) if _vertex_alpha_is_one(mat, node, out) else None
+    if node.type == 'MATH' and node.operation == 'MULTIPLY':
+        tex, k = None, 1.0
+        for i in node.inputs[:2]:
+            r = _alpha_product(i, mat, depth + 1)
+            if r is None or (r[0] is not None and tex is not None):
+                return None
+            tex = tex or r[0]
+            k *= r[1]
+        return tex, k
+    return None
+
+
 def malpha(m):
-    """재질 알파: None(불투명) 또는 dict(intensity, tex, uv, xf, wrap)"""
+    """재질 알파: None(불투명) 또는 dict(intensity, tex, uv, xf, wrap, sheet).
+    알파 = 재질 원래의 알파 맵·값(웹 뷰어가 읽는 것과 같은 길, furn_web.alpha_product). 그 길로 못 읽는 재질(웹은 이때
+    불투명도 시트를 굽는다)은 sheet=True: 그 시트를 라이트맵 UV로 읽는다(--alpha-sheet, 없으면 불투명)."""
     if m is None or not m.use_nodes or m.node_tree is None:
         return None
     if m.name in mat_alpha:
@@ -195,28 +324,26 @@ def malpha(m):
     if n is not None:
         material_flags(m, n)
         al = n.inputs.get('Alpha')
-        if al is not None and not al.is_linked:
-            if al.default_value < 0.999:
-                res = dict(intensity=float(al.default_value), tex=-1, uv='', xf=None, wrap=True)
-        elif al is not None:
-            f, sock, k = al.links[0].from_node, al.links[0].from_socket, 1.0
-            if f.type == 'MATH' and f.operation == 'MULTIPLY':
-                li = [i for i in f.inputs[:2] if i.is_linked]
-                ci = [i for i in f.inputs[:2] if not i.is_linked]
-                if len(li) == 1 and len(ci) == 1:
-                    k = float(ci[0].default_value)
-                    f, sock = li[0].links[0].from_node, li[0].links[0].from_socket
-            if f.type == 'TEX_IMAGE' and f.image is not None and sock.name == 'Alpha':
-                ti = image_alpha(f.image)
-                src = tex_uv_source(f)
-                if ti >= 0 and src is not None:
-                    res = dict(intensity=k, tex=ti, uv=src[0], xf=src[1], wrap=f.extension == 'REPEAT')
-                elif ti >= 0:
-                    stats.setdefault('alpha_unsupported', []).append(f'{m.name}: UV 연결')
-                elif k < 0.999:
-                    res = dict(intensity=k, tex=-1, uv='', xf=None, wrap=True)
+        r = _alpha_product(al, m) if al is not None else (None, 1.0)
+        if r is None:
+            res = dict(intensity=1.0, tex=-1, uv='', xf=None, wrap=False, sheet=True)
+            stats.setdefault('alpha_from_sheet', []).append(m.name)
+        else:
+            (src, k) = r
+            if src is None:
+                if k < 0.999:
+                    res = dict(intensity=k, tex=-1, uv='', xf=None, wrap=True, sheet=False)
             else:
-                stats.setdefault('alpha_unsupported', []).append(f'{m.name}: {f.type}')
+                node, ch = src
+                ti = image_alpha(node.image, ch)
+                uvs = tex_uv_source(node)
+                if ti >= 0 and uvs is not None:
+                    res = dict(intensity=k, tex=ti, uv=uvs[0], xf=uvs[1], wrap=node.extension == 'REPEAT', sheet=False)
+                elif ti >= 0:
+                    res = dict(intensity=1.0, tex=-1, uv='', xf=None, wrap=False, sheet=True)
+                    stats.setdefault('alpha_from_sheet', []).append(f'{m.name}: UV 연결')
+                elif k < 0.999:
+                    res = dict(intensity=k, tex=-1, uv='', xf=None, wrap=True, sheet=False)
     mat_alpha[m.name] = res
     if res is not None:
         stats['alpha_materials'].append(m.name)
@@ -369,6 +496,7 @@ for inst in dg.object_instances:
         continue
     # 삼각형별 알파 묶음: -1 불투명, 아니면 재질 슬롯 번호
     mal = [malpha(m) for m in me.materials] or [None]
+    me_names = [m.name if m is not None else '' for m in me.materials] or ['']
     tmat = np.empty(nt, np.int32)
     me.loop_triangles.foreach_get('material_index', tmat)
     tmat = np.clip(tmat, 0, len(mal) - 1)
@@ -453,11 +581,19 @@ for inst in dg.object_instances:
         used, inv = np.unique(sel_tri.ravel(), return_inverse=True)
         return used, inv.reshape(-1, 3).astype(np.uint32)
 
-    def aflags(k, used):
-        """알파 묶음 k의 메시 플래그와 UV0"""
+    def aflags(k, used, tl=None, luv=None):
+        """알파 묶음 k의 메시 플래그와 UV0 (시트 알파면 그 타일의 시트와 라이트맵 UV)"""
         if k < 0:
             return {}, None
         a = mal[k]
+        if a.get('sheet'):
+            ti = sheet_alpha(int(tl)) if (tl is not None and group_tag(src.name) == 'F') else -1
+            if ti < 0:
+                miss = stats.setdefault('alpha_sheet_missing', [])
+                if me_names[k] not in miss:
+                    miss.append(me_names[k])
+                return {}, None                        # 시트가 없으면 불투명 (예전과 같음)
+            return dict(transparent=True, alpha_blend=True, alpha_intensity=1.0, alpha_index=ti, alpha_wrap=False), luv
         f = dict(transparent=True, alpha_blend=True, alpha_intensity=a['intensity'], alpha_index=a['tex'],
                  alpha_wrap=a['wrap'])
         return f, (mat_uv('a', k, a)[used].astype(np.float32) if a['tex'] >= 0 else None)
@@ -486,7 +622,7 @@ for inst in dg.object_instances:
                     continue
                 used, idx = sub(tri[m_])
                 luv = (uv[used] - (u0, v0)).astype(np.float32)
-                f, uvz = aflags(k, used)
+                f, uvz = aflags(k, used, tl, luv)
                 if e:
                     f = dict(f, emissive=True, emission_multiplier=1.0)
                     gname = f'{key[0]}{key[1]}'
