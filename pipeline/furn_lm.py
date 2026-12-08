@@ -493,6 +493,8 @@ def model_cache_key(me, mw):
                                                     TILE, MIN_TEXELS_PER_FACE, STRETCH_RATIO, STRETCH_MAX)).encode())
     if non_uniform(mw):
         h.update(('|aniso1|%g|%g|%g' % (ANISO_SCALE, ANISO_RATIO, ANISO_MAX)).encode())
+    if auto_chart.UV_PACKER != 'uvpm':          # another UV2 packer is another cache entry (UVPackmaster keys stay as they were)
+        h.update(f'|packer:{auto_chart.UV_PACKER}'.encode())
     return h.hexdigest()
 
 

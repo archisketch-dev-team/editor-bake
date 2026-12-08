@@ -4,3 +4,4 @@ __pycache__/
 
 # GLIM (Rust) build output
 engines/glim/*/target/
+engines/glim/pack/target/
