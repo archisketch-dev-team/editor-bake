@@ -393,8 +393,21 @@ for inst in dg.object_instances:
         uv = np.empty(nl * 2, np.float32)
         uvl.data.foreach_get('uv', uv)
         uv = uv.reshape(-1, 2).astype(np.float64)
-    uv0 = {k: loop_uv(me, mal[k]['uv'], mal[k]['xf']) for k in np.unique(akey) if k >= 0 and mal[k]['tex'] >= 0}
-    uve = {k: loop_uv(me, mem[k]['uv'], mem[k]['xf']) for k in np.unique(tmat[ekey]) if mem[k]['tex']}
+    # 재질별 루프 UV(알파 텍스처·방출 텍스처용)는 재질마다 루프 수만큼 잡히므로(370만 면에 재질 수백 개면 수십 GB) 미리 모두 만들지 않고
+    # 필요할 때 읽어 몇 개만 들고 있는다. 시트 뒷면 복사본의 루프는 원본 루프(flip_loops)와 같은 UV다.
+    uv_cache, flip_loops = {}, None
+
+    def mat_uv(kind, k, spec):
+        key = (kind, k)
+        if key not in uv_cache:
+            if len(uv_cache) >= 6:
+                uv_cache.pop(next(iter(uv_cache)))
+            a = loop_uv(me, spec['uv'], spec['xf'])
+            if flip_loops is not None:
+                a = np.concatenate([a, a[flip_loops]])
+            uv_cache[key] = a
+        return uv_cache[key]
+
     sheet_sel = None
     if A.sheet_flip and uv is not None and 'lm_sheet' in me.attributes:
         # 열린 시트(커튼·블라인드)의 면: 운영 굽기는 뒤집은 복사본을 FLIP_GAP 뒤에 두고 UV를 B_ROWS행 올려 굽는다
@@ -403,21 +416,24 @@ for inst in dg.object_instances:
         tpoly = np.empty(nt, np.int32)
         me.loop_triangles.foreach_get('polygon_index', tpoly)
         sheet_sel = sh[tpoly]
-    ob.to_mesh_clear()
     if sheet_sel is not None and sheet_sel.any():
         st = tri[sheet_sel]
         used_l = np.unique(st.ravel())
         remap = np.full(nl, -1, np.int64)
         remap[used_l] = np.arange(len(used_l)) + nl
-        pos = np.concatenate([pos, pos[used_l] - nrm[used_l] * FLIP_GAP])
+        # 뒷면 위치: 같은 원본 정점을 쓰는 루프는 같은 곳으로 옮긴다(코너 노멀마다 옮기면 분할 노멀 모서리가 벌어진다).
+        # 운영 Cycles 복사본이 정점 노멀로 한 번 옮기는 것과 같다
+        nverts = len(me.vertices)
+        vn = np.stack([np.bincount(lvi, nrm[:, i], minlength=nverts) for i in range(3)], 1)
+        vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+        pos = np.concatenate([pos, pos[used_l] - vn[lvi[used_l]] * FLIP_GAP])
         nrm = np.concatenate([nrm, -nrm[used_l]])
         uv = np.concatenate([uv, uv[used_l] + (0.0, float(B_ROWS))])
         tri = np.concatenate([tri, remap[st][:, ::-1]]).astype(tri.dtype)
         tmat = np.concatenate([tmat, tmat[sheet_sel]])
         akey = np.concatenate([akey, akey[sheet_sel]])
         ekey = np.concatenate([ekey, ekey[sheet_sel]])
-        uv0 = {k: np.concatenate([v, v[used_l]]) for k, v in uv0.items()}
-        uve = {k: np.concatenate([v, v[used_l]]) for k, v in uve.items()}
+        flip_loops = used_l
         nt += int(sheet_sel.sum())
         nl += len(used_l)
         stats['sheet_flip_triangles'] = stats.get('sheet_flip_triangles', 0) + int(sheet_sel.sum())
@@ -444,7 +460,7 @@ for inst in dg.object_instances:
         a = mal[k]
         f = dict(transparent=True, alpha_blend=True, alpha_intensity=a['intensity'], alpha_index=a['tex'],
                  alpha_wrap=a['wrap'])
-        return f, (uv0[k][used].astype(np.float32) if a['tex'] >= 0 else None)
+        return f, (mat_uv('a', k, a)[used].astype(np.float32) if a['tex'] >= 0 else None)
 
     if uv is None:
         for k in np.unique(akey):
@@ -452,6 +468,7 @@ for inst in dg.object_instances:
             f, u0 = aflags(k, used)
             casters.append((name, pos[used], nrm[used], np.zeros((len(used), 2), np.float32), idx, f, u0))
         stats['casters_only'] += 1
+        ob.to_mesh_clear()
         continue
     stats['objects'] += 1
     log(f'{src.name}: 삼각형 {nt} 루프 {nl}')
@@ -477,10 +494,12 @@ for inst in dg.object_instances:
                     eimg = emission.setdefault(key, np.zeros((eres, eres, 3), np.float32))
                     luv_all = uv - (u0, v0)
                     for s in np.unique(tmat[m_]):
-                        raster_emission(eimg, luv_all, tri[m_ & (tmat == s)], uve.get(s), mem[s])
+                        raster_emission(eimg, luv_all, tri[m_ & (tmat == s)], mat_uv('e', s, mem[s]) if mem[s]['tex'] else None, mem[s])
                     stats['emissive_triangles'] = stats.get('emissive_triangles', 0) + int(m_.sum())
                     log(f'  타일 {tl} 방출 삼각형 {int(m_.sum())}')
                 tiles.setdefault(key, []).append((name, pos[used], nrm[used], luv, idx, f, uvz))
+    uv_cache.clear()
+    ob.to_mesh_clear()
 
 log('메시 읽기 끝')
 # ---- 그룹 + meshes.bin --------------------------------------------------

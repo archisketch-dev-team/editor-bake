@@ -43,20 +43,24 @@ def wants_denoise(scene_dir):
 
 
 def collect(rows, out_dir, raw_dir):
-    """Lightmap-<번호>_Diffuse.exr 를 RAW 이름으로 옮긴다. 옮긴 파일 수와 빠진 그룹을 돌려준다."""
+    """Lightmap-<번호>_Diffuse.exr 를 RAW 이름으로 옮긴다. 옮긴 파일 목록과 빠진 그룹을 돌려준다.
+
+    먼저 예상한 파일이 모두 있고 비어 있지 않은지 본다. 하나라도 빠졌으면 아무것도 옮기지 않는다
+    (후처리가 일부 타일만 새 것인 raw 를 읽지 않게). os.replace 는 대상 이름을 새 파일로 바꾸므로
+    다른 실행과 하드 링크로 이어진 옛 파일에는 쓰지 않는다."""
     os.makedirs(raw_dir, exist_ok=True)
-    moved, missing = [], []
+    plan, missing = [], []
     for i, tag, tile in rows:
         src = os.path.join(out_dir, f'Lightmap-{i}_Diffuse.exr')
-        dst = os.path.join(raw_dir, f'{PREFIX[tag]}.{tile}.exr')
-        if not os.path.exists(src):
+        if not os.path.exists(src) or os.path.getsize(src) == 0:
             missing.append(f'{tag}{tile}')
-            continue
-        if os.path.lexists(dst):
-            os.unlink(dst)       # 다른 실행과 하드 링크로 이어진 파일에 쓰지 않는다
+        else:
+            plan.append((src, os.path.join(raw_dir, f'{PREFIX[tag]}.{tile}.exr')))
+    if missing:
+        return [], missing
+    for src, dst in plan:
         os.replace(src, dst)
-        moved.append(dst)
-    return moved, missing
+    return [dst for _, dst in plan], []
 
 
 def main():

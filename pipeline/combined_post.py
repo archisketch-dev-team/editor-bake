@@ -153,7 +153,8 @@ def load(p):
     finally:
         bpy.data.images.remove(im)
     a = a.reshape(-1, 4)
-    alpha_cov = bool((a[:, 3] <= 0).any())
+    # LM_ALPHA_COVERAGE=1 (GLIM): the alpha is the coverage whatever it holds, also a tile that is covered everywhere
+    alpha_cov = bool((a[:, 3] <= 0).any()) or os.environ.get('LM_ALPHA_COVERAGE') == '1'
     rgb = a[:, :3]
     peak = rgb.max(1)
     lit = a[:, 3] > 0
