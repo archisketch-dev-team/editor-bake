@@ -137,6 +137,8 @@ lut_key = lut_hash.hexdigest()
 named.update({'index.html', 'bake_status.json', 'run_info.json'})
 if (web / 'cache_report.json').is_file():
     named.add('cache_report.json')   # shared cache use of this run (pipeline/cache_report.py)
+if (web / 'job_timing.json').is_file():
+    named.add('job_timing.json')     # seconds per job phase: scene, product LOD, pipeline, viewer extras (tools/bake_project.sh)
 if (web / 'scene_info.json').is_file():
     named.add('scene_info.json')     # rooms + main furniture for the viewer room tour (pipeline/scene_info.py)
 if (web / 'plan.svg').is_file():
