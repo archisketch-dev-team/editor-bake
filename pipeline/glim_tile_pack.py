@@ -35,11 +35,12 @@ def _glim_lib(path=None):
     return _lib[path]
 
 
-def pack_tiles(pos, uv, tri, tile_count, tile_px=1024, gap_px=12, edge_px=8, lib_path=None, iterations=25):
+def pack_tiles(pos, uv, tri, tile_count, tile_px=1024, gap_px=12, edge_px=8, lib_path=None, iterations=12):
     """Pack the islands of one mesh into tile_count tiles side by side.
 
     pos (n, 3) and uv (n, 2): one entry per corner (loop); tri (m, 3): corner indices of the triangles to pack
     (a subset of the mesh is fine). gap_px: gap between two islands in texels of a tile_px tile (the packer pads every island by half of it);
+    iterations: bisection steps on the scale. 12 packs in half the time of 25 at the same fill (300 islands: 2.9 s vs 5.3 s, coverage 0.9422 vs 0.9423; 8 starts to lose fill).
     edge_px: least distance of an island to the tile's border. Returns (uv_out (n, 2), info). Corners of no triangle keep their UV.
     """
     lib = _glim_lib(lib_path)
