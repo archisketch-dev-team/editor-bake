@@ -97,7 +97,7 @@ post_runner() {
     local py="${EB_POST_PYTHON:-}" bdir
     if [ -z "$py" ]; then
       bdir="$(dirname "$(readlink -f "$EB_BLENDER")")"
-      py="$(ls "$bdir"/*/python/bin/python3.[0-9]* 2>/dev/null | head -1)"
+      py="$(ls "$bdir"/*/python/bin/python3.[0-9]* 2>/dev/null | head -1 || true)"
     fi
     if [ -n "$py" ] && [ -x "$py" ] && "$py" -c 'import numpy, OpenEXR, OpenImageIO, PyOpenColorIO' 2>/dev/null; then
       echo "'$py'"; return
@@ -166,9 +166,12 @@ if [ -n "$EB_LOD0_ERROR" ]; then
   SRC_SCENE="$L0"
 fi
 # LM_SPACE_PACKER=glim: UDIM tiles by GLIM's packer (pipeline/glim_tile_pack.py); another packer is another cache entry (default uvpm keeps its key)
-K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py ceiling_ties.py)" \
-  $([ "${LM_SPACE_PACKER:-uvpm}" = glim ] && echo "space_packer=glim $(code glim_tile_pack.py) ${LM_SPACE_GAP_PX:-} ${LM_SPACE_EDGE_PX:-} ${LM_PAD_PX:-}") \
-  $([ "${LM_SPACE_PACKER:-uvpm}" = glim ] && echo "${EB_GLIM_PACK_LIB:-/opt/glim/lib/libglim_pack.so}"))
+SU_EXTRA=()
+if [ "${LM_SPACE_PACKER:-uvpm}" = glim ]; then          # GLIM 전용 키 재료: 타일 수·해상도·여백과 실제 라이브러리 파일(경로에 공백이 있어도 한 덩어리)
+  SU_EXTRA=("space_packer=glim $(code glim_tile_pack.py) ${LM_FLOOR_TILES:-3} ${LM_TILE:-1024} ${LM_SPACE_GAP_PX:-} ${LM_SPACE_EDGE_PX:-} ${LM_PAD_PX:-}"
+            "${EB_GLIM_PACK_LIB:-/opt/glim/lib/libglim_pack.so}" "$(sha1sum "${EB_GLIM_PACK_LIB:-/opt/glim/lib/libglim_pack.so}" 2>/dev/null | cut -c1-12 || true)")
+fi
+K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py ceiling_ties.py)" "${SU_EXTRA[@]}")
 FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4
   # scene face budget (pipeline/furn_lm.py face_plan), 0 = off (default): part of the furn_unwrap cache key
   LM_FACE_BUDGET="${EB_FACE_BUDGET:-0}" LM_MIN_REPEAT_RATIO="${EB_MIN_REPEAT_RATIO:-0.04}"
@@ -478,7 +481,7 @@ K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py pag
   "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
-  GLIM_KEY="glim $(code glim_export.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0}"
+  GLIM_KEY="glim $(code glim_export.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1}"
   K_BS=$(key "$K_BS" "$GLIM_KEY")
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
@@ -588,7 +591,8 @@ par() {  # run the given commands (one per argument, bash -c strings) side by si
 # 51 % of the written texels at 0, mip 4 darkened), but with 1-bounce light (lp1) the real dark areas under tables
 # are solid zeros too, and filling them from far texels left coloured streaks and blotches (user review 2026-11-25,
 # office meeting room 2). Off by default; the earlier bake look is the reference.
-K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}")
+K_PO=$(key "$K_BS" "$K_BF" "$(code combined_post.py texel_flood.py)" "${EB_LM_ZERO:-fill}" "${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}" "${EB_LM_FILL_SRC:-raw}" "${EB_LM_EDGE_LEAK:-0}" \
+  $([ "$USE_GLIM" = 1 ] && echo "post_runner=$(post_runner | tr -d "' ")"))
 if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; then
   rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
   # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_FURN_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK

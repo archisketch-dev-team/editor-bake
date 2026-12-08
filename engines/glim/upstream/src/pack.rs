@@ -1013,13 +1013,15 @@ fn rasterize_triangle_bilinear(a: Vec2, b: Vec2, c: Vec2, bm: &mut Bitmap, pad: 
         },
     ];
 
-    let axes = [
-        Vec2 { x: 1.0, y: 0.0 },
-        Vec2 { x: 0.0, y: 1.0 },
-        normals[0],
-        normals[1],
-        normals[2],
-    ];
+    // 분리축은 길이 1 로 맞춘다. eps 는 픽셀 단위인데 변의 법선은 변 길이만큼 크므로, 맞추지 않으면 짧고 가느다란 삼각형이
+    // "분리됨"으로 잘못 판정돼 점유 픽셀이 사라진다(타일 경계 침범). 길이 0 인 변(같은 점)의 법선은 축에서 뺀다.
+    let mut axes = vec![Vec2 { x: 1.0, y: 0.0 }, Vec2 { x: 0.0, y: 1.0 }];
+    for n in normals {
+        let len = (n.x * n.x + n.y * n.y).sqrt();
+        if len > 1e-12 {
+            axes.push(Vec2 { x: n.x / len, y: n.y / len });
+        }
+    }
 
     for py in tri_min_y..tri_max_y {
         for px in tri_min_x..tri_max_x {

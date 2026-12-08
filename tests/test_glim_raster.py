@@ -53,3 +53,31 @@ def test_empty_and_degenerate_only():
     glim_raster.raster_emission_fast(out, uv, (0.0, 0.0), np.array([[0, 1, 2]]), None, dict(rgb=np.ones(3), tex=None, wrap=True), None)
     glim_raster.raster_emission_fast(out, uv, (0.0, 0.0), np.zeros((0, 3), int), None, dict(rgb=np.ones(3), tex=None, wrap=True), None)
     assert not out.any()
+
+
+@pytest.mark.parametrize('tex_hw', [None, (37, 53)])
+def test_big_triangle_is_split_into_bands_and_equals_ref(tex_hw):
+    """경계 상자가 상한(CHUNK_PX)보다 큰 삼각형 하나: 행 띠로 나뉘어도 예전 구현과 같고, 한 번에 만드는 쌍 수는 상한을 넘지 않는다
+    (독립 검수 NB-REVIEW: 2048 시트 전체를 덮는 삼각형 하나가 상한을 4배 넘겼다)."""
+    res = 160
+    rng = np.random.default_rng(7)
+    uv = np.array([(0, 0), (1, 0), (0, 1), (0.1, 0.1), (0.9, 0.2), (0.3, 0.95)], float) + (3.0, 1.0)   # 시트 전체를 덮는 삼각형 + 겹치는 삼각형
+    tri = np.array([[0, 1, 2], [3, 4, 5]])
+    uvt = rng.random((6, 2)) * 1.5
+    tex = None if tex_hw is None else rng.random((*tex_hw, 3)).astype(np.float32)
+    em = dict(rgb=np.array([1.5, 0.5, 0.25]) if tex is None else np.full(3, 2.0), tex=tex, wrap=True)
+    ref = np.zeros((res, res, 3), np.float32)
+    glim_raster.raster_emission_ref(ref, uv - (3.0, 1.0), tri, uvt, em, tex)
+    sizes = []
+    real = glim_raster._apply_in_order
+    glim_raster._apply_in_order = lambda out3, key, inside, col: (sizes.append(len(key)), real(out3, key, inside, col))[1]
+    glim_raster.CHUNK_PX, old = 2000, glim_raster.CHUNK_PX
+    try:
+        fast = np.zeros((res, res, 3), np.float32)
+        glim_raster.raster_emission_fast(fast, uv, (3.0, 1.0), tri, uvt, em, tex)
+    finally:
+        glim_raster.CHUNK_PX = old
+        glim_raster._apply_in_order = real
+    assert ref.max() > 0
+    assert ref.tobytes() == fast.tobytes()
+    assert len(sizes) > 10 and max(sizes) <= 2000          # 25600 텍셀 경계 상자가 2000 이하 덩어리로 나뉘었다
