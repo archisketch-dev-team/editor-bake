@@ -9,8 +9,10 @@ YxXHHCIEC73E96173EF4CA2, 2026-12-07), which is no lightmap UV of its own: channe
 2. channel 2 = copy of an overlapping channel 1 -> not 'channel2' (re-unwrapped as before)
 3. overlapping channel 2, clean channel 1 -> 'own' (channel 1 copy, as before)
 4. a single UV layer -> 'own' as before; force=True never takes channel 2
-5. (Codex review) a channel 2 squeezed along one axis, a render UV in second or last place (8 layers), a packer
-   error on channel 2: channel 1 is used, no layer overflow, object mode afterwards
+5. (Codex review) a channel 2 squeezed along one axis, a render UV in second or last place (8 layers): channel 1 is
+   used, no layer overflow, object mode afterwards
+6. channel 2 is used as the upload packed it: the packer is not called. A packer error on the channel 1 copy
+   falls back to the re-unwrap, object mode afterwards
 
 Run: blender -b --factory-startup --python-exit-code 1 --python tests/blender_furn_channel2.py
 """
@@ -40,11 +42,13 @@ assert found == NAMES | CONSTS, sorted((NAMES | CONSTS) - found)
 class Packer:
     """auto_chart with a repack that can be made to fail once (after entering edit mode, as a packer error would)."""
     fail = False
+    calls = 0
 
     def __getattr__(self, name):
         return getattr(auto_chart, name)
 
     def repack(self, obj, *a, **kw):
+        Packer.calls += 1
         if Packer.fail:
             Packer.fail = False
             bpy.ops.object.mode_set(mode='EDIT')
@@ -110,15 +114,20 @@ cases = [
     ('render UV second', [('UVMap', 'unique'), ('UVMap.001*', 'tiled')], {}, lambda h: h == 'own'),
     ('render UV last of 8', [('UVMap', 'tiled'), ('UVMap.001', 'unique')] + [(f'extra{i}', 'tiled') for i in range(5)]
      + [('render*', 'tiled')], {}, lambda h: h == 'channel2'),
-    ('packer error on channel 2', [('UVMap', 'unique'), ('UVMap.001', 'unique')], {'fail': True}, lambda h: h == 'own'),
+    ('channel 2 not repacked', [('UVMap', 'tiled'), ('UVMap.001', 'unique')], {'no_pack': True}, lambda h: h == 'channel2'),
+    ('channel 1 repacked', [('UVMap', 'unique')], {'pack': True}, lambda h: h == 'own'),
+    ('packer error on channel 1 copy', [('UVMap', 'unique')], {'fail': True}, lambda h: h == 'reunwrap'),
 ]
 for label, layers, kw, ok in cases:
     Packer.fail = kw.pop('fail', False)
+    no_pack, pack = kw.pop('no_pack', False), kw.pop('pack', False)
+    Packer.calls = 0
     o = grid(label.replace(' ', '_'), layers)
-    if label == 'packer error on channel 2':   # channel 2 must differ from channel 1 to be tried first
-        b = np.empty(len(o.data.loops) * 2, np.float32); o.data.uv_layers[1].data.foreach_get('uv', b)
-        o.data.uv_layers[1].data.foreach_set('uv', b * 0.98 + 0.01)
     how = run(o, **kw)
+    if no_pack:
+        assert Packer.calls == 0, (label, Packer.calls)
+    if pack:
+        assert Packer.calls == 1, (label, Packer.calls)
     assert o.mode == 'OBJECT', (label, o.mode)
     render = [l.name for l in o.data.uv_layers if l.active_render]
     assert len(render) == 1 and render[0] != 'SimpleBake', (label, render)

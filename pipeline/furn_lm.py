@@ -778,7 +778,8 @@ def lightmap_uv(piece, stored=None, force=False):
     stored (flat UV array) = UV2 made earlier for this model: used as is ('stored').
 
     The model's channel 2 (uv_channels, 'channel2'; also not squeezed along one axis), else
-    channel 1 ('own'), is copied and re-packed when it is clean: inside 0-1 and no overlapping faces.
+    channel 1 ('own'), is copied when it is clean: inside 0-1 and no overlapping faces. Channel 2 stays as the upload
+    packed it; channel 1 is re-packed.
     Only otherwise (tiling coordinates past 1 like SKP, or overlaps) it is re-unwrapped:
     auto charts, else Smart UV with margin 0, then packed. (Smart UV's island_margin is
     added around EVERY island; on dense cloth a 0.02 margin left 0.1% of the square for
@@ -814,7 +815,8 @@ def lightmap_uv(piece, stored=None, force=False):
             return _uv_fill(me, UV), 'stored', check
         check['stored_rejected'] = {'fill': round(fill, 4), 'degenerate': round(degen, 3)}
         me.uv_layers.remove(me.uv_layers[UV])
-    # Channel 2 (TEXCOORD_1) first, then channel 1: the first clean one is copied and re-packed.
+    # Channel 2 (TEXCOORD_1) first, then channel 1: the first clean one is copied. Channel 2 is used as it is
+    # (the upload packed it); channel 1 is re-packed.
     first, second = uv_channels(me) if not force else (None, None)
     for name, how, pre, key in ((second, 'channel2', 'ch2_', 'ch2_'), (first, 'own', '', 'own_')):
         if name is None:
@@ -836,16 +838,21 @@ def lightmap_uv(piece, stored=None, force=False):
             me.uv_layers.new(name=UV)
             me.uv_layers[UV].data.foreach_set('uv', buf)
             me.uv_layers.active = me.uv_layers[UV]
-            # The render UV keeps the modeller's layout (24-55% of the square on uploaded models).
-            # Same islands, re-packed with UVPackmaster so the lightmap uses the whole square.
-            try:
-                check[f'{key}repack'] = auto_chart.repack(piece, UV, _model_side(me), margin_px=2)
-            except Exception as ex:   # a packer error: try the next channel, else unwrap below
-                check[f'{key}repack_error'] = str(ex)[:200]
-                if bpy.context.object and bpy.context.object.mode != 'OBJECT':
-                    bpy.ops.object.mode_set(mode='OBJECT')
-                me.uv_layers.remove(me.uv_layers[UV])
-                continue
+            if how == 'channel2':
+                # The upload packed channel 2 as the model's lightmap UV (render-package-fast modeling/bake/uvs.py):
+                # use it as it is, no second pack.
+                check[f'{key}repack'] = 'skipped'
+            else:
+                # Channel 1 keeps the modeller's layout (24-55% of the square on uploaded models).
+                # Same islands, re-packed so the lightmap uses the whole square.
+                try:
+                    check[f'{key}repack'] = auto_chart.repack(piece, UV, _model_side(me), margin_px=2)
+                except Exception as ex:   # a packer error: unwrap below
+                    check[f'{key}repack_error'] = str(ex)[:200]
+                    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    me.uv_layers.remove(me.uv_layers[UV])
+                    continue
             fill = _uv_fill(me, UV)
             check[f'{key}repacked_fill'] = round(fill, 4)
             if 0.05 < fill <= 1.0:
