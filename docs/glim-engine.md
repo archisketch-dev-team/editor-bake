@@ -99,3 +99,16 @@ GLIM 경로의 `post`(`pipeline/combined_post.py`)와 `png`(`pipeline/exr_to_agx
 - `post` 결과 EXR은 예전과 같이 sRGB 인코딩된 float32 RGB이고 헤더 `colorInteropID=srgb_rec709_display`가 있다(Blender의 `image.new` 이미지가 그렇게 저장했다). `png`는 이 헤더를 보고 선형으로 되돌린 뒤 `AgX - High Contrast` / AgX / sRGB를 Blender의 `config.ocio`로 적용한다.
 - 같은 입력(eb-uv25 GLIM 결과 13장) 비교: EXR 최대 절대 오차 0(값 0개 다름), PNG 최대 오차 1/255, 1 초과 차이 0개, 다른 값 비율 1.6e-6.
 - Blender 없는 경로에서는 공간 시트도 시트마다 프로세스를 따로 쓰므로 통계 파일이 `Space_Lightmap_combined_post_stats_<타일>.json`으로 나뉜다. PNG 압축은 zlib 6(Blender와 크기 약 1.5% 차이).
+
+## 공간 UV 여러 장 패킹 (LM_SPACE_PACKER=glim)
+
+공간 UV(`pipeline/space_lm.py unwrap`)의 UDIM 8장(벽·천장 5장 + 바닥 3장) 패킹을 UVPackmaster `pack.tiles` 대신 GLIM 패커로 한다.
+기본은 `uvpm`(예전 경로). `LM_SPACE_PACKER=glim` 이면 UVPackmaster 애드온을 불러오지 않는다. 되돌리기: 변수를 지운다.
+
+- 방식: 폭 N장 x 높이 1장 캔버스 하나에 섬을 넣는다. 패커가 모든 섬에 같은 배율을 곱해 가장 크게 들어가는 배율을 찾으므로 UVPackmaster 가 N장에 맞추는 것과 같은 문제다.
+  라이브러리에 `uvpacker_set_tile_width(tile_px, inset)` 를 더해 타일 경계 열과 타일 가장자리를 막아 섬이 타일에 걸치지 않게 했다(0 = 끔, 기존 호출은 그대로).
+- 구현: `pipeline/glim_tile_pack.py`(bpy 없음, numpy+ctypes), 라이브러리 경로 `EB_GLIM_PACK_LIB`(기본 `/opt/glim/lib/libglim_pack.so`). 90도 회전만 쓴다(UVPackmaster 는 45도 단위).
+- 여백: `LM_SPACE_GAP_PX`(기본 `LM_PAD_PX-4`=12, 섬 사이), `LM_SPACE_EDGE_PX`(기본 `LM_PAD_PX/2`=8, 타일 가장자리). UVPackmaster pixel_margin 16 이 같은 래스터 검사로 섬 사이 13px, 가장자리 8px 이다.
+- 라이브러리가 없거나 배치가 안 나오면 오류로 멈춘다(조용히 UVPackmaster 로 바꾸지 않는다).
+- 시험: `tests/test_glim_tile_pack.py`(라이브러리가 빌드돼 있을 때). `run_pipeline.sh` 의 space_unwrap 캐시 키는 glim 일 때만 패커 설정이 들어가 기본 키는 그대로다.
+- render-package-fast 업로드 파이프라인(modeling/bake/uvs.py)의 UVPackmaster 는 이 저장소 밖이라 다루지 않았다.
