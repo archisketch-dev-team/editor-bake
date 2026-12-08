@@ -24,7 +24,7 @@ denoise      GLIM이 이미 노이즈를 지웠으면 그대로 복사 (EB_GLIM_
 
 | 변수 | 기본 | 뜻 |
 |---|---|---|
-| `EB_BAKE_ENGINE` | `cycles` | `glim` 이면 GLIM. 환경 변수가 설정 파일보다 우선하므로 작업 환경에서 `cycles` 로 되돌릴 수 있다 |
+| `EB_BAKE_ENGINE` | `cycles` | `glim` 이면 GLIM. 설정 파일이 아니라 워커 매니페스트(dev-k8s의 `scene-bake-l4-dev`)의 환경 변수로 켠다. 운영 워커는 같은 이미지·같은 `dev-worker.env`를 쓰므로 파일에 두면 다음 릴리즈에 운영도 바뀐다 |
 | `EB_GLIM_BIN` | (필수) | `glim-bake` 실행 파일 (이미지에서는 `/opt/glim/bin/glim-bake`) |
 | `EB_GLIM_SPACE_PX`, `EB_GLIM_FURN_PX` | `EB_TILE_PX` | 공간·가구 시트 한 장의 크기. UV 배치는 4096 기준이라 2048이면 텍셀이 2배 커진다 |
 | `EB_GLIM_SAMPLES` | 32 | 직접광·방출·반사광 표본 수 |
