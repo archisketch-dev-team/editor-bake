@@ -410,59 +410,39 @@ def memission(m):
     return res
 
 
-def raster_emission(out, luv, tri, uvt, em):
-    """발광 삼각형을 라이트맵 텍셀(0행이 위)에 그린다. 텍셀 중심이 삼각형 안이면 칠하고,
-    0.71텍셀(텍셀 반대각선) 안쪽 바깥 텍셀은 비어 있을 때만 칠한다(GLIM 커버리지 가장자리 텍셀용)."""
-    res = out.shape[0]
-    P = np.stack([luv[:, 0] * res, (1.0 - luv[:, 1]) * res], -1)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import glim_raster  # noqa: E402
+
+# 발광 삼각형 그리기: 빠른 구현(기본) / 예전 구현(EB_GLIM_EXPORT_FAST=0, 운영 되돌리기용). 둘은 결과가 바이트 단위로 같다
+FAST_RASTER = os.environ.get('EB_GLIM_EXPORT_FAST', '1') != '0'
+
+
+def raster_emission(out, uv, off, tri, uvt, em):
+    """발광 삼각형을 라이트맵 텍셀(0행이 위)에 그린다 (자세한 규칙은 glim_raster.py)"""
     tex = emit_img[em['tex']] if em['tex'] else None
-    for t in tri:
-        a, b, c = P[t]
-        lo, hi = np.floor(np.minimum(np.minimum(a, b), c) - 1).astype(int), np.ceil(np.maximum(np.maximum(a, b), c) + 1).astype(int)
-        x0, y0, x1, y1 = max(lo[0], 0), max(lo[1], 0), min(hi[0], res), min(hi[1], res)
-        v0, v1 = b - a, c - a
-        den = v0[0] * v1[1] - v0[1] * v1[0]
-        if x1 <= x0 or y1 <= y0 or abs(den) < 1e-12:
-            continue
-        ys, xs = np.mgrid[y0:y1, x0:x1]
-        d = np.stack([xs.ravel() + 0.5 - a[0], ys.ravel() + 0.5 - a[1]], -1)
-        l1 = (d[:, 0] * v1[1] - d[:, 1] * v1[0]) / den
-        l2 = (v0[0] * d[:, 1] - v0[1] * d[:, 0]) / den
-        L = np.stack([1 - l1 - l2, l1, l2], -1)
-        dist = L * abs(den) / np.array([np.linalg.norm(c - b), np.linalg.norm(v1), np.linalg.norm(v0)])  # 각 변까지 거리(px)
-        near = (dist >= -0.71).all(1)
-        if not near.any():
-            continue
-        inside = (dist >= 0).all(1)
-        Lc = np.clip(L[near], 0, None)
-        Lc /= Lc.sum(1, keepdims=True)
-        if tex is None:
-            col = np.broadcast_to(em['rgb'], (len(Lc), 3))
-        else:
-            uv = Lc @ uvt[t]
-            h, w = tex.shape[:2]
-            tx, ty = uv[:, 0] * w, uv[:, 1] * h
-            if em['wrap']:
-                tx, ty = np.mod(np.floor(tx), w), np.mod(np.floor(ty), h)
-            tx = np.clip(tx, 0, w - 1).astype(int)
-            ty = np.clip(ty, 0, h - 1).astype(int)
-            col = tex[ty, tx] * em['rgb']
-        yy, xx = ys.ravel()[near], xs.ravel()[near]
-        put = inside[near] | (out[yy, xx].max(1) <= 0)
-        out[yy[put], xx[put]] = col[put]
+    if FAST_RASTER:
+        glim_raster.raster_emission_fast(out, uv, off, tri, uvt, em, tex)
+    else:
+        glim_raster.raster_emission_ref(out, uv - off, tri, uvt, em, tex)
 
 
-def loop_uv(me, name, xf):
-    """루프별 UV0 (재질 알파 텍스처용)"""
+def loop_uv(me, name, xf, raw=None):
+    """루프별 UV0 (재질 알파 텍스처용). raw: 같은 메시에서 읽은 UV 층을 이름별로 모아 두는 dict — 12M 루프를 읽는 데 0.35초라
+    재질마다 다시 읽지 않는다 (돌려주는 배열은 읽기 전용으로 쓴다)"""
     lay = me.uv_layers.get(name) if name else None
     if lay is None:
         lay = next((l for l in me.uv_layers if l.active_render), None) or me.uv_layers.active
     nl = len(me.loops)
     if lay is None:
         return np.zeros((nl, 2), np.float32)
-    a = np.empty(nl * 2, np.float32)
-    lay.data.foreach_get('uv', a)
-    a = a.reshape(-1, 2)
+    if raw is not None and lay.name in raw:
+        a = raw[lay.name]
+    else:
+        a = np.empty(nl * 2, np.float32)
+        lay.data.foreach_get('uv', a)
+        a = a.reshape(-1, 2)
+        if raw is not None:
+            raw[lay.name] = a
     if xf is not None:
         p = np.c_[a.astype(np.float64), np.zeros(nl), np.ones(nl)] @ xf.T
         a = p[:, :2].astype(np.float32)
@@ -523,14 +503,15 @@ for inst in dg.object_instances:
         uv = uv.reshape(-1, 2).astype(np.float64)
     # 재질별 루프 UV(알파 텍스처·방출 텍스처용)는 재질마다 루프 수만큼 잡히므로(370만 면에 재질 수백 개면 수십 GB) 미리 모두 만들지 않고
     # 필요할 때 읽어 몇 개만 들고 있는다. 시트 뒷면 복사본의 루프는 원본 루프(flip_loops)와 같은 UV다.
-    uv_cache, flip_loops = {}, None
+    uv_cache, flip_loops, raw_uv = {}, None, {}
 
     def mat_uv(kind, k, spec):
-        key = (kind, k)
+        # 같은 UV 층·같은 변환을 쓰는 재질은 같은 배열을 쓴다 (알파·방출 구분 없이)
+        key = (spec['uv'], None if spec['xf'] is None else spec['xf'].tobytes())
         if key not in uv_cache:
             if len(uv_cache) >= 6:
                 uv_cache.pop(next(iter(uv_cache)))
-            a = loop_uv(me, spec['uv'], spec['xf'])
+            a = loop_uv(me, spec['uv'], spec['xf'], raw_uv)
             if flip_loops is not None:
                 a = np.concatenate([a, a[flip_loops]])
             uv_cache[key] = a
@@ -628,13 +609,13 @@ for inst in dg.object_instances:
                     gname = f'{key[0]}{key[1]}'
                     eres = group_res(gname, key[1])
                     eimg = emission.setdefault(key, np.zeros((eres, eres, 3), np.float32))
-                    luv_all = uv - (u0, v0)
                     for s in np.unique(tmat[m_]):
-                        raster_emission(eimg, luv_all, tri[m_ & (tmat == s)], mat_uv('e', s, mem[s]) if mem[s]['tex'] else None, mem[s])
+                        raster_emission(eimg, uv, (u0, v0), tri[m_ & (tmat == s)], mat_uv('e', s, mem[s]) if mem[s]['tex'] else None, mem[s])
                     stats['emissive_triangles'] = stats.get('emissive_triangles', 0) + int(m_.sum())
                     log(f'  타일 {tl} 방출 삼각형 {int(m_.sum())}')
                 tiles.setdefault(key, []).append((name, pos[used], nrm[used], luv, idx, f, uvz))
     uv_cache.clear()
+    raw_uv.clear()
     ob.to_mesh_clear()
 
 log('메시 읽기 끝')
