@@ -83,23 +83,33 @@ def raster_emission_fast(out, uv, off, tri, uvt, em, tex):
     e = np.stack([c[sel] - b[sel], v1[sel], v0[sel]], 1)         # (k, 3, 2)
     nrm = np.stack([_norm2(e[:, j, 0], e[:, j, 1]) for j in range(3)], 1)    # (k, 3)
     w_, h_ = (x1 - x0)[sel], (y1 - y0)[sel]
-    cnt = w_ * h_
+    # 경계 상자가 상한(CHUNK_PX)보다 큰 삼각형은 행 띠로 나눈다. 한 삼각형 안에서 텍셀은 겹치지 않고 띠는 같은 자리에서
+    # 순서대로 이어지므로 다른 삼각형과의 적용 순서(나중에 그린 것이 이긴다)와 결과는 그대로다. 나누지 않으면 큰 면 하나가
+    # 한 번에 (경계 상자 텍셀 수)만큼 배열을 만든다(2048 시트 전체를 덮는 삼각형: 400만 쌍).
+    rows = np.maximum(CHUNK_PX // np.maximum(w_, 1), 1)               # 한 띠의 행 수
+    nb = -(-h_ // rows)                                               # 띠 수(올림)
+    item = np.repeat(np.arange(len(sel)), nb)                         # 작업 조각 -> sel 안의 위치(순서 유지)
+    band = np.arange(len(item)) - np.repeat(np.cumsum(nb) - nb, nb)   # 조각이 몇 번째 띠인지
+    iy0 = y0[sel][item] + band * rows[item]
+    iy1 = np.minimum(iy0 + rows[item], y1[sel][item])
+    cnt = w_[item] * (iy1 - iy0)
     cum = np.cumsum(cnt)
     out3 = out.reshape(-1, 3)
     pos = 0
-    k = len(sel)
+    k = len(item)
     while pos < k:
         base = cum[pos - 1] if pos else 0
         end = max(int(np.searchsorted(cum, base + CHUNK_PX, side='right')), pos + 1)
         end = min(end, k)
         s = slice(pos, end)
-        ti = sel[s]
+        it = item[s]                                              # sel 안의 위치
+        ti = sel[it]                                              # 원래 삼각형 번호
         m = cnt[s]
         rep = np.repeat(np.arange(end - pos), m)
         local = np.arange(int(m.sum())) - np.repeat(np.cumsum(m) - m, m)
-        ww = w_[s][rep]
+        ww = w_[it][rep]
         xs = x0[ti][rep] + local % ww
-        ys = y0[ti][rep] + local // ww
+        ys = iy0[s][rep] + local // ww
         A = a[ti][rep]
         V0, V1 = v0[ti][rep], v1[ti][rep]
         DEN = den[ti][rep]
@@ -108,7 +118,7 @@ def raster_emission_fast(out, uv, off, tri, uvt, em, tex):
         l1 = (d0 * V1[:, 1] - d1 * V1[:, 0]) / DEN
         l2 = (V0[:, 0] * d1 - V0[:, 1] * d0) / DEN
         L = np.stack([1 - l1 - l2, l1, l2], -1)
-        dist = L * np.abs(DEN)[:, None] / nrm[s][rep]
+        dist = L * np.abs(DEN)[:, None] / nrm[it][rep]
         near = (dist >= -NEAR_PX).all(1)
         if near.any():
             inside = (dist >= 0).all(1)[near]

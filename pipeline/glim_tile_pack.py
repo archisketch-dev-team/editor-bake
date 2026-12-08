@@ -43,6 +43,8 @@ def pack_tiles(pos, uv, tri, tile_count, tile_px=1024, gap_px=12, edge_px=8, lib
     iterations: bisection steps on the scale. 12 packs in half the time of 25 at the same fill (300 islands: 2.9 s vs 5.3 s, coverage 0.9422 vs 0.9423; 8 starts to lose fill).
     edge_px: least distance of an island to the tile's border. Returns (uv_out (n, 2), info). Corners of no triangle keep their UV.
     """
+    if min(int(tile_count), int(tile_px)) < 1 or min(int(gap_px), int(edge_px)) < 0 or int(iterations) < 1:
+        raise ValueError(f'invalid packer settings: tile_count={tile_count} tile_px={tile_px} gap_px={gap_px} edge_px={edge_px} iterations={iterations}')
     lib = _glim_lib(lib_path)
     n = len(uv)
     tri = np.ascontiguousarray(np.asarray(tri, np.uint32).reshape(-1))

@@ -81,3 +81,27 @@ def test_subset_of_triangles_leaves_other_corners_alone():
     out, _ = gp.pack_tiles(pos, uv, keep, 2, 256, 12, 8, lib_path=LIB)
     unused = np.setdiff1d(np.arange(len(uv)), keep.reshape(-1))
     assert np.array_equal(out[unused], uv[unused])
+
+
+def test_sliver_triangle_stays_inside_its_tile():
+    """독립 검수 NB-REVIEW: 가느다란 삼각형(폭 1e-6)이 UDIM 경계를 넘어 옆 타일에 놓였다. 분리축을 정규화하지 않아 점유 픽셀이 사라졌다."""
+    uv = np.array([(0, 0), (1, 0), (0, 1e-6), (0, 0), (.5, 0), (0, .5)], np.float32)
+    pos = np.array([(x, y, z) for (x, y), z in zip(uv, [0, 0, 0, 1, 1, 1])], np.float32)
+    tri = np.array([[0, 1, 2], [3, 4, 5]])
+    for tiles in (1, 3, 5):
+        out, _ = gp.pack_tiles(pos, uv, tri, tiles, 1024, 12, 8, lib_path=LIB)
+        edge = 8 / 1024
+        for t in (out[:3], out[3:]):
+            assert len(set(np.floor(t[:, 0]).astype(int))) == 1                       # 한 삼각형의 꼭짓점이 모두 같은 타일
+            f = t[:, 0] % 1
+            assert (f >= edge - 1e-3).all() and (f <= 1 - edge + 1e-3).all()           # 타일 가장자리 안쪽
+            assert (t[:, 1] >= edge - 1e-3).all() and (t[:, 1] <= 1 - edge + 1e-3).all()
+
+
+def test_invalid_settings_are_refused():
+    pos, uv, tri = make_islands(3)
+    for kw in ({'gap_px': -1}, {'edge_px': -2}, {'iterations': 0}):
+        with pytest.raises(ValueError):
+            gp.pack_tiles(pos, uv, tri, 2, 256, **{'gap_px': 12, 'edge_px': 8, **kw}, lib_path=LIB)
+    with pytest.raises(ValueError):
+        gp.pack_tiles(pos, uv, tri, 0, 256, 12, 8, lib_path=LIB)

@@ -30,8 +30,9 @@ PAD_PX = int(os.environ.get('LM_PAD_PX', 16))             # island padding, texe
 SPACE_PACKER = os.environ.get('LM_SPACE_PACKER', 'uvpm')
 # GLIM gap / tile-edge distance in texels. UVPackmaster at pixel_margin 16 measured 13 px between islands and 8 px at the
 # tile edge (same raster check, eb-uv25 space); GLIM with gap 12 measures 13 and with edge 8 measures 8.
-GLIM_GAP_PX = int(os.environ.get('LM_SPACE_GAP_PX', max(2, PAD_PX - 4)))
-GLIM_EDGE_PX = int(os.environ.get('LM_SPACE_EDGE_PX', PAD_PX // 2))
+if SPACE_PACKER == 'glim':      # 이 두 설정은 GLIM 패커에서만 읽는다(UVPackmaster 경로는 비어 있거나 잘못된 값에 영향받지 않는다). 빈 값 = 기본값
+    GLIM_GAP_PX = int(os.environ.get('LM_SPACE_GAP_PX') or max(2, PAD_PX - 4))
+    GLIM_EDGE_PX = int(os.environ.get('LM_SPACE_EDGE_PX') or PAD_PX // 2)
 SAMPLES = int(os.environ.get('LM_SAMPLES', 12))  # sweep 12/16/24/32/128: cleaned sheet noise within ~5 %
 # Cycles honours time_limit while baking (measured: 4096 samples stop at the limit);
 # it caps sampling only, the scene sync / save / denoise of each pass come on top.
