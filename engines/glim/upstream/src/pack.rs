@@ -275,6 +275,10 @@ pub struct UVPacker {
     rotate: bool,
     /// editor-bake: 섬 둘레 여백(픽셀). 0 = GLIM 원래 동작(약 1픽셀)
     margin: u32,
+    /// editor-bake: 0 = 한 장. 0보다 크면 가로로 이어 붙인 타일(폭 tile_w 픽셀) 사이 경계 열을 막아 섬이 타일에 걸치지 않게 한다
+    tile_w: u32,
+    /// editor-bake: 타일 가장자리에서 비워 둘 픽셀 수(tile_w > 0 일 때)
+    tile_inset: u32,
 }
 
 impl UVPacker {
@@ -302,7 +306,15 @@ impl UVPacker {
             world_scale_exponent,
             rotate: false,
             margin: 0,
+            tile_w: 0,
+            tile_inset: 0,
         }
+    }
+
+    /// editor-bake: 가로로 이어 붙인 여러 장(UDIM). tile_w 픽셀마다 경계 열을 막는다. 0 = 끔
+    pub fn set_tile_width(&mut self, tile_w: u32, inset: u32) {
+        self.tile_w = tile_w;
+        self.tile_inset = inset;
     }
 
     /// editor-bake: 회전·여백 옵션
@@ -631,6 +643,28 @@ impl UVPacker {
         });
 
         let mut target = Bitmap::new(self.width, self.height);
+        if self.tile_w > 0 {
+            // 각 타일의 가장자리(경계 열 1개 + inset 픽셀)를 채워 두면 섬은 타일에 걸치지 못하고 가장자리에서 떨어진다
+            let (w, h, tw, e) = (self.width, self.height, self.tile_w, self.tile_inset);
+            let mut x0 = 0;
+            while x0 < w {
+                let x1 = (x0 + tw).min(w);
+                for y in 0..h {
+                    for x in x0..(x0 + e).min(x1) {
+                        target.set_pixel(x, y);
+                    }
+                    for x in x1.saturating_sub(e + 1).max(x0)..x1 {
+                        target.set_pixel(x, y);
+                    }
+                }
+                for y in (0..e.min(h)).chain(h.saturating_sub(e)..h) {
+                    for x in x0..x1 {
+                        target.set_pixel(x, y);
+                    }
+                }
+                x0 += tw;
+            }
+        }
         let mut placements: Vec<(u32, u32)> = Vec::with_capacity(self.charts.len());
 
         let mut cursor = (0_u32, 0_u32);
@@ -1144,6 +1178,15 @@ pub unsafe extern "C" fn uvpacker_set_options(handle: *mut UVPacker, rotate: boo
     }
     let packer = unsafe { &mut *handle };
     packer.set_options(rotate, margin_px);
+}
+
+/// editor-bake: 가로로 이어 붙인 타일 폭(픽셀)과 타일 가장자리 비움(픽셀). 섬이 타일 경계에 걸치지 않는다. tile_w 0 = 끔. pack 전에 부른다
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uvpacker_set_tile_width(handle: *mut UVPacker, tile_w: u32, inset: u32) {
+    if handle.is_null() {
+        return;
+    }
+    unsafe { &mut *handle }.set_tile_width(tile_w, inset);
 }
 
 #[unsafe(no_mangle)]

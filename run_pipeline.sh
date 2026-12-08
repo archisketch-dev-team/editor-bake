@@ -87,6 +87,24 @@ key() {
   done | sha1sum | cut -c1-16
 }
 code() { local f; for f in "$@"; do sha1sum "$EB_PIPE/$f" "$EB_QA/$f" 2>/dev/null; done | sha1sum | cut -c1-16; }
+# post / png of the GLIM path only read and write EXR / PNG, so they run in the Python bundled in the Blender folder
+# (<blender dir>/<ver>/python/bin/python3*: numpy, OpenEXR, OpenImageIO, PyOpenColorIO) without starting Blender.
+# EB_POST_BLENDER=1 = the old `blender -b` runs; EB_POST_PYTHON overrides the interpreter. Without a bundled
+# Python (blender on PATH only) it falls back to Blender too. Prints the command prefix.
+post_runner_blender() { echo "'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python"; }
+post_runner() {
+  if [ "${EB_POST_BLENDER:-0}" != 1 ] && [ "$USE_GLIM" = 1 ]; then
+    local py="${EB_POST_PYTHON:-}" bdir
+    if [ -z "$py" ]; then
+      bdir="$(dirname "$(readlink -f "$EB_BLENDER")")"
+      py="$(ls "$bdir"/*/python/bin/python3.[0-9]* 2>/dev/null | head -1)"
+    fi
+    if [ -n "$py" ] && [ -x "$py" ] && "$py" -c 'import numpy, OpenEXR, OpenImageIO, PyOpenColorIO' 2>/dev/null; then
+      echo "'$py'"; return
+    fi
+  fi
+  post_runner_blender
+}
 fresh() {  # <stage> <key> <outputs...>: true = must run
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] || return 0
@@ -147,7 +165,10 @@ if [ -n "$EB_LOD0_ERROR" ]; then
   fi
   SRC_SCENE="$L0"
 fi
-K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py ceiling_ties.py)")
+# LM_SPACE_PACKER=glim: UDIM tiles by GLIM's packer (pipeline/glim_tile_pack.py); another packer is another cache entry (default uvpm keeps its key)
+K_SU=$(key "$SRC_SCENE" "$(code space_lm.py space_drop_flat.py ceiling_ties.py)" \
+  $([ "${LM_SPACE_PACKER:-uvpm}" = glim ] && echo "space_packer=glim $(code glim_tile_pack.py) ${LM_SPACE_GAP_PX:-} ${LM_SPACE_EDGE_PX:-} ${LM_PAD_PX:-}") \
+  $([ "${LM_SPACE_PACKER:-uvpm}" = glim ] && echo "${EB_GLIM_PACK_LIB:-/opt/glim/lib/libglim_pack.so}"))
 FURN_ENV=(env FURN_MODE=high LM_TILE=4096 LM_MAX_TILES=8 LM_NO_ORIENT=1 LM_PX_PER_CM=1.0 LM_MIN_TEXELS_PER_FACE=4
   # scene face budget (pipeline/furn_lm.py face_plan), 0 = off (default): part of the furn_unwrap cache key
   LM_FACE_BUDGET="${EB_FACE_BUDGET:-0}" LM_MIN_REPEAT_RATIO="${EB_MIN_REPEAT_RATIO:-0.04}"
@@ -573,12 +594,18 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_FURN_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
   export LM_ZERO="${EB_LM_ZERO:-fill}" LM_FILL_SRC="${EB_LM_FILL_SRC:-raw}" LM_EDGE_LEAK="${EB_LM_EDGE_LEAK:-0}"
   if [ "$USE_GLIM" = 1 ]; then export LM_ALPHA_COVERAGE=1; fi      # GLIM sheets always carry the coverage in alpha, even a fully covered one
-  CMDS=()
+  CMDS=(); PRUN="$(post_runner)"
   for t in $(ls "$RAW" | sed -nE 's/^Furniture_High_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
-    CMDS+=("LM_ZERO='${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}' LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
+    CMDS+=("LM_ZERO='${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}' LM_POST_TILES=$t $PRUN '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
   done
-  CMDS+=("'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Space_Lightmap_combined 3")
-  step post par "${CMDS[@]}"
+  if [ "$PRUN" = "$(post_runner_blender)" ]; then
+    CMDS+=("$PRUN '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Space_Lightmap_combined 3")
+  else          # no Blender start-up to share: one process per space sheet too (the space sheets were the longest single process)
+    for t in $(ls "$RAW" | sed -nE 's/^Space_Lightmap_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
+      CMDS+=("LM_POST_TILES=$t $PRUN '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Space_Lightmap_combined 3")
+    done
+  fi
+  EB_PAR_MAX="$([ "$PRUN" = "$(post_runner_blender)" ] && echo "${EB_PAR_MAX:-0}" || echo "${EB_POST_PAR:-6}")" step post par "${CMDS[@]}"
   done_stage post "$K_PO"
 fi
 K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py island_rim.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
@@ -638,11 +665,11 @@ if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"
     }
     step island_smooth_furniture ism_par
   fi
-  CMDS=()
+  CMDS=(); PRUN="$(post_runner)"
   while read -r f; do
-    CMDS+=("'$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/exr_to_agx_png.py' -- '$PNG' '$f'")
+    CMDS+=("$PRUN '$EB_PIPE/exr_to_agx_png.py' -- '$PNG' '$f'")
   done < "$DN/list.txt"
-  step png par "${CMDS[@]}"
+  EB_PAR_MAX="$([ "$PRUN" = "$(post_runner_blender)" ] && echo "${EB_PAR_MAX:-0}" || echo "${EB_POST_PAR:-6}")" step png par "${CMDS[@]}"
   rm -f "$DN/list.txt" "$DN/list_win.txt"
   done_stage denoise "$K_DN"
 fi

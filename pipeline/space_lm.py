@@ -25,6 +25,13 @@ TILE = int(os.environ.get('LM_TILE', 1024))   # lightmaps vary slowly: 1K per UD
 TILES_X = 8
 FLOOR_TILES = int(os.environ.get('LM_FLOOR_TILES', 3))   # floor-only tiles out of TILES_X
 PAD_PX = int(os.environ.get('LM_PAD_PX', 16))             # island padding, texels
+# LM_SPACE_PACKER=glim: the UDIM tiles are packed by GLIM's packer (pipeline/glim_tile_pack.py, libglim_pack.so) and the
+# UVPackmaster add-on is not loaded. Default uvpm = UVPackmaster pack.tiles as before (rollback: unset it).
+SPACE_PACKER = os.environ.get('LM_SPACE_PACKER', 'uvpm')
+# GLIM gap / tile-edge distance in texels. UVPackmaster at pixel_margin 16 measured 13 px between islands and 8 px at the
+# tile edge (same raster check, eb-uv25 space); GLIM with gap 12 measures 13 and with edge 8 measures 8.
+GLIM_GAP_PX = int(os.environ.get('LM_SPACE_GAP_PX', max(2, PAD_PX - 4)))
+GLIM_EDGE_PX = int(os.environ.get('LM_SPACE_EDGE_PX', PAD_PX // 2))
 SAMPLES = int(os.environ.get('LM_SAMPLES', 12))  # sweep 12/16/24/32/128: cleaned sheet noise within ~5 %
 # Cycles honours time_limit while baking (measured: 4096 samples stop at the limit);
 # it caps sampling only, the scene sync / save / denoise of each pass come on top.
@@ -163,6 +170,28 @@ def orient_into_rooms(parts):
     return stats
 
 
+def _pack_glim_group(space, group, count):
+    """Pack the faces flagged in `group` (bool per polygon) into `count` tiles from tile 0 with GLIM's packer (object mode).
+    Islands keep their relative scale, may turn by 90 degrees and never touch a tile border. Raises when no layout fits."""
+    import glim_tile_pack
+    me = space.data
+    me.calc_loop_triangles()
+    nl, nt = len(me.loops), len(me.loop_triangles)
+    tri = np.empty(nt * 3, np.int64); me.loop_triangles.foreach_get('loops', tri)
+    tpoly = np.empty(nt, np.int64); me.loop_triangles.foreach_get('polygon_index', tpoly)
+    tri = tri.reshape(-1, 3)[np.asarray(group)[tpoly]]
+    if not len(tri):
+        return {'glim': 'empty group'}
+    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
+    lv = np.empty(nl, np.int64); me.loops.foreach_get('vertex_index', lv)
+    uv = np.empty(nl * 2, np.float32); me.uv_layers[UV].data.foreach_get('uv', uv)
+    out, info = glim_tile_pack.pack_tiles(co.reshape(-1, 3)[lv], uv.reshape(-1, 2), tri, count, TILE,
+                                          GLIM_GAP_PX, GLIM_EDGE_PX)
+    me.uv_layers[UV].data.foreach_set('uv', out.ravel())
+    me.update()
+    return {'glim': info}
+
+
 def unwrap():
     bpy.ops.wm.open_mainfile(filepath=src)
     scene = bpy.data.scenes['Scene']
@@ -235,17 +264,18 @@ def unwrap():
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.smart_project(angle_limit=1.15192, island_margin=0.0, scale_to_bounds=False)
     tick('smart_uv')
-    addon_utils.enable('uvpackmaster4', default_set=False)
-    from uvpackmaster4.app_iface import get_main_props
-    main = get_main_props(bpy.context)
-    main.rotation_enable = True
-    main.rotation_step = 45
-    main.tile_target_props.mode = '0'  # Tile Grid
-    main.tile_target_props.tile_count_y = 1
-    # Padding in texels on the 1K tile (was a 0.003 UV fraction = 3 px).
-    main.pixel_margin_enable = True
-    main.pixel_margin = PAD_PX
-    main.pixel_margin_tex_size = 1024
+    if SPACE_PACKER != 'glim':
+        addon_utils.enable('uvpackmaster4', default_set=False)
+        from uvpackmaster4.app_iface import get_main_props
+        main = get_main_props(bpy.context)
+        main.rotation_enable = True
+        main.rotation_step = 45
+        main.tile_target_props.mode = '0'  # Tile Grid
+        main.tile_target_props.tile_count_y = 1
+        # Padding in texels on the 1K tile (was a 0.003 UV fraction = 3 px).
+        main.pixel_margin_enable = True
+        main.pixel_margin = PAD_PX
+        main.pixel_margin_tex_size = 1024
     # Floor gets its own UDIM tiles: on one shared atlas the big wall / ceiling
     # areas took the texels the contact shadows under furniture need.
     bpy.ops.object.mode_set(mode='OBJECT')
@@ -259,6 +289,9 @@ def unwrap():
     # then the floor loops are moved right past the wall / ceiling tiles.
     other_tiles = TILES_X - FLOOR_TILES
     for want_floor, count in ((False, other_tiles), (True, FLOOR_TILES)):
+        if SPACE_PACKER == 'glim':
+            result.append(_pack_glim_group(space, is_floor == want_floor, count))
+            continue
         space.data.polygons.foreach_set('select', (is_floor == want_floor).tolist())
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.context.scene.tool_settings.use_uv_select_sync = False
@@ -287,7 +320,7 @@ def unwrap():
     space.data.uv_layers[UV].data.foreach_get('uv', uv)
     uv = uv.reshape(-1, 2)
     tiles = sorted({1001 + int(np.floor(u)) + 10 * int(np.floor(v)) for u, v in uv})
-    tick('uvpm_pack', uvpm_result=list(result), udim_tiles=tiles,
+    tick('glim_pack' if SPACE_PACKER == 'glim' else 'uvpm_pack', uvpm_result=list(result), udim_tiles=tiles,
          uv_range=[uv.min(0).tolist(), uv.max(0).tolist()])
     bpy.ops.wm.save_as_mainfile(filepath=str(WORK / 'space_unwrap.blend'))
     bpy.data.libraries.write(str(OUT / 'space_unwrap_object.blend'), {space}, fake_user=True)
