@@ -194,18 +194,24 @@ def reverse_faces(me, faces):
     nf, nl = len(me.polygons), len(me.loops)
     ls = np.empty(nf, np.int32); me.polygons.foreach_get('loop_start', ls)
     lt = np.empty(nf, np.int32); me.polygons.foreach_get('loop_total', lt)
-    perm = np.arange(nl, dtype=np.int32)
-    eperm = np.arange(nl, dtype=np.int32)
     cnt = lt[faces].astype(np.int64); s = ls[faces].astype(np.int64)
     k = np.arange(cnt.sum()) - np.repeat(np.r_[0, np.cumsum(cnt)[:-1]], cnt)
     base, n_ = np.repeat(s, cnt), np.repeat(cnt, cnt)
-    perm[base + k] = base + (n_ - k) % n_
-    eperm[base + k] = base + n_ - 1 - k
+    dst = base + k                             # corners of the turned faces ...
+    src = base + (n_ - k) % n_                 # ... and the corner each one takes
+    esrc = base + n_ - 1 - k
     del k, base, n_
+
+    def moved(buf, source):
+        """buf with buf[dst] = old buf[source]; only the turned faces' corners are gathered (not the whole array)"""
+        out = buf.copy()
+        out[dst] = buf[source]
+        return out
+
     cv = np.empty(nl, np.int32); me.loops.foreach_get('vertex_index', cv)
-    me.loops.foreach_set('vertex_index', cv[perm]); del cv
+    me.loops.foreach_set('vertex_index', moved(cv, src)); del cv
     ce = np.empty(nl, np.int32); me.loops.foreach_get('edge_index', ce)
-    me.loops.foreach_set('edge_index', ce[eperm]); del ce, eperm
+    me.loops.foreach_set('edge_index', moved(ce, esrc)); del ce, esrc
     for attr in list(me.attributes):
         if attr.domain != 'CORNER' or attr.name in ('.corner_vert', '.corner_edge'):
             continue
@@ -213,7 +219,7 @@ def reverse_faces(me, faces):
             raise SystemExit(f'reverse_faces: corner attribute {attr.name} of type {attr.data_type}')
         field, width, dt = CORNER_FIELD[attr.data_type]
         buf = np.empty(nl * width, dt); attr.data.foreach_get(field, buf)
-        attr.data.foreach_set(field, buf.reshape(nl, width)[perm].ravel())
+        attr.data.foreach_set(field, moved(buf.reshape(nl, width), src).ravel())
         del buf
     me.update()
 
