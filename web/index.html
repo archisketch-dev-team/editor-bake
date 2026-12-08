@@ -5731,11 +5731,11 @@ await (async function presentation() {
   // ---- 1인칭 보기 (2026-12-07): walk the space at eye height (1.6 m over the room's floor) with W A S D / the arrow keys
   // (Shift: faster) or, on a touch screen, the direction pad; a drag turns the view (the picture follows the finger, no
   // pointer lock, so a click still picks a piece). OrbitControls is off meanwhile: the camera is placed here and
-  // controls.target kept 1 m ahead, so the controls.update() of every frame looks where it already looks. A step stops
-  // 0.4 m short of a wall or piece at knee and head height (near plane 0.3 m) and slides along its face for the rest.
-  // A piece clicked turns the view to its middle (and walks closer when it is over 4 m away); the panel opens as for
-  // any pick. Leaving puts back the camera from before.
-  const FP_EYE = 1.6, FP_SPEED = 1.4, FP_FAST = 3.2, FP_GAP = 0.4;
+  // controls.target kept 1 m ahead, so the controls.update() of every frame looks where it already looks. Nothing stops
+  // a step (2026-12-08: walls and pieces are walked through, PC and touch alike); only the plan's bounds + 2 m keep the
+  // walker near the space. A piece clicked turns the view to its middle (and walks closer when it is over 4 m away);
+  // the panel opens as for any pick. Leaving puts back the camera from before.
+  const FP_EYE = 1.6, FP_SPEED = 1.4, FP_FAST = 3.2;
   const FP_CODES = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r' };
   const fpDir = () => new THREE.Vector3(-Math.sin(fp.yaw) * Math.cos(fp.pitch), Math.sin(fp.pitch), -Math.cos(fp.yaw) * Math.cos(fp.pitch));
   const fpYaw = d => (Math.hypot(d.x, d.z) > 1e-4 ? Math.atan2(-d.x, -d.z) : fp.yaw);
@@ -5744,23 +5744,6 @@ await (async function presentation() {
     controls.target.copy(camera.position).add(fpDir());
     camera.lookAt(controls.target);
     placeLabels(); requestRender();
-  }
-  // How far one can walk from `from` along the level unit vector `dir`, up to `dist`; fpWall: the level normal of what stops it
-  const _fpO = new THREE.Vector3(), fpWall = new THREE.Vector3();
-  function fpFree(from, dir, dist) {
-    let free = dist;
-    fpWall.set(0, 0, 0);
-    for (const h of [0.45, FP_EYE - 0.15]) {
-      ray.set(_fpO.set(from.x, fp.floorY + h, from.z), dir); ray.far = dist + FP_GAP;
-      const hit = ray.intersectObjects(visibleMeshes(), false).find(o => o.object.visible && o.object.isMesh);
-      if (hit && hit.distance - FP_GAP < free) {
-        free = hit.distance - FP_GAP;
-        if (hit.face) fpWall.copy(hit.face.normal).transformDirection(hit.object.matrixWorld).setY(0);
-      }
-    }
-    // the normal facing back at the walker (a face seen from behind still stops it)
-    if (fpWall.lengthSq() > 1e-6) { fpWall.normalize(); if (fpWall.dot(dir) > 0) fpWall.negate(); } else fpWall.copy(dir).negate();
-    return Math.max(0, free);
   }
   // Where to stand in a room: its middle; the room view's spot when the middle is off the floor or in furniture (L-shaped rooms)
   function fpStand(r) {
@@ -5825,7 +5808,7 @@ await (async function presentation() {
     const level = new THREE.Vector3(c.x - from.x, 0, c.z - from.z), dist = level.length();
     const want = Math.max(1.5, s.box.getSize(new THREE.Vector3()).length() * 1.1);
     let go = 0;
-    if (dist > 4 && dist > want + 0.5) { level.normalize(); go = Math.min(dist - want, fpFree(from, level, dist - want)); to.addScaledVector(level, go); }
+    if (dist > 4 && dist > want + 0.5) { level.normalize(); go = dist - want; to.addScaledVector(level, go); }
     const d = c.clone().sub(to), yaw = fpYaw(d);
     fp.turn = { t0: performance.now(), ms: REDUCED ? 1 : Math.min(1800, 650 + 180 * go), from, to,
                 y0: fp.yaw, y1: fp.yaw + Math.atan2(Math.sin(yaw - fp.yaw), Math.cos(yaw - fp.yaw)),   // the short way round
@@ -5851,15 +5834,9 @@ await (async function presentation() {
       const pos = camera.position, sn = Math.sin(fp.yaw), cs = Math.cos(fp.yaw);
       const move = new THREE.Vector3(-sn * f + cs * s, 0, -cs * f - sn * s).normalize();
       const dist = (fp.fast ? FP_FAST : FP_SPEED) * dt;
-      // up to the gap, then the rest of the step along the face that stopped it (its distance stays the same)
-      const free = fpFree(pos, move, dist);
-      pos.addScaledVector(move, free);
-      if (free < dist) {
-        const along = move.clone().addScaledVector(fpWall, -move.dot(fpWall)), d = (dist - free) * along.length();
-        if (d > 1e-3) { along.normalize(); pos.addScaledVector(along, fpFree(pos, along, d)); }
-      }
-      pos.x = THREE.MathUtils.clamp(pos.x, planBox.min.x - 0.5, planBox.max.x + 0.5);
-      pos.z = THREE.MathUtils.clamp(pos.z, planBox.min.z - 0.5, planBox.max.z + 0.5);
+      pos.addScaledVector(move, dist);                // no collision: walls and furniture are walked through
+      pos.x = THREE.MathUtils.clamp(pos.x, planBox.min.x - 2, planBox.max.x + 2);
+      pos.z = THREE.MathUtils.clamp(pos.z, planBox.min.z - 2, planBox.max.z + 2);
       pos.y = fp.floorY + FP_EYE;
     }
     if (f || s || t) fpAim();
@@ -5871,8 +5848,46 @@ await (async function presentation() {
     e.preventDefault();          // the arrow keys would scroll a list
     fp.keys.set(e.code, FP_CODES[e.code]); fp.fast = e.shiftKey; fpRun();
   });
-  addEventListener('keyup', e => { fp.keys.delete(e.code); fp.fast = e.shiftKey; });
-  addEventListener('blur', () => { fp.keys.clear(); fp.pad.clear(); });
+  addEventListener('keyup', e => { fp.keys.delete(e.code); fp.fast = e.shiftKey; nav.keys.delete(e.code); nav.fast = e.shiftKey; });
+  addEventListener('blur', () => { fp.keys.clear(); fp.pad.clear(); nav.keys.clear(); });
+  // ---- W A S D / arrow keys in the 3D view outside 1인칭 (2026-12-08): the camera and its orbit centre move together over
+  // the floor (W forward along the view, A D sideways, Q E down / up; Shift: faster), so a drag still turns about the
+  // same spot. The speed follows the distance to the orbit centre (close up: slow). Not in CAD / 평면도, not while typing.
+  const NAV_CODES = { ...FP_CODES, KeyQ: 'd', KeyE: 'u' };
+  const nav = { keys: new Map(), fast: false, raf: 0, last: 0 };
+  function navStep(now) {
+    nav.raf = 0;
+    if (fp.on || cad.on || mode === 'plan') { nav.keys.clear(); nav.last = 0; return; }
+    const dt = nav.last ? Math.min(0.1, (now - nav.last) / 1000) : 0;
+    nav.last = now;
+    const held = new Set(nav.keys.values());
+    const f = held.has('f') - held.has('b'), s = held.has('r') - held.has('l'), u = held.has('u') - held.has('d');
+    if (!(f || s || u)) { nav.last = 0; return; }
+    if (dt > 0) {
+      const look = camera.getWorldDirection(new THREE.Vector3());
+      const fwd = new THREE.Vector3(look.x, 0, look.z);
+      if (fwd.lengthSq() < 1e-6) fwd.set(0, 1, 0).applyQuaternion(camera.quaternion).setY(0);   // looking straight down
+      fwd.normalize();
+      const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+      const move = fwd.multiplyScalar(f).addScaledVector(right, s).add(new THREE.Vector3(0, u, 0));
+      if (move.lengthSq() > 0) {
+        const speed = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) * 0.6, 1, 12) * (nav.fast ? 2.5 : 1);
+        move.normalize().multiplyScalar(speed * dt);
+        camera.position.add(move); controls.target.add(move);
+        controls.update(); placeLabels(); requestRender();
+      }
+    }
+    nav.raf = requestAnimationFrame(navStep);
+  }
+  addEventListener('keydown', e => {
+    if (fp.on || cad.on || mode === 'plan' || !NAV_CODES[e.code] || e.ctrlKey || e.metaKey || e.altKey
+        || /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName)) return;
+    e.preventDefault();
+    if (touring) setTour(false);
+    if (fly) { fly = null; flyEnding = false; controls.enabled = true; }   // a key takes over from a camera flight
+    nav.keys.set(e.code, NAV_CODES[e.code]); nav.fast = e.shiftKey;
+    if (!nav.raf) nav.raf = requestAnimationFrame(navStep);
+  });
   // a drag turns the view: the picture follows the pointer (a full screen height turns by the lens angle)
   renderer.domElement.addEventListener('pointerdown', e => { if (fp.on && !fp.drag) fp.drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; });
   addEventListener('pointermove', e => {
@@ -6230,7 +6245,8 @@ await (async function presentation() {
       else if (selected || cadSelection) clearSel();
       else if (EMBED) window.parent.postMessage({ source: 'scene-bake-viewer', type: 'close' }, '*');
     }
-    if (e.key === 'D' && e.shiftKey && !fp.on && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);   // Shift+D runs right in 1인칭
+    // Shift+Alt+D: Shift+D moves right fast (W A S D in every 3D view since 2026-12-08)
+    if (e.code === 'KeyD' && e.shiftKey && e.altKey && !/INPUT|SELECT/.test(document.activeElement.tagName)) setDebug(!debug);
   });
   window.__present = { rooms, show, setTour, setFp, fp, setDebug, openQuote, setPlan, setView, selectPiece, clearSel, pieces, pickAt, roomPose };
   setTour(false);   // still until 둘러보기 is pressed
