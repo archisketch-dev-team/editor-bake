@@ -91,6 +91,8 @@ def test_no_update_before_ten_minutes_then_every_30_seconds():
     # polls at 600, 630, 660, 690 seconds write a heartbeat; before 600 none did (570 s test above)
     assert len([p for p in s3.puts if p['state'] == 'baking']) == 1 + 4
     assert all('updatedAt' in p and p['claimUntil'] > clock.now for p in s3.puts if p['state'] == 'baking')
+    # the first state tells the server this worker refreshes updatedAt after 10 minutes, so the server can call a stall
+    assert all(p.get("heartbeatAfter") == c.HEARTBEAT_AFTER for p in s3.puts if p['state'] == 'baking')
 
 
 def test_cancel_stops_run_and_keeps_status():

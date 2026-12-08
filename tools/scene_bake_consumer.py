@@ -192,7 +192,8 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None):
             time.sleep(10)
             continue
         try:
-            set_status(s3, key, job, 'baking', previous_etag=etag, claimUntil=clock() + CLAIM_SECONDS)
+            set_status(s3, key, job, 'baking', previous_etag=etag, claimUntil=clock() + CLAIM_SECONDS,
+                       heartbeatAfter=HEARTBEAT_AFTER)
             break
         except ClientError as error:
             if error.response['Error']['Code'] not in PRECONDITION:
@@ -209,7 +210,8 @@ def handle_job(s3, job, run=run_bake, clock=time.time, root=None):
                 canceled.append(True)
             elif status.get('state') == 'baking' and clock() - started >= HEARTBEAT_AFTER:
                 try:
-                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS)
+                    set_status(s3, key, job, 'baking', previous_etag=current_etag, claimUntil=clock() + CLAIM_SECONDS,
+                               heartbeatAfter=HEARTBEAT_AFTER)
                 except ClientError as error:
                     if error.response['Error']['Code'] not in PRECONDITION:
                         raise
