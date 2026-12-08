@@ -263,6 +263,60 @@ def bake_device_line(label):
         'denoise': scene.cycles.use_denoising}), flush=True)
 
 
+# Furniture faces flush with the ceiling (a ceiling panel's top at exactly the ceiling height) share the
+# plane with the space's one-sided ceiling: their bake rays hit the ceiling triangles at distance ~0 on some
+# texels and miss on others, so the top baked as the ceiling's long fan triangles, light and dark zig-zags
+# (BDCGhiICQueJKZLCps-aew '천장' item, seen from above when the viewer hides the ceilings). Those faces are
+# lifted CEILING_LIFT above the ceiling in this bake blend only (the web model is exported from the unwrap
+# blend), so their rays start clear of it.
+CEILING_TOL = float(os.environ.get('LM_CEILING_TOL', 0.02))    # 0.02 unit = 1.3 mm (structures x 0.015 / mm)
+CEILING_LIFT = float(os.environ.get('LM_CEILING_LIFT', 0.05))  # 3.3 mm
+
+
+def lift_ceiling_flush(obj):
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    sp = scene.objects.get('Space_Lightmap')
+    if sp is None or obj is sp or not len(sp.data.polygons):
+        return 0
+    sme, smw = sp.data, np.array(sp.matrix_world, np.float64)
+    sn = np.empty(len(sme.polygons) * 3, np.float32); sme.polygons.foreach_get('normal', sn)
+    sn = sn.reshape(-1, 3) @ np.linalg.inv(smw[:3, :3])                  # normals: inverse transpose
+    sn /= np.maximum(np.linalg.norm(sn, axis=1, keepdims=True), 1e-12)
+    down = np.flatnonzero(sn[:, 2] < -0.9)
+    if not len(down):
+        return 0
+    sco = np.empty(len(sme.vertices) * 3, np.float32); sme.vertices.foreach_get('co', sco)
+    sco = sco.reshape(-1, 3) @ smw[:3, :3].T + smw[:3, 3]
+    polys = [sme.polygons[i].vertices[:] for i in down]
+    tree = BVHTree.FromPolygons([Vector(v) for v in sco], polys)
+    levels = np.unique(np.round([sco[list(pv)][:, 2].mean() for pv in polys], 3))
+    fme, fmw = obj.data, np.array(obj.matrix_world, np.float64)
+    nf = len(fme.polygons)
+    fn = np.empty(nf * 3, np.float32); fme.polygons.foreach_get('normal', fn)
+    fn = fn.reshape(-1, 3) @ np.linalg.inv(fmw[:3, :3])
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    fc = np.empty(nf * 3, np.float32); fme.polygons.foreach_get('center', fc)
+    fc = fc.reshape(-1, 3) @ fmw[:3, :3].T + fmw[:3, 3]
+    up = np.flatnonzero(fn[:, 2] > 0.9)
+    if not len(up):
+        return 0
+    near = np.abs(fc[up, 2][:, None] - levels[None, :]).min(1) < CEILING_TOL
+    flush = [int(i) for i in up[near] if (h := tree.find_nearest(Vector(fc[i]), CEILING_TOL))[0] is not None]
+    if not flush:
+        return 0
+    ls = np.empty(nf, np.int64); fme.polygons.foreach_get('loop_start', ls)
+    lt = np.empty(nf, np.int64); fme.polygons.foreach_get('loop_total', lt)
+    lv = np.empty(len(fme.loops), np.int64); fme.loops.foreach_get('vertex_index', lv)
+    verts = np.unique(np.concatenate([lv[ls[i]:ls[i] + lt[i]] for i in flush]))
+    co = np.empty(len(fme.vertices) * 3, np.float32); fme.vertices.foreach_get('co', co); co = co.reshape(-1, 3)
+    co[verts] += (np.linalg.inv(fmw[:3, :3]) @ np.array([0.0, 0.0, CEILING_LIFT])).astype(np.float32)
+    fme.vertices.foreach_set('co', co.ravel()); fme.update()
+    return len(flush)
+
+
+if obj_name.startswith('Furniture'):
+    print('CEILING_FLUSH lifted faces', lift_ceiling_flush(obj), flush=True)
 phase_end('setup', _t_setup, materials=len(mats), tiles=tiles, faces=len(me.polygons))
 if os.environ.get('LM_ORIENT') == '1':
     # root fix: reverse inside-out regions (cheap two-sided probe), then bake one side only
