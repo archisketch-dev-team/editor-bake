@@ -189,11 +189,88 @@ def _enable_uvpm():
         raise RuntimeError('UVPackmaster engine is not registered (set UVPACKMASTER_ENGINE_PATH)')
 
 
+# ---- GLIM packer (engines/glim/pack: libglim_pack.so, the UV packer of the GLIM lightmapper without its Vulkan part) ----
+# LM_UV_PACKER=glim: islands packed by GLIM's bitmap packer (90-degree turns, exhaustive placement) instead of UVPackmaster.
+# Measured on 33 dev models (2026-12-08): fill 0.989 x UVPackmaster's (median, mean 0.961, 0.73-1.22), no overlap,
+# 0.04-20 s a model. Default uvpm; the library path is EB_GLIM_PACK_LIB (image: /opt/glim/lib/libglim_pack.so).
+UV_PACKER = os.environ.get('LM_UV_PACKER', 'uvpm')
+GLIM_PACK_LIB = os.environ.get('EB_GLIM_PACK_LIB', '/opt/glim/lib/libglim_pack.so')
+_glim = {}
+
+
+def _glim_lib():
+    if 'lib' not in _glim:
+        import ctypes
+        lib = ctypes.CDLL(GLIM_PACK_LIB)
+        u32, f32, b, vp = ctypes.c_uint32, ctypes.c_float, ctypes.c_bool, ctypes.c_void_p
+        lib.uvpacker_create.restype = vp
+        lib.uvpacker_create.argtypes = [u32, u32, u32, b, b, b, f32]
+        lib.uvpacker_set_options.argtypes = [vp, b, u32]
+        lib.uvpacker_add_mesh.argtypes = [vp, vp, u32, vp, u32, vp, u32, f32, u32]
+        lib.uvpacker_pack.restype = b
+        lib.uvpacker_pack.argtypes = [vp]
+        lib.uvpacker_get_mesh_uvs.restype = b
+        lib.uvpacker_get_mesh_uvs.argtypes = [vp, u32, vp, u32]
+        lib.uvpacker_destroy.argtypes = [vp]
+        _glim['lib'] = lib
+    return _glim['lib']
+
+
+def _pack_glim(obj, uv_name, tex_px):
+    """Pack the islands of layer uv_name into 0-1 with the GLIM packer (object mode in, object mode out).
+    The islands keep their (averaged) relative scale; each may turn by 90 degrees. Islands are the triangles joined by
+    a shared corner (same position and same UV), as GLIM splits them. The gap is GLIM's own (about 1-2 px at tex_px)."""
+    lib = _glim_lib()
+    me = obj.data
+    me.calc_loop_triangles()
+    nt, nl = len(me.loop_triangles), len(me.loops)
+    if not nt:
+        return
+    tri = np.empty(nt * 3, np.uint32); me.loop_triangles.foreach_get('loops', tri)
+    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
+    lv = np.empty(nl, np.int64); me.loops.foreach_get('vertex_index', lv)
+    pos = np.ascontiguousarray(co.reshape(-1, 3)[lv])
+    uv = np.empty(nl * 2, np.float32); me.uv_layers[uv_name].data.foreach_get('uv', uv)
+    uv = np.ascontiguousarray(uv.reshape(-1, 2))
+    side = max(64, int(tex_px))
+    h = lib.uvpacker_create(side, side, 25, True, True, True, 0.0)
+    try:
+        lib.uvpacker_set_options(h, True, 0)
+        lib.uvpacker_add_mesh(h, pos.ctypes.data, nl, uv.ctypes.data, nl, tri.ctypes.data, len(tri), 1.0, 0)
+        if not lib.uvpacker_pack(h):
+            raise RuntimeError('GLIM packer found no layout')
+        out = np.zeros_like(uv)
+        if not lib.uvpacker_get_mesh_uvs(h, 0, out.ctypes.data, nl):
+            raise RuntimeError('GLIM packer returned no UVs')
+    finally:
+        lib.uvpacker_destroy(h)
+    used = np.zeros(nl, bool); used[tri] = True
+    out[~used] = uv[~used]                     # corners of no triangle (loose edges) keep their UV
+    me.uv_layers[uv_name].data.foreach_set('uv', out.ravel())
+    me.update()
+
+
 def _pack_edit(obj, uv_name, tex_px, margin_px):
     """Average island scales and pack all islands of the active layer into 0-1 (edit mode, all selected)."""
     bpy.context.scene.tool_settings.use_uv_select_sync = False
     bpy.ops.uv.select_all(action='SELECT')
     bpy.ops.uv.average_islands_scale()
+    if UV_PACKER == 'glim':
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            _pack_glim(obj, uv_name, tex_px)
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            packed = 'glim'
+            if _fit_unit(obj, uv_name):
+                packed += ' (fitted)'
+            return packed
+        except Exception as ex:   # library missing / no layout: the packers below
+            print('AUTO_CHART glim pack failed, uvpm:', ex, flush=True)
+            if obj.mode != 'EDIT':
+                bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.uv.select_all(action='SELECT')
     packed = 'uvpm'
     try:
         _enable_uvpm()

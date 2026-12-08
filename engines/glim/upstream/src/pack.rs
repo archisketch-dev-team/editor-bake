@@ -20,6 +20,12 @@ pub struct Chart {
 
     pub chart_uv_min: Vec2,
 
+    // editor-bake: 90도 돌린 배치(rotate 옵션). rot_base_uvs = base_uvs 를 (x, y) -> (y, w - x) 로 돌린 것
+    rot_base_uvs: Vec<Vec2>,
+    rot_uvs: Vec<Vec2>,
+    rot_bitmap: Bitmap,
+    pub rotated: bool,
+
     pub placed_offset: (u32, u32),
     pub final_scale: f32,
     pub world_scale_multiplier: f32,
@@ -128,6 +134,22 @@ impl Chart {
         for i in 0..source_uv.len() {
             scaled_uv[i] = source_uv[i] * packing_scale;
         }
+        if !self.rot_base_uvs.is_empty() {
+            self.rot_uvs.resize(self.rot_base_uvs.len(), Vec2::ZERO);
+            for i in 0..self.rot_base_uvs.len() {
+                self.rot_uvs[i] = self.rot_base_uvs[i] * packing_scale;
+            }
+        }
+    }
+
+    /// editor-bake: 90도 돌린 기준 UV를 만든다 (min 0 기준)
+    fn make_rotated(&mut self) {
+        let mut w = 0.0_f32;
+        for uv in &self.base_uvs {
+            w = w.max(uv.x);
+        }
+        self.rot_base_uvs = self.base_uvs.iter().map(|uv| Vec2::new(uv.y, w - uv.x)).collect();
+        self.rot_uvs = self.rot_base_uvs.clone();
     }
 }
 
@@ -249,6 +271,10 @@ pub struct UVPacker {
     world_scale_exponent: f32,
     pub target: Option<Bitmap>,
     iterations: u32,
+    /// editor-bake: 섬을 90도 돌려도 놓아 본다(UVPackmaster rotation_step 90 처럼)
+    rotate: bool,
+    /// editor-bake: 섬 둘레 여백(픽셀). 0 = GLIM 원래 동작(약 1픽셀)
+    margin: u32,
 }
 
 impl UVPacker {
@@ -274,7 +300,15 @@ impl UVPacker {
             hole_filling,
             split_charts,
             world_scale_exponent,
+            rotate: false,
+            margin: 0,
         }
+    }
+
+    /// editor-bake: 회전·여백 옵션
+    pub fn set_options(&mut self, rotate: bool, margin: u32) {
+        self.rotate = rotate;
+        self.margin = margin;
     }
 
     fn build_chart(
@@ -300,12 +334,17 @@ impl UVPacker {
             world_scale_multiplier: 1.0,
             user_scale_multiplier: 1.0,
             chart_uv_min: Vec2::ZERO,
+            rot_base_uvs: Vec::new(),
+            rot_uvs: Vec::new(),
+            rot_bitmap: Bitmap::empty(),
+            rotated: false,
         };
 
         chart.offset_uvs();
 
         chart.user_scale_multiplier = user_scale_multiplier;
         chart.base_uvs = chart.uvs.clone();
+        chart.make_rotated();
 
         let density = chart.calculate_area_multiplier(positions);
 
@@ -445,7 +484,7 @@ impl UVPacker {
         let mut scale_guess = maximum_scale * 0.75;
 
         let mut best_scale = 0.0_f32;
-        let mut best_placements: Option<Vec<(u32, u32)>> = None;
+        let mut best_placements: Option<(Vec<(u32, u32)>, Vec<bool>)> = None;
 
         let iterations = self.iterations;
         for iteration in 0..iterations {
@@ -456,7 +495,8 @@ impl UVPacker {
             if let Some(placements) = self.try_pack_at_scale(scale_guess) {
                 if scale_guess > best_scale {
                     best_scale = scale_guess;
-                    best_placements = Some(placements);
+                    let rot: Vec<bool> = self.charts.iter().map(|c| c.rotated).collect();
+                    best_placements = Some((placements, rot));
                 }
                 low = scale_guess;
                 scale_guess = (scale_guess + high) * 0.5;
@@ -470,25 +510,29 @@ impl UVPacker {
             }
         }
 
-        let Some(placements) = best_placements else {
+        let Some((placements, rotations)) = best_placements else {
             return false;
         };
 
         let inv_w = 1.0 / self.width as f32;
         let inv_h = 1.0 / self.height as f32;
 
-        for (chart, &(ox, oy)) in self.charts.iter_mut().zip(placements.iter()) {
+        let margin = self.margin as f32;
+        for ((chart, &(ox, oy)), &rot) in self.charts.iter_mut().zip(placements.iter()).zip(rotations.iter()) {
             chart.placed_offset = (ox, oy);
+            chart.rotated = rot;
 
             chart.scale_uvs_from_base(best_scale);
             let bm = Bitmap::rasterize(chart);
             chart.bitmap = bm;
 
-            // final_scale already includes user and world scale multipliers
+            // final_scale already includes user and world scale multipliers.
+            // editor-bake: 여백이 있으면 래스터가 margin 픽셀 안쪽에서 시작한다(rasterize_uvs uv_offset)
             let s = chart.final_scale;
-            for (uv, &base) in chart.uvs.iter_mut().zip(chart.base_uvs.iter()) {
-                uv.x = (base.x * s + ox as f32) * inv_w;
-                uv.y = (base.y * s + oy as f32) * inv_h;
+            let src = if rot { &chart.rot_base_uvs } else { &chart.base_uvs };
+            for (uv, &base) in chart.uvs.iter_mut().zip(src.iter()) {
+                uv.x = (base.x * s + ox as f32 + margin) * inv_w;
+                uv.y = (base.y * s + oy as f32 + margin) * inv_h;
             }
         }
 
@@ -575,10 +619,15 @@ impl UVPacker {
 
     fn try_pack_at_scale(&mut self, scale: f32) -> Option<Vec<(u32, u32)>> {
         let brute_force = self.brute_force;
+        let rotate = self.rotate;
+        let margin = self.margin;
 
         self.charts.par_iter_mut().for_each(|chart| {
             chart.scale_uvs_from_base(scale);
-            chart.bitmap = Bitmap::rasterize(chart);
+            chart.bitmap = Bitmap::rasterize_uvs(&chart.uvs, &chart.indices, margin);
+            if rotate {
+                chart.rot_bitmap = Bitmap::rasterize_uvs(&chart.rot_uvs, &chart.indices, margin);
+            }
         });
 
         let mut target = Bitmap::new(self.width, self.height);
@@ -587,25 +636,40 @@ impl UVPacker {
         let mut cursor = (0_u32, 0_u32);
         let mut hole_filling = false;
 
-        for chart in &self.charts {
+        for chart in self.charts.iter_mut() {
             let (cw, ch) = (chart.bitmap.width, chart.bitmap.height);
 
             if cw == 0 || ch == 0 {
                 placements.push((0, 0));
+                chart.rotated = false;
                 continue;
             }
-            if cw > self.width || ch > self.height {
+            let fits = cw <= self.width && ch <= self.height;
+            let rot_fits = rotate && chart.rot_bitmap.width <= self.width && chart.rot_bitmap.height <= self.height;
+            if !fits && !rot_fits {
                 return None;
             }
 
             let start = if brute_force { (0, 0) } else { cursor };
 
-            let placed = find_placement(&target, &chart.bitmap, start.0, start.1).or_else(|| {
+            // 첫 줄부터 훑어 먼저 들어가는 자리(위가 먼저, 같은 줄이면 왼쪽). 돌린 것도 같이 보고 더 앞자리를 고른다
+            let try_both = |target: &Bitmap, sx: u32, sy: u32| -> Option<(u32, u32, bool)> {
+                let a = if fits { find_placement(target, &chart.bitmap, sx, sy) } else { None };
+                let b = if rot_fits { find_placement(target, &chart.rot_bitmap, sx, sy) } else { None };
+                match (a, b) {
+                    (Some(p), Some(q)) => Some(if (q.1, q.0) < (p.1, p.0) { (q.0, q.1, true) } else { (p.0, p.1, false) }),
+                    (Some(p), None) => Some((p.0, p.1, false)),
+                    (None, Some(q)) => Some((q.0, q.1, true)),
+                    (None, None) => None,
+                }
+            };
+
+            let placed = try_both(&target, start.0, start.1).or_else(|| {
                 if !brute_force && !hole_filling {
                     if self.hole_filling {
                         hole_filling = true;
                         cursor = (0, 0);
-                        find_placement(&target, &chart.bitmap, 0, 0)
+                        try_both(&target, 0, 0)
                     } else {
                         None
                     }
@@ -614,13 +678,15 @@ impl UVPacker {
                 }
             });
 
-            let (ox, oy) = placed?;
+            let (ox, oy, rot) = placed?;
+            chart.rotated = rot;
+            let bm = if rot { &chart.rot_bitmap } else { &chart.bitmap };
 
-            target.paint(&chart.bitmap, ox, oy);
+            target.paint(bm, ox, oy);
             placements.push((ox, oy));
 
             if !brute_force {
-                cursor = (ox + cw, oy);
+                cursor = (ox + bm.width, oy);
                 if cursor.0 >= self.width {
                     cursor = (0, oy + 1);
                 }
@@ -775,25 +841,31 @@ impl Bitmap {
     }
 
     fn rasterize(chart: &Chart) -> Self {
+        Self::rasterize_uvs(&chart.uvs, &chart.indices, 0)
+    }
+
+    /// editor-bake: 여백 margin 픽셀을 둔 래스터 (margin 0 = 원래 rasterize 와 같다)
+    fn rasterize_uvs(uvs: &[Vec2], indices: &[u32], margin: u32) -> Self {
         let mut max_x = 0.0_f32;
         let mut max_y = 0.0_f32;
-        for uv in &chart.uvs {
+        for uv in uvs {
             max_x = max_x.max(uv.x);
             max_y = max_y.max(uv.y);
         }
+        let m = margin as f32;
 
-        let width = ((max_x + 1.5).floor() as i32 + 1) as u32;
-        let height = ((max_y + 1.5).floor() as i32 + 1) as u32;
+        let width = ((max_x + 1.5 + 2.0 * m).floor() as i32 + 1) as u32;
+        let height = ((max_y + 1.5 + 2.0 * m).floor() as i32 + 1) as u32;
 
-        let uv_offset = Vec2::new(1.0, 1.0);
+        let uv_offset = Vec2::new(1.0 + m, 1.0 + m);
 
         let mut bm = Self::new(width, height);
 
-        for chunk in chart.indices.chunks_exact(3) {
-            let a = chart.uvs[chunk[0] as usize] + uv_offset;
-            let b = chart.uvs[chunk[1] as usize] + uv_offset;
-            let c = chart.uvs[chunk[2] as usize] + uv_offset;
-            rasterize_triangle_bilinear(a, b, c, &mut bm);
+        for chunk in indices.chunks_exact(3) {
+            let a = uvs[chunk[0] as usize] + uv_offset;
+            let b = uvs[chunk[1] as usize] + uv_offset;
+            let c = uvs[chunk[2] as usize] + uv_offset;
+            rasterize_triangle_bilinear(a, b, c, &mut bm, m);
         }
 
         bm
@@ -877,16 +949,16 @@ impl Bitmap {
 }
 
 #[inline(always)]
-fn rasterize_triangle_bilinear(a: Vec2, b: Vec2, c: Vec2, bm: &mut Bitmap) {
+fn rasterize_triangle_bilinear(a: Vec2, b: Vec2, c: Vec2, bm: &mut Bitmap, pad: f32) {
     let min_x = a.x.min(b.x).min(c.x);
     let max_x = a.x.max(b.x).max(c.x);
     let min_y = a.y.min(b.y).min(c.y);
     let max_y = a.y.max(b.y).max(c.y);
 
-    let tri_min_x = ((min_x - 0.5).floor() as i32).max(0) as u32;
-    let tri_max_x = ((max_x + 0.5).ceil() as i32).min(bm.width as i32).max(0) as u32;
-    let tri_min_y = ((min_y - 0.5).floor() as i32).max(0) as u32;
-    let tri_max_y = ((max_y + 0.5).ceil() as i32).min(bm.height as i32).max(0) as u32;
+    let tri_min_x = ((min_x - 0.5 - pad).floor() as i32).max(0) as u32;
+    let tri_max_x = ((max_x + 0.5 + pad).ceil() as i32).min(bm.width as i32).max(0) as u32;
+    let tri_min_y = ((min_y - 0.5 - pad).floor() as i32).max(0) as u32;
+    let tri_max_y = ((max_y + 0.5 + pad).ceil() as i32).min(bm.height as i32).max(0) as u32;
 
     let extent = (max_x - min_x).max(max_y - min_y).max(1.0);
     let eps = 1e-5 * extent;
@@ -918,12 +990,12 @@ fn rasterize_triangle_bilinear(a: Vec2, b: Vec2, c: Vec2, bm: &mut Bitmap) {
     for py in tri_min_y..tri_max_y {
         for px in tri_min_x..tri_max_x {
             let rect_min = Vec2 {
-                x: px as f32 - 0.5,
-                y: py as f32 - 0.5,
+                x: px as f32 - 0.5 - pad,
+                y: py as f32 - 0.5 - pad,
             };
             let rect_max = Vec2 {
-                x: px as f32 + 1.5,
-                y: py as f32 + 1.5,
+                x: px as f32 + 1.5 + pad,
+                y: py as f32 + 1.5 + pad,
             };
             let rect_corners = [
                 rect_min,
@@ -1062,6 +1134,16 @@ pub unsafe extern "C" fn uvpacker_add_mesh_ex(
         mesh_id as usize,
         split,
     );
+}
+
+/// editor-bake: 90도 회전 허용, 섬 둘레 여백(픽셀). 섬을 넣기 전후 언제든, pack 전에 부른다
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uvpacker_set_options(handle: *mut UVPacker, rotate: bool, margin_px: u32) {
+    if handle.is_null() {
+        return;
+    }
+    let packer = unsafe { &mut *handle };
+    packer.set_options(rotate, margin_px);
 }
 
 #[unsafe(no_mangle)]
