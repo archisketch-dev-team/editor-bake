@@ -204,7 +204,9 @@ t1=$(date +%s)
     failed_step=$(head -n1 "$RUN/logs/last_failed" 2>/dev/null | cut -c1-80 || true)
     step_error=
     if [ -n "$failed_step" ]; then
-      step_error=$(grep -E 'Error|error' "$RUN/logs/${failed_step%% *}.log" 2>/dev/null | tail -1 | cut -c1-140 || true)
+      # add-on handler errors at file load are not fatal (UVPackmaster's load_post without its prefs): never the reason
+      step_error=$(grep -E 'Error|error' "$RUN/logs/${failed_step%% *}.log" 2>/dev/null \
+        | grep -vE 'bpy\.app\.handlers|uvpackmaster|register_utils|app_iface' | tail -1 | cut -c1-140 || true)
     fi
     echo "pipeline failed at ${failed_step:-unknown step}${step_error:+: $step_error}" >&2
     exit 1

@@ -16,7 +16,8 @@ out_json = args[3] if len(args) > 3 else None
 TILE_OF = {e['name']: int(e['tile']) for e in json.load(open(manifest))['furniture_high']['meshes']}
 UNIT = 0.1          # furn_web.py: scene units (10 cm) -> metres
 Q = 1e4             # 0.1 mm position grid
-TOL = 1e-4 + float(os.environ.get('ATLAS_INSET_PX', '0')) / 4096.0   # UV tolerance (0.4 texel of a 4096 tile) + the web UV inset (lm_uv_inset.py)
+# UV tolerance (0.4 texel of a 4096 tile) + the web UV inset (lm_uv_inset.py), in texels of the baked sheet (ATLAS_TILE_PX: 2048 for a GLIM 2048 bake)
+TOL = 1e-4 + float(os.environ.get('ATLAS_INSET_PX', '0')) / float(os.environ.get('ATLAS_TILE_PX') or 4096)
 
 CT = {5126: np.float32, 5125: np.uint32, 5123: np.uint16, 5121: np.uint8}
 NC = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
@@ -214,4 +215,7 @@ print('ATLAS_CHECK', json.dumps(res), flush=True)
 if out_json:
     json.dump(res, open(out_json, 'w'), indent=1)
 if not res['ok']:
+    # the last 'Error' line of the step log becomes the status detail in the editor (tools/bake_project.sh)
+    print(f"ATLAS_CHECK Error: web GLB lightmap UV differs from the bake: {res['uv_mismatch_gt_tol']} triangles beyond "
+          f"{TOL:.5f} (allowed {res['uv_mismatch_allowed']}), matched {res['matched_share_of_blend']:.3f}", flush=True)
     sys.exit(3)
