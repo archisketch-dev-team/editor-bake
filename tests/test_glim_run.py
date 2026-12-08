@@ -45,13 +45,26 @@ def test_collect_moves_sheets_to_production_names(tmp_path):
     assert link.read_bytes() == b'old'
 
 
-def test_collect_reports_missing_group(tmp_path):
+def test_collect_moves_nothing_when_a_group_is_missing(tmp_path):
     d = scene(tmp_path, ['F1001', 'S1001'])
+    out, raw = tmp_path / 'out', tmp_path / 'raw'
+    out.mkdir()
+    raw.mkdir()
+    (out / 'Lightmap-0_Diffuse.exr').write_bytes(b'F')
+    (raw / 'Furniture_High_combined.1001.exr').write_bytes(b'old')
+    moved, missing = glim_run.collect(glim_run.group_table(str(d)), str(out), str(raw))
+    assert missing == ['S1001'] and moved == []
+    assert (raw / 'Furniture_High_combined.1001.exr').read_bytes() == b'old'         # 이전 결과 그대로
+    assert (out / 'Lightmap-0_Diffuse.exr').exists()
+
+
+def test_collect_treats_an_empty_file_as_missing(tmp_path):
+    d = scene(tmp_path, ['F1001'])
     out = tmp_path / 'out'
     out.mkdir()
-    (out / 'Lightmap-0_Diffuse.exr').write_bytes(b'F')
+    (out / 'Lightmap-0_Diffuse.exr').write_bytes(b'')
     moved, missing = glim_run.collect(glim_run.group_table(str(d)), str(out), str(tmp_path / 'raw'))
-    assert missing == ['S1001'] and len(moved) == 1
+    assert missing == ['F1001'] and moved == []
 
 
 def fake_bake(tmp_path, body):

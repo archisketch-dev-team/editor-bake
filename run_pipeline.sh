@@ -259,13 +259,21 @@ if [ "${EB_BAKE_ENGINE:-cycles}" = glim ]; then
   fi
 fi
 export EB_BAKE_ENGINE_USED=cycles
+GLIM_KEY_WG=() GLIM_KEY_DN=()      # extra key material of the web / denoise stages: only GLIM adds any, so the Cycles keys stay as they were
 # baked sheet size per object (UV inset of the web models follows it); Cycles bakes at EB_TILE_PX
 INSET_SPACE_PX="$EB_TILE_PX" INSET_FURN_PX="$EB_TILE_PX"
 GLIM_SPACE_PX="${EB_GLIM_SPACE_PX:-${EB_GLIM_PX:-$EB_TILE_PX}}" GLIM_FURN_PX="${EB_GLIM_FURN_PX:-${EB_GLIM_PX:-$EB_TILE_PX}}"
 if [ "$USE_GLIM" = 1 ]; then
   EB_BAKE_ENGINE_USED=glim
-  require_file "${EB_GLIM_BIN:-}" "glim-bake (EB_GLIM_BIN)"
-  if want bake_space || want bake_furniture; then step glim_probe glim_probe_run; fi
+  GLIM_KEY_WG=("glim $INSET_SPACE_PX $INSET_FURN_PX") GLIM_KEY_DN=("glim ${EB_GLIM_DENOISE:-1}")
+  # the numbers go into JSON for glim_export.py: refuse bad values before any result is erased
+  [[ "${EB_GLIM_SAMPLES:-32}" =~ ^[1-9][0-9]*$ ]] || die "EB_GLIM_SAMPLES must be a positive integer, got '${EB_GLIM_SAMPLES}'"
+  [[ "${EB_GLIM_CLAMP:-25}" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "EB_GLIM_CLAMP must be a number (0 = no clamp), got '${EB_GLIM_CLAMP}'"
+  [[ "$GLIM_SPACE_PX $GLIM_FURN_PX" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]] || die "EB_GLIM_SPACE_PX / EB_GLIM_FURN_PX must be positive integers"
+  if want bake_space || want bake_furniture; then
+    require_file "${EB_GLIM_BIN:-}" "glim-bake (EB_GLIM_BIN)"
+    step glim_probe glim_probe_run
+  fi
   INSET_SPACE_PX="$GLIM_SPACE_PX" INSET_FURN_PX="$GLIM_FURN_PX"
   # GLIM already denoises (OIDN RTLightmap) and fixes seams, so the island smoothing of the Cycles noise is off unless asked
   export EB_ISLAND_SMOOTH="${EB_GLIM_ISLAND_SMOOTH:-0}"
@@ -306,7 +314,7 @@ web_prepare() {
   fi
   done_stage web_prepare "$K_WG"
 }
-K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py color_eval.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}" "$INSET_SPACE_PX $INSET_FURN_PX")
+K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py color_eval.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}" "${GLIM_KEY_WG[@]}")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
   if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
@@ -441,7 +449,7 @@ K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py pag
   "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
-  GLIM_KEY="glim $(code glim_export.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" | cut -c1-12) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0}"
+  GLIM_KEY="glim $(code glim_export.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0}"
   K_BS=$(key "$K_BS" "$GLIM_KEY")
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
@@ -501,6 +509,7 @@ if [ "$USE_GLIM" = 1 ]; then
       --config "{\"direct_light_samples\":$GLIM_SAMPLES,\"indirect_samples\":$GLIM_SAMPLES,\"direct_emission_samples\":$GLIM_SAMPLES,\"indirect_clamp\":${EB_GLIM_CLAMP:-25}}" \
       --group-opts "{\"denoise\":$GLIM_DENOISE,\"fix_seams\":true}"
     step glim_bake glim_bake_run
+    echo "$GLIM_DENOISE" > "$R/glim/denoised"             # what this bake really did: a later `--from denoise` run trusts this, not today's setting
     done_stage bake_space "$K_BS"
     done_stage bake_furniture "$K_BF"
   fi
@@ -554,6 +563,7 @@ if want post && fresh post "$K_PO" "$POST/Space_Lightmap_combined.1001.exr"; the
   rm -f "$POST"/*.exr "$POST"/*_post_stats*.json
   # A/B switches of the fill (pipeline/combined_post.py): EB_LM_ZERO, EB_FURN_LM_ZERO, EB_LM_FILL_SRC, EB_LM_EDGE_LEAK
   export LM_ZERO="${EB_LM_ZERO:-fill}" LM_FILL_SRC="${EB_LM_FILL_SRC:-raw}" LM_EDGE_LEAK="${EB_LM_EDGE_LEAK:-0}"
+  if [ "$USE_GLIM" = 1 ]; then export LM_ALPHA_COVERAGE=1; fi      # GLIM sheets always carry the coverage in alpha, even a fully covered one
   CMDS=()
   for t in $(ls "$RAW" | sed -nE 's/^Furniture_High_combined\.(10[0-2][0-9])\.exr$/\1/p'); do
     CMDS+=("LM_ZERO='${EB_FURN_LM_ZERO:-${EB_LM_ZERO:-fill}}' LM_POST_TILES=$t '$EB_BLENDER' -b --factory-startup --python-exit-code 1 --python '$EB_PIPE/combined_post.py' -- '$RAW' '$POST' Furniture_High_combined 3")
@@ -565,12 +575,12 @@ fi
 K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py island_rim.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
   "${EB_DENOISE_FILTER:-rt}" "${COMP_DEVICE:-CPU}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
   "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}" \
-  "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}" "$USE_GLIM ${EB_GLIM_DENOISE:-1}")
+  "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}" "${GLIM_KEY_DN[@]}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
   rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
   ls "$DN"/*.exr > "$DN/list.txt"
-  if [ "$USE_GLIM" = 1 ] && [ "${EB_GLIM_DENOISE:-1}" = 1 ]; then        # GLIM denoised each sheet itself (OIDN RTLightmap)
+  if [ "$USE_GLIM" = 1 ] && [ "$(cat "$R/glim/denoised" 2>/dev/null)" = true ]; then        # GLIM denoised each sheet itself (OIDN RTLightmap)
     echo "$(date -Is) denoise: done by GLIM, sheets copied as they are" | tee -a "$EB_LOG_DIR/pipeline.log"
   elif [ "${EB_DENOISE_FILTER:-rt}" = comp ]; then        # compositor graph of assets/comp_denoise.blend (Denoise + masked blur)
     mapfile -t EXRS < "$DN/list.txt"
