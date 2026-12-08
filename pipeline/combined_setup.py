@@ -349,6 +349,13 @@ if os.environ.get('LM_ORIENT') == '1':
     me = obj.data
     me.uv_layers.active = me.uv_layers[UV]
 
+if os.environ.get('LM_ORIENT') != '1' and os.environ.get('LM_BOTH_SIDES') == '1':
+    # EB_GLIM_ORIENT=off (GLIM): no orient probe. Every face is marked like an open sheet (lm_sheet), so glim_export bakes a
+    # back copy of all faces (tile + 30) and post keeps the brighter side per texel. The winding stays as modelled.
+    att = me.attributes.get('lm_sheet') or me.attributes.new('lm_sheet', 'BOOLEAN', 'FACE')
+    att.data.foreach_set('value', np.ones(len(me.polygons), bool))
+    print('BOTH_SIDES faces', len(me.polygons), flush=True)
+
 _t = phase_begin('save_setup_blend')
 if os.environ.get('LM_NO_SAVE') != '1':      # page workers re-bake an already saved setup blend
     bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)

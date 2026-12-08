@@ -482,6 +482,9 @@ K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py pag
 if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
   GLIM_KEY="glim $(code glim_export.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1}"
+  # EB_GLIM_ORIENT=off: no Cycles orient probe; every face bakes on both sides and post keeps the brighter (docs/glim-engine.md)
+  GLIM_ORIENT_ENV=(LM_ORIENT=1 LM_PROBE_PX=512)
+  if [ "${EB_GLIM_ORIENT:-on}" = off ]; then GLIM_ORIENT_ENV=(LM_BOTH_SIDES=1); GLIM_KEY="$GLIM_KEY orient=off"; fi
   K_BS=$(key "$K_BS" "$GLIM_KEY")
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
@@ -528,7 +531,7 @@ if [ "$USE_GLIM" = 1 ]; then
     ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
     # Cycles setup only (LM_SKIP_COMBINED): orient inside-out faces, mark open sheets (lm_sheet), bake the opacity sheet
     step glim_setup bake_obj furniture_setup "$P/furniture_prebake_in.blend" "$P/furniture_prebake_combined.blend" Furniture_High \
-      "$EB_FURN_SAMPLES" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE"
+      "$EB_FURN_SAMPLES" LM_SKIP_COMBINED=1 "${GLIM_ORIENT_ENV[@]}" LM_ALPHA_SHEET="$ALPHA_MODE"
     if [ "${EB_ISLAND_SMOOTH:-0}" = space ] || [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then     # island_smooth reads this blend
       ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
       step glim_setup_space bake_obj space_setup "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap \
