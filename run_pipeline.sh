@@ -278,6 +278,9 @@ if [ "$USE_GLIM" = 1 ]; then
   # GLIM already denoises (OIDN RTLightmap) and fixes seams, so the island smoothing of the Cycles noise is off unless asked
   export EB_ISLAND_SMOOTH="${EB_GLIM_ISLAND_SMOOTH:-0}"
 fi
+# the web UV inset is in texels of the baked furniture sheet: qa/glb_atlas_check.py and the instanced furniture (furn_inst.py)
+# must use the same sheet size, or a 2048 GLIM sheet's inset (4 px = 0.002 UV) reads as an atlas mismatch (dev 2026-12-08)
+export ATLAS_TILE_PX="$INSET_FURN_PX"
 
 # ---------------------------------------------------------------- web GLB while the GPU bakes
 # furn_web.py needs only the repacked unwrap blend (geometry, atlas UV, PBR materials) and the
@@ -303,7 +306,7 @@ web_prepare() {
     step space_glb_udim python3 "$EB_PIPE/space_glb_udim.py" "$WEB" "$SPACE_UV_CACHE"
   fi
   mkdir -p "$WEB/lmc"; find "$WEB/lmc" -type f -delete    # sheets of an earlier bake never mix in
-  step web_glb env FURN_MODE=high WEB_PACKED_SPACE="$packed_space" "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
+  step web_glb env FURN_MODE=high WEB_PACKED_SPACE="$packed_space" EB_TILE_PX="$INSET_FURN_PX" "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
   if [ "${EB_LM_UV_INSET_PX:-0}" != 0 ]; then
     step space_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/space.glb" "$EB_LM_UV_INSET_PX" "$INSET_SPACE_PX"
     step furn_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/furniture_high.glb" "$EB_LM_UV_INSET_PX" "$INSET_FURN_PX"
