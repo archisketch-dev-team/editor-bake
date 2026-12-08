@@ -196,8 +196,17 @@ if want space_unwrap && fresh space_unwrap "$K_SU" "$SW/space_unwrap.blend"; the
   require_file "$SW/space_unwrap.blend" "space unwrap"
   done_stage space_unwrap "$K_SU"
 fi
+# EB_BLENDER_CHAIN=1 (default): the Blender scripts of the space / furniture prebake that only hand a blend to the next
+# script run in ONE Blender (pipeline/blender_chain.py), so the in-between blends (space_bake_working, space_prebake_white,
+# furniture_prebake, furniture_prebake_white) are neither written nor loaded again. 0 = one Blender per script (old path,
+# old cache keys). eb-uv25 (4.1 M furniture triangles, ext4, 2026-12-08): space prebake 21.8 -> 8.8 s, furniture 46.2 -> 21.8 s,
+# same blend content (meshes, UVs, attributes, materials, scene settings).
+CHAIN="${EB_BLENDER_CHAIN:-1}"
+CHAIN_KEY=()
+if [ "$CHAIN" = 1 ]; then CHAIN_KEY=("chain $(sha1sum "$EB_PIPE/blender_chain.py" | cut -c1-16)"); fi   # not code(): no qa/ copy, its sha1sum fails under set -e
+chain() { "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/blender_chain.py" -- "$@"; }
 K_SP=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code space_lm.py white_materials.py space_repack.py)" "$EB_SPACE_WHITE_GROUP" \
-  "${EB_SPACE_PACK:-grid}" "${EB_SPACE_TEXEL_SCALE:-2.2}" "${EB_SPACE_WHITE_NO_AO:-0}")
+  "${EB_SPACE_PACK:-grid}" "${EB_SPACE_TEXEL_SCALE:-2.2}" "${EB_SPACE_WHITE_NO_AO:-0}" "${CHAIN_KEY[@]}")
 export WHITE_NO_AO="${EB_SPACE_WHITE_NO_AO:-0}"         # 1: space BAKE_WHITE without the AO node (plain white), A/B test
 # EB_SPACE_PACK=udim: space islands x EB_SPACE_TEXEL_SCALE over several 4096 tiles (pipeline/space_repack.py);
 # the layout is saved once in space_uv_pack.npz and reused by the furniture prebake and space.glb
@@ -205,11 +214,17 @@ export SPACE_PACK="${EB_SPACE_PACK:-grid}" SPACE_TEXEL_SCALE="${EB_SPACE_TEXEL_S
 export ATLAS_INSET_PX="${EB_LM_UV_INSET_PX:-0}"           # qa/glb_atlas_check.py allows the web UV inset
 if want space_prebake && fresh space_prebake "$K_SP" "$P/space_prebake_4k_white.blend"; then
   rm -f "$SPACE_UV_CACHE"
+  if [ "$CHAIN" = 1 ]; then
+    step space_prebake chain LM_PREBAKE_ONLY=1 "$EB_PIPE/space_lm.py" bake - "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT" :: \
+      "$EB_PIPE/white_materials.py" "$SW/space_bake_working.blend" "$P/space_prebake_white.blend" ${EB_SPACE_WHITE_GROUP:+"$EB_SPACE_WHITE_GROUP"} :: \
+      "$EB_PIPE/space_repack.py" "$P/space_prebake_white.blend" "$P/space_prebake_4k_white.blend"
+  else
   step space_prebake env LM_PREBAKE_ONLY=1 "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/space_lm.py" -- \
     bake - "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT"
   step space_white blender --python "$EB_PIPE/white_materials.py" -- "$SW/space_bake_working.blend" "$P/space_prebake_white.blend" \
     ${EB_SPACE_WHITE_GROUP:+"$EB_SPACE_WHITE_GROUP"}
   step space_repack blender --python "$EB_PIPE/space_repack.py" -- "$P/space_prebake_white.blend" "$P/space_prebake_4k_white.blend"
+  fi
   require_file "$P/space_prebake_4k_white.blend" "space prebake"
   done_stage space_prebake "$K_SP"
 fi
@@ -357,14 +372,22 @@ if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifes
   fi
 fi
 
-K_FP=$(key "$K_RP" "$K_SP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)")
+K_FP=$(key "$K_RP" "$K_SP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)" "${CHAIN_KEY[@]}")
 if want furn_prebake && fresh furn_prebake "$K_FP" "$P/furniture_prebake_nf.blend"; then
+  if [ "$CHAIN" = 1 ]; then
+    step furn_prebake chain FURN_MODE=high LM_TILE=4096 LM_SAVE_PREBAKE="$P/furniture_prebake.blend" LM_PREBAKE_ONLY=1 \
+      "$EB_PIPE/furn_lm.py" bake "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY" :: \
+      "$EB_PIPE/white_materials.py" "$P/furniture_prebake.blend" "$P/furniture_prebake_white.blend" :: \
+      LM_SMART_NORMALS=0 "$EB_PIPE/normals_fix.py" "$P/furniture_prebake_white.blend" "$P/furniture_prebake_nf.blend" x :: \
+      "$EB_PIPE/space_repack.py" "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_nf.blend"
+  else
   step furn_prebake env FURN_MODE=high LM_TILE=4096 LM_SAVE_PREBAKE="$P/furniture_prebake.blend" LM_PREBAKE_ONLY=1 \
     "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_lm.py" -- bake "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY"
   step furn_white blender --python "$EB_PIPE/white_materials.py" -- "$P/furniture_prebake.blend" "$P/furniture_prebake_white.blend"
   step furn_normals env LM_SMART_NORMALS=0 "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/normals_fix.py" -- \
     "$P/furniture_prebake_white.blend" "$P/furniture_prebake_nf.blend" x
   step furn_space_repack blender --python "$EB_PIPE/space_repack.py" -- "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_nf.blend"
+  fi
   rm -f "$P"/*.blend1
   done_stage furn_prebake "$K_FP"
 fi

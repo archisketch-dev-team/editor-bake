@@ -79,6 +79,22 @@ cp config/example.env config/local.env     # 경로를 이 PC / 서버에 맞게
 - 예전 `UV2_CACHE`(.npy)는 메시 이름이 키라 다른 모델이 같은 이름·loop 수면 잘못 재사용될 수 있었다. 모델 캐시를 쓰는 실행에서는 더 이상 읽지 않는다. `LM_MODEL_CACHE=0`일 때만 `LM_UV2_CACHE`를 설정하면 쓰고, 키는 형상 + UV1 해시다. `qa/key_test.py`가 확인한다.
 - `lm_repack.py`는 `LM_REPACK_REUNWRAP`가 켜져 있으면 실패하고, 결과 Atlas가 `UV2_Model`의 scale/offset인지 확인한다.
 
+### prebake 스크립트를 Blender 하나로 (`EB_BLENDER_CHAIN`, 기본 1)
+
+공간 prebake(`space_lm.py bake` → `white_materials.py` → `space_repack.py`)와 가구 prebake(`furn_lm.py bake` → `white_materials.py` →
+`normals_fix.py` → `space_repack.py`)는 앞 스크립트가 저장한 `.blend`를 다음 스크립트가 바로 다시 여는 구조라,
+`pipeline/blender_chain.py`가 같은 Blender 안에서 차례로 돌리며 그 넘겨주기 저장·읽기만 건너뛴다. 스크립트 자체는 그대로다.
+
+- 쓰지 않는 중간 파일: `space/space_bake_working.blend`, `prebake/space_prebake_white.blend`, `prebake/furniture_prebake.blend`,
+  `prebake/furniture_prebake_white.blend`(예전 실행이 남긴 것은 지운다). 단계 결과(`space_prebake_4k_white.blend`, `furniture_prebake_nf.blend`)는 그대로 쓴다.
+- 단계 캐시: 켜면 두 단계 키에 실행기 해시가 더해진다(0이면 예전 키 그대로). 스크립트 하나가 실패하면 단계 전체가 실패(종료 코드 1)하고 키를 남기지 않아 다음 실행에서 단계를 다시 돈다.
+- `logs/<단계>.log`에 스크립트별 시간(`BLENDER_CHAIN_STEP`)이 남는다. `steps.tsv`에는 단계 한 줄만 남는다.
+- 되돌리기: `EB_BLENDER_CHAIN=0`(스크립트마다 Blender 하나, 중간 파일 저장).
+- 측정(2026-12-08, eb-uv25 가구 410만 삼각형 입력 사본, ext4, Blender 5.3.0, RTX 5080 PC): 공간 prebake 21.8초 → 8.8초, 가구 prebake 46.2초 → 21.8초(예전 3회 / 체인 4~5회 평균).
+  최대 RSS 공간 4.3~4.6GB → 4.2~4.5GB, 가구 5.6~5.7GB → 5.7~5.9GB. GPU는 쓰지 않는다(VRAM 변화 0.2GB 이하).
+  축소 입력(eb-uv25에서 가구 부품 40개·136만 면만 남긴 측정용 파생본, 원래 소형 장면 실행 폴더는 남아 있지 않음): 공간 12.8초 → 4.9초, 가구 24.0초 → 10.9초(각 3회 평균).
+  결과 비교: 두 결과 파일의 메시(정점·면·corner normal·모든 속성과 UV), 재질·노드 그룹·월드 노드, 이미지, 오브젝트, 장면·Cycles·bake 설정, 장면 사용자 속성이 모두 같고 `space_uv_pack.npz`는 바이트까지 같다.
+
 ### 흰 재질 기준
 
 - 공간: `assets/bake_white_space.blend`의 `BAKE_WHITE` (AO Distance 7 바탕색, 창·구멍 Transmission). 사용자가 의도해 정한 공간 bake 기준이다.
