@@ -205,6 +205,10 @@ if uv2_changed or affine_err > 1e-3:
 mem('checked')
 bpy.ops.wm.save_as_mainfile(filepath=dst, copy=False)
 mem('saved')
+# block of every piece (tile index, x, y, side in px; tile 0 = UDIM 1001), for the partial rebake
+# (pipeline/reuse_plan.py): a piece whose block keeps its side can take its pixels from the last bake
+with open(os.path.join(os.path.dirname(dst), 'furn_placement.json'), 'w') as fp:
+    json.dump({'tile_px': TILE, 'gap': GAP, 'density_scale': density, 'place': pl.astype(int).tolist()}, fp)
 used = float((sides.astype(float) ** 2).sum())
 print('REPACK', json.dumps({'pieces': npc, 'islands': ni, 'tiles': int(ntile), 'tile_px': TILE, 'density_scale': round(density, 3),
       'boosted_pieces': int((boost > 1.01).sum()), 'boost_max': round(float(boost.max()), 2),
