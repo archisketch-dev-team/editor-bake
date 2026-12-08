@@ -320,7 +320,12 @@ web_prepare() {
 K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py color_eval.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}" "${GLIM_KEY_WG[@]}")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
-  if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
+  # GLIM: the bake no longer holds the CPU and most of the memory for minutes (Cycles did), so the web GLB, the meshopt
+  # geometry and the material KTX2 run next to it whatever EB_WEB_EARLY says, up to EB_GLIM_WEB_EARLY_FACES furniture faces
+  # (dev YZxm 2026-12-08: web_glb + web_opt_early 76 s ran before the GLIM stages, the editor showed 'waiting' meanwhile)
+  WEB_EARLY="${EB_WEB_EARLY:-1}"
+  if [ "$USE_GLIM" = 1 ] && [ "${faces:-0}" -le "${EB_GLIM_WEB_EARLY_FACES:-2000000}" ]; then WEB_EARLY=1; fi
+  if [ "$WEB_EARLY" = 1 ] && { want bake_space || want bake_furniture; }; then
     web_prepare & WEBPREP_PID=$!
     echo "$(date -Is) web GLB started next to the bake (pid $WEBPREP_PID)" | tee -a "$EB_LOG_DIR/pipeline.log"
   else

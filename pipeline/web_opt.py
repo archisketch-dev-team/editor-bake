@@ -37,6 +37,68 @@ if not os.environ.get('WEB_ASSET_STORE'):
 STORE = Path(os.environ['WEB_ASSET_STORE'])
 ENC_VERSION = 'etc1s-q160|uastc2-z18|m512|v1'
 STATS = {'store_hit': 0, 'store_miss': 0}
+# Shared copy of STORE in S3 (WEB_ASSET_STORE_S3 = '<bucket>/<prefix>', set by tools/bake_project.sh). A queue worker
+# starts with an empty disk, so without it every bake encoded every material texture again (dev YZxm 2026-12-08:
+# 111 of 117 textures, 60 s of the 226 s pipeline, before the bake could start). An entry is <key[:2]>/<key>/ with the
+# three outputs and meta.json last (meta.json marks a complete entry). Any S3 error falls back to encoding.
+S3_STORE = os.environ.get('WEB_ASSET_STORE_S3', '').strip('/')
+S3_WRITE = os.environ.get('WEB_ASSET_STORE_S3_WRITE') == '1'
+_s3 = {}
+
+
+def s3_client():
+    if 'c' not in _s3:
+        try:
+            import boto3
+            _s3['c'] = boto3.client('s3')
+        except Exception as error:      # no boto3 / no credentials: local store only
+            print('WEB_OPT shared store off:', error, flush=True)
+            _s3['c'] = None
+    return _s3['c']
+
+
+def s3_get(key, names, sd):
+    """True after copying a complete shared entry into the local store folder sd"""
+    c = s3_client() if S3_STORE else None
+    if c is None:
+        return False
+    bucket, _, prefix = S3_STORE.partition('/')
+    base = f'{prefix}/{key[:2]}/{key}'
+    try:
+        c.head_object(Bucket=bucket, Key=f'{base}/meta.json')
+    except Exception as error:
+        code = getattr(error, 'response', {}).get('Error', {}).get('Code')
+        STATS['s3_miss' if code in ('404', 'NoSuchKey', 'NotFound') else 's3_err'] += 1
+        return False
+    try:
+        sd.mkdir(parents=True, exist_ok=True)
+        for n in list(names) + ['meta.json']:
+            tmp = sd / f'{n}.s3tmp'
+            c.download_file(bucket, f'{base}/{n}', str(tmp))
+            tmp.replace(sd / n)
+    except Exception as error:
+        print('WEB_OPT shared store get', key, error, flush=True)
+        STATS['s3_err'] += 1
+        return False
+    STATS['s3_hit'] += 1
+    return True
+
+
+def s3_put(key, sd, names):
+    c = s3_client() if (S3_STORE and S3_WRITE) else None
+    if c is None:
+        return
+    bucket, _, prefix = S3_STORE.partition('/')
+    try:
+        for n in list(names) + ['meta.json']:
+            c.upload_file(str(sd / n), bucket, f'{prefix}/{key[:2]}/{key}/{n}')
+        STATS['s3_put'] += 1
+    except Exception as error:
+        print('WEB_OPT shared store put', key, error, flush=True)
+        STATS['s3_err'] += 1
+
+
+STATS.update(s3_hit=0, s3_miss=0, s3_put=0, s3_err=0)
 t0 = time.perf_counter()
 man = json.loads((WEB / 'manifest.json').read_text())
 rep = {}
@@ -203,6 +265,8 @@ def encode(rel):
         key = hashlib.sha1(srcp.read_bytes() + (kind[rel] + ENC_VERSION + ('|rgba' if rel in alpha_a else '')).encode()).hexdigest()
         sd = STORE / key[:2] / key
         names = {'full.ktx2': out, 'm.ktx2': mob, 'p' + prev.suffix: prev}
+        if not all((sd / n).exists() for n in names):
+            s3_get(key, names, sd)
         if all((sd / n).exists() for n in names):
             for n, dst in names.items():
                 shutil.copyfile(sd / n, dst)
@@ -251,6 +315,7 @@ def encode(rel):
         for n, src_f in (('full.ktx2', out), ('m.ktx2', mob), ('p' + prev.suffix, prev)):
             shutil.copyfile(src_f, sd / n)
         (sd / 'meta.json').write_text(json.dumps({'kind': kind[rel], 'source': rel, 'size': [w, h], 'enc': ENC_VERSION}))
+        s3_put(key, sd, ['full.ktx2', 'm.ktx2', 'p' + prev.suffix])
     return rel, (srcp.stat().st_size, out.stat().st_size, prev.stat().st_size)
 
 

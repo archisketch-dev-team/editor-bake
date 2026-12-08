@@ -181,6 +181,7 @@ echo "scene ${t_scene}s"
 eb_blender=$(sed -n 's/^EB_BLENDER=//p' "$BASE_ENV" | tail -1)
 
 # Cache registered product assets separately from scene-specific lightmaps. A manual prod run stays read only.
+t_lod0=$(date +%s)
 if [ "$WRITE" = 1 ]; then
   lod_args=()
   if [ "$ENV_NAME" = prod ]; then lod_args=(--allow-prod-write); fi   # only queued prod jobs get here
@@ -188,10 +189,16 @@ if [ "$WRITE" = 1 ]; then
     python3 "$EB/pipeline/product_lod_s3.py" "$ENV_NAME" "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json" "${lod_args[@]}"
 fi
 
+t_lod=$(( $(date +%s) - t_lod0 ))
+echo "product LOD ${t_lod}s"
+
 # Prepared models (clean-up + UV2_Model, pipeline/furn_lm.py) are shared through S3, so a worker with an
 # empty disk loads a model prepared by an earlier bake. Only runs that publish may add entries.
 export LM_MODEL_CACHE_S3="${BAKE_MODEL_CACHE_S3:-$BUCKET/projects/_bake-assets/model-cache}"
 export LM_MODEL_CACHE_S3_WRITE="$WRITE"
+# Encoded material textures (pipeline/web_opt.py STORE) are shared the same way: same source + encoder = same KTX2.
+export WEB_ASSET_STORE_S3="${BAKE_WEB_ASSET_STORE_S3:-$BUCKET/projects/_bake-assets/tex-enc}"
+export WEB_ASSET_STORE_S3_WRITE="$WRITE"
 
 # 3) bake -> LOD (one job at a time on this PC)
 { cat "$BASE_ENV"; echo "EB_INPUT_BLEND=$SCENE"; echo "EB_RUN_ROOT=$RUN"; } > "$ROOT/runs/$NAME.env"
@@ -219,6 +226,7 @@ python3 "$EB/pipeline/cache_report.py" "$ROOT/runs/$NAME.product-lods.json" "$RU
   || echo "cache report failed" >&2
 peak_gb=$(awk -F': ' '/Maximum resident/{printf "%.1f", $2/1048576}' "$ROOT/runs/$NAME.time")
 
+t_extra0=$(date +%s)
 # rooms + main furniture for the viewer room tour. Optional: a failure only removes the tour.
 "${eb_blender:-${BLENDER_BIN:-blender}}" -b "$SCENE" --factory-startup --python "$EB/pipeline/scene_info.py" -- "$RUN/web" \
   > "$ROOT/runs/$NAME.scene_info.log" 2>&1 || echo "scene_info failed (viewer without room tour)" >&2
@@ -237,6 +245,13 @@ python3 "$EB/pipeline/enterprise_logo.py" "$API" "$CDN" "$LOGO_ENTERPRISE" "$RUN
 python3 "$EB/pipeline/product_previews.py" "$API" "$CDN" "$RUN/web" \
   || echo "product previews failed (CAD detail without pictures)" >&2
 
+t_extra=$(( $(date +%s) - t_extra0 ))
+# whole-job timing next to the pipeline's own run_info.json (logs/steps.tsv covers only run_pipeline.sh)
+python3 -c 'import json, sys
+out, scene, lod, bake, extra, total, peak = sys.argv[1:8]
+json.dump({"scene_s": int(scene), "product_lod_s": int(lod), "pipeline_s": int(bake), "viewer_extras_s": int(extra),
+           "before_publish_s": int(total), "pipeline_peak_gb": float(peak) if peak else None}, open(out, "w"), indent=1)' \
+  "$RUN/web/job_timing.json" "$t_scene" "$t_lod" "$t_bake" "$t_extra" "$(( $(date +%s) - t0 ))" "${peak_gb:-}" || true
 if [ "${BAKE_PUBLISH:-1}" = 0 ]; then
   printf '%s\t%s\t%s\t%s\tscene %ss\tbake %ss\tpeak %sGB\tlocal %s\n' "$(date -Is)" "$ENV_NAME" "$PROJECT" "$UUID" \
     "$t_scene" "$t_bake" "$peak_gb" "$RUN/web" >> "$ROOT/projects.tsv"

@@ -82,7 +82,8 @@ def set_status(s3, key, job, state, previous_etag=None, **extra):
                          CacheControl='no-cache', **condition)['ETag']
 
 
-POLL_SECONDS = 30           # how often the running bake is checked for a cancel (read only)
+POLL_SECONDS = 10           # how often the running bake is checked for a cancel and its progress copied to S3 (30 s let
+                            # every stage change reach the editor up to 30 s late; a GLIM bake stage is ~15 s)
 HEARTBEAT_AFTER = 600       # a bake shorter than this writes nothing but its first 'baking' state
 PRECONDITION = {'PreconditionFailed', 'ConditionalRequestConflict', '409', '412'}
 TERMINAL = {'optimized_ready', 'failed', 'canceled'}
