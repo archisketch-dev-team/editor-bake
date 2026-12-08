@@ -509,6 +509,7 @@ if [ "$USE_GLIM" = 1 ]; then
     step glim_export "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/glim_export.py" -- \
       --out "$R/glim/scene" --uv SimpleBake --res "$GLIM_FURN_PX" --res-prefix "S=$GLIM_SPACE_PX,F=$GLIM_FURN_PX" \
       --group-tag Space_Lightmap=S,Furniture_High=F --world-pano "${EB_GLIM_WORLD_PANO:-2048}" --white-gain "${EB_GLIM_WHITE_GAIN:-0.962}" \
+      --alpha-sheet "$RAW/Furniture_High_alpha.{tile}.png" \
       --config "{\"direct_light_samples\":$GLIM_SAMPLES,\"indirect_samples\":$GLIM_SAMPLES,\"direct_emission_samples\":$GLIM_SAMPLES,\"indirect_clamp\":${EB_GLIM_CLAMP:-25}}" \
       --group-opts "{\"denoise\":$GLIM_DENOISE,\"fix_seams\":true}"
     step glim_bake glim_bake_run
