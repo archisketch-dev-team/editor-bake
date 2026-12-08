@@ -91,3 +91,11 @@ EB_BAKE_ENGINE=glim EB_GLIM_BIN=$PWD/engines/glim/cli/target/release/glim-bake .
 
 GLIM 소스는 `engines/glim/upstream`(MIT, 원본 라이선스는 `LICENSE.md`)이고 editor-bake용 수정은 다음과 같다: 텍셀 래스터화 병렬화,
 결과 읽기 메모리, 이음매 풀기 속도, 하늘 자르기 제거, 간접광 한도, 방출 더하기, EXR 알파 = 덮인 텍셀, 면광원 `smooth`.
+
+## post · png 를 Blender 없이
+
+GLIM 경로의 `post`(`pipeline/combined_post.py`)와 `png`(`pipeline/exr_to_agx_png.py`)는 EXR 읽기·쓰기와 AgX 변환만 Blender에 맡겼으므로, Blender 폴더에 든 파이썬(`<blender>/5.3/python/bin/python3.*`: numpy, OpenEXR, OpenImageIO, PyOpenColorIO)으로 Blender를 띄우지 않고 돌린다.
+- 되돌리기: `EB_POST_BLENDER=1`(예전 `blender -b` 실행). 그 파이썬이 없거나 모듈이 없으면 자동으로 Blender를 쓴다. `EB_POST_PYTHON`으로 파이썬을 지정하고, `EB_POST_PAR`(기본 6)로 동시에 도는 개수를 정한다. Cycles 경로는 바뀌지 않는다.
+- `post` 결과 EXR은 예전과 같이 sRGB 인코딩된 float32 RGB이고 헤더 `colorInteropID=srgb_rec709_display`가 있다(Blender의 `image.new` 이미지가 그렇게 저장했다). `png`는 이 헤더를 보고 선형으로 되돌린 뒤 `AgX - High Contrast` / AgX / sRGB를 Blender의 `config.ocio`로 적용한다.
+- 같은 입력(eb-uv25 GLIM 결과 13장) 비교: EXR 최대 절대 오차 0(값 0개 다름), PNG 최대 오차 1/255, 1 초과 차이 0개, 다른 값 비율 1.6e-6.
+- Blender 없는 경로에서는 공간 시트도 시트마다 프로세스를 따로 쓰므로 통계 파일이 `Space_Lightmap_combined_post_stats_<타일>.json`으로 나뉜다. PNG 압축은 zlib 6(Blender와 크기 약 1.5% 차이).

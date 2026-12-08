@@ -8,12 +8,20 @@ furn_web.py (a per-texel max flips between neighbours: salt and pepper). Texels 
 filled from their written neighbours (furn_web.fill, 4-neighbour average, repeated).
 A/B switches LM_ZERO, LM_FILL_SRC, LM_EDGE_LEAK: see below (defaults = the behaviour above).
 Run: blender -b --factory-startup --python combined_post.py -- <in_dir> <out_dir> <prefix> [b_rows]
+ or without Blender, with the Python that ships in the Blender folder (numpy + OpenEXR; run_pipeline.sh default,
+ EB_POST_BLENDER=1 = the Blender run above):
+     <blender dir>/5.3/python/bin/python3.13 combined_post.py <in_dir> <out_dir> <prefix> [b_rows]
+Only the EXR read / write (load, save) differ between the two; the maths is the same numpy code.
 """
 import json, os, re, sys
-import bpy
 import numpy as np
+try:
+    import bpy
+except ImportError:          # plain Python: EXR through the OpenEXR module
+    bpy = None
+    import OpenEXR
 
-args = sys.argv[sys.argv.index('--') + 1:]
+args = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else sys.argv[1:]
 src, dst, prefix = args[:3]
 b_rows = int(args[3]) if len(args) > 3 else 3
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -140,23 +148,58 @@ def known_mask(peak, cov, w, h):
     return cov & ~bur.ravel(), int(bur.sum())
 
 
+def _read_exr_rgba(p):
+    """RGBA float32 rows (Blender's image.pixels order: bottom row first) of an EXR; alpha 1 when the file has none."""
+    ch = OpenEXR.File(p).channels()
+    if 'RGBA' in ch:
+        px = ch['RGBA'].pixels
+    elif 'RGB' in ch:
+        rgb = ch['RGB'].pixels
+        px = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), rgb.dtype)], 2)
+    else:
+        raise RuntimeError(f'Could not read baked EXR pixels: {p}')
+    h, w = px.shape[:2]
+    return np.ascontiguousarray(px[::-1].astype(np.float32)).reshape(-1, 4), w, h
+
+
+def ocio_config():
+    """Blender's own OCIO config: $OCIO, else the datafiles next to the bundled Python (<blender>/5.3/python)"""
+    return os.environ.get('OCIO') or os.path.join(sys.prefix, '..', 'datafiles', 'colormanagement', 'config.ocio')
+
+
+def _write_exr_rgb(p, rgb, w, h):
+    """float32 RGB, no compression, same header as Blender's image.save (bottom row first in `rgb`).
+    Blender's image.new() image is in the sRGB colour space and saves the pixels sRGB-encoded (the header says
+    colorInteropID srgb_rec709_display; Blender decodes them again on load). The Blender path always did this, so
+    the values are encoded here too (OCIO Linear Rec.709 -> sRGB, the same transform: measured max diff 0)."""
+    import PyOpenColorIO as OCIO
+    px = np.ascontiguousarray(rgb.reshape(h, w, 3)[::-1], dtype=np.float32)
+    OCIO.Config.CreateFromFile(ocio_config()).getProcessor('Linear Rec.709', 'sRGB').getDefaultCPUProcessor().applyRGB(px)
+    hd = {'compression': OpenEXR.NO_COMPRESSION, 'type': OpenEXR.scanlineimage,
+          'Software': 'Blender 5.3.0', 'colorInteropID': 'srgb_rec709_display'}
+    OpenEXR.File(hd, {'RGB': px}).write(p)
+
+
 def load(p):
     """RGB and the written mask. Bakes from combined_setup.py carry coverage in alpha
     (0 = never written); older bakes have alpha 1 everywhere and fall back to RGB > 0."""
-    im = bpy.data.images.load(p)
-    try:
-        w, h = im.size
-        if not w or not h or len(im.pixels) != w * h * 4:
-            raise RuntimeError(f'Could not read baked EXR pixels: {p}')
-        a = np.empty(w * h * 4, np.float32)
-        im.pixels.foreach_get(a)
-    finally:
-        bpy.data.images.remove(im)
-    a = a.reshape(-1, 4)
+    if bpy:
+        im = bpy.data.images.load(p)
+        try:
+            w, h = im.size
+            if not w or not h or len(im.pixels) != w * h * 4:
+                raise RuntimeError(f'Could not read baked EXR pixels: {p}')
+            a = np.empty(w * h * 4, np.float32)
+            im.pixels.foreach_get(a)
+        finally:
+            bpy.data.images.remove(im)
+        a = a.reshape(-1, 4)
+    else:
+        a, w, h = _read_exr_rgba(p)
     # LM_ALPHA_COVERAGE=1 (GLIM): the alpha is the coverage whatever it holds, also a tile that is covered everywhere
     alpha_cov = bool((a[:, 3] <= 0).any()) or os.environ.get('LM_ALPHA_COVERAGE') == '1'
     rgb = a[:, :3]
-    peak = rgb.max(1)
+    peak = np.maximum(np.maximum(rgb[:, 0], rgb[:, 1]), rgb[:, 2])      # == rgb.max(1), without the strided reduce
     lit = a[:, 3] > 0
     written = lit if alpha_cov else peak > 0
     print('BAKED_TILE', os.path.basename(p), json.dumps({
@@ -168,6 +211,8 @@ def load(p):
 
 
 def save(p, rgb, w, h):
+    if not bpy:
+        return _write_exr_rgb(p, rgb, w, h)
     im = bpy.data.images.new('o', w, h, alpha=False, float_buffer=True)
     rgba = np.ones((len(rgb), 4), np.float32); rgba[:, :3] = rgb
     im.pixels.foreach_set(rgba.ravel())
