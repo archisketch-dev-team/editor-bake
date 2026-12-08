@@ -52,6 +52,22 @@ export LM_MODEL_CACHE=1 LM_MODEL_CACHE_DIR="$EB_MODEL_CACHE" LM_DEVICE="$EB_DEVI
 POLICY="${EB_POLICY_DIR:--}"
 want() { local i; i=$(idx "$1"); [ "$i" -ge "$I0" ] && [ "$i" -le "$I1" ]; }
 
+# GLIM needs a GPU with Vulkan ray query and the OIDN library. Bake a 64x64 floor quad first (engines/glim/selftest, < 2 s) so a node
+# without them fails here, minutes into the job, not after the scene build and the unwrap.
+glim_probe_run() {
+  local out="$R/glim_probe"
+  rm -rf "$out"; mkdir -p "$out"
+  "$EB_GLIM_BIN" "$EB_REPO/engines/glim/selftest" "$out" > "$EB_LOG_DIR/glim_probe.out" 2>&1 || {
+    tail -n 25 "$EB_LOG_DIR/glim_probe.out" | cut -c1-300; echo "glim-bake cannot bake on this GPU (see logs/glim_probe.log)" >&2; return 1; }
+  [ -s "$out/Lightmap-0_Diffuse.exr" ] || { echo "glim-bake wrote no lightmap" >&2; return 1; }
+  grep -E 'Using Vulkan Device|ray.?query|Open Image Denoise|OIDN' "$EB_LOG_DIR/glim_probe.out" | cut -c1-200 | head -6
+  grep -q 'loaded with device' "$EB_LOG_DIR/glim_probe.out" || { echo "OIDN (libOpenImageDenoise.so.2) did not load: the GLIM denoise would be skipped" >&2; return 1; }
+}
+if [ "${EB_BAKE_ENGINE:-cycles}" = glim ] && { want bake_space || want bake_furniture; }; then
+  require_file "${EB_GLIM_BIN:-}" "glim-bake (EB_GLIM_BIN)"
+  step glim_probe glim_probe_run
+fi
+
 # atlas_hash: geometry + material index + UV2_Model + atlas UV of the repacked furniture mesh.
 # Same hash = an earlier web GLB + lightmap of that hash still fit this scene (preview_ready).
 atlas_hash() {
@@ -219,6 +235,42 @@ if want repack && fresh repack "$K_RP" "$FW/furn_unwrap_high_base.blend" "$FW/fu
   done_stage repack "$K_RP"
 fi
 
+# Heavy furniture (EB_PAGE_HEAVY_FACES, 8 M): pages bake with only their own faces + near casters (furniture_page.py).
+# That loses far shadows and bounce: the 3.7 M-face house (no pre-bake reduction since 2026-11-26) came out ~10 %
+# brighter with fewer dark texels than its full-scene bake, so only scenes too big for one bake use it.
+FURNITURE_HEAVY=0
+if [ -f "$FOUT/report_furn_unwrap_high.json" ]; then
+  faces=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("faces_out", 0))' "$FOUT/report_furn_unwrap_high.json")
+  if (( faces > ${EB_PAGE_HEAVY_FACES:-8000000} )); then
+    FURNITURE_HEAVY=1
+    : "${EB_PAGE_GROUPS:=auto:1}"
+  fi
+fi
+
+# ---------------------------------------------------------------- bake engine
+# EB_BAKE_ENGINE=glim: GLIM (Vulkan ray query, engines/glim, pipeline/glim_*.py) bakes space and furniture together in one
+# GPU run instead of the two Cycles bakes. Cycles still orients the faces and bakes the opacity sheet (setup only).
+# Furniture too heavy for one bake (FURNITURE_HEAVY) stays on the Cycles page workers.
+USE_GLIM=0
+if [ "${EB_BAKE_ENGINE:-cycles}" = glim ]; then
+  if [ "$FURNITURE_HEAVY" = 1 ]; then
+    echo "$(date -Is) EB_BAKE_ENGINE=glim, but the furniture is heavy (> ${EB_PAGE_HEAVY_FACES:-8000000} faces): Cycles page bake" | tee -a "$EB_LOG_DIR/pipeline.log"
+  else
+    USE_GLIM=1
+  fi
+fi
+export EB_BAKE_ENGINE_USED=cycles
+# baked sheet size per object (UV inset of the web models follows it); Cycles bakes at EB_TILE_PX
+INSET_SPACE_PX="$EB_TILE_PX" INSET_FURN_PX="$EB_TILE_PX"
+GLIM_SPACE_PX="${EB_GLIM_SPACE_PX:-${EB_GLIM_PX:-$EB_TILE_PX}}" GLIM_FURN_PX="${EB_GLIM_FURN_PX:-${EB_GLIM_PX:-$EB_TILE_PX}}"
+if [ "$USE_GLIM" = 1 ]; then
+  EB_BAKE_ENGINE_USED=glim
+  require_file "${EB_GLIM_BIN:-}" "glim-bake (EB_GLIM_BIN)"
+  INSET_SPACE_PX="$GLIM_SPACE_PX" INSET_FURN_PX="$GLIM_FURN_PX"
+  # GLIM already denoises (OIDN RTLightmap) and fixes seams, so the island smoothing of the Cycles noise is off unless asked
+  export EB_ISLAND_SMOOTH="${EB_GLIM_ISLAND_SMOOTH:-0}"
+fi
+
 # ---------------------------------------------------------------- web GLB while the GPU bakes
 # furn_web.py needs only the repacked unwrap blend (geometry, atlas UV, PBR materials) and the
 # viewer base; the Combined path has no per-pass maps in <furn_out>. So the GLB, the manifest
@@ -245,8 +297,8 @@ web_prepare() {
   mkdir -p "$WEB/lmc"; find "$WEB/lmc" -type f -delete    # sheets of an earlier bake never mix in
   step web_glb env FURN_MODE=high WEB_PACKED_SPACE="$packed_space" "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_web.py" -- "$FW" "$FOUT" "$SOUT" "$WEB"
   if [ "${EB_LM_UV_INSET_PX:-0}" != 0 ]; then
-    step space_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/space.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
-    step furn_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/furniture_high.glb" "$EB_LM_UV_INSET_PX" "$EB_TILE_PX"
+    step space_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/space.glb" "$EB_LM_UV_INSET_PX" "$INSET_SPACE_PX"
+    step furn_uv_inset python3 "$EB_PIPE/lm_uv_inset.py" "$WEB/furniture_high.glb" "$EB_LM_UV_INSET_PX" "$INSET_FURN_PX"
   fi
   step web_manifest python3 "$EB_PIPE/web_manifest_combined.py" "$WEB" "$EB_FURN_SAMPLES" "$EB_SPACE_SAMPLES"
   if [ "${EB_WEB_EARLY_OPT:-1}" = 1 ]; then
@@ -254,7 +306,7 @@ web_prepare() {
   fi
   done_stage web_prepare "$K_WG"
 }
-K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py color_eval.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}")
+K_WG=$(key "$K_RP" "$K_SP" "$(code furn_web.py color_eval.py furn_inst.py furn_far.py web_manifest_combined.py web_opt.py furn_lod.py space_glb_udim.py lm_uv_inset.py)" "${EB_FURN_INSTANCE:-1}" "${EB_FURN_INSTANCE_PICK:-}" "${EB_FURN_LOD:-1}" "$SCENE_WEB" "$EB_WEB_BASE/lut/luts.json" "$EB_WEB_BASE/manifest.json" "$EB_REPO/web/index.html" "${EB_LM_UV_INSET_PX:-0}" "$INSET_SPACE_PX $INSET_FURN_PX")
 WEBPREP_PID=""
 if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifest.json"; then
   if [ "${EB_WEB_EARLY:-1}" = 1 ] && { want bake_space || want bake_furniture; }; then
@@ -379,17 +431,6 @@ PY
   page_state save-complete "${page_groups[@]}"
 }
 PAGE_STATE="$SK/furniture_pages"
-# Heavy furniture (EB_PAGE_HEAVY_FACES, 8 M): pages bake with only their own faces + near casters (furniture_page.py).
-# That loses far shadows and bounce: the 3.7 M-face house (no pre-bake reduction since 2026-11-26) came out ~10 %
-# brighter with fewer dark texels than its full-scene bake, so only scenes too big for one bake use it.
-FURNITURE_HEAVY=0
-if [ -f "$FOUT/report_furn_unwrap_high.json" ]; then
-  faces=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("faces_out", 0))' "$FOUT/report_furn_unwrap_high.json")
-  if (( faces > ${EB_PAGE_HEAVY_FACES:-8000000} )); then
-    FURNITURE_HEAVY=1
-    : "${EB_PAGE_GROUPS:=auto:1}"
-  fi
-fi
 page_state() {
   python3 "$EB_PIPE/page_checkpoint.py" "$1" "$PAGE_STATE" "$K_BF" "$P/furniture_prebake_nf.blend" \
     "$P/furniture_prebake_combined.blend" "$RAW" "$EB_LOG_DIR/bake_furniture_setup.blender.log" "${@:2}"
@@ -398,6 +439,12 @@ K_BS=$(key "$K_SP" "$(code combined_setup.py)" "$EB_SPACE_SAMPLES" "$EB_DEVICE" 
 K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py page_checkpoint.py furniture_page.py)" "$EB_FURN_SAMPLES" "$EB_DEVICE" "$EB_TILE_PX" "$ALPHA_MODE" "${EB_PAGE_GROUPS:-}" "$LM_LIGHT_PATHS" "$LM_TEX_LIMIT" \
   "$EB_BLENDER" "${LM_PROBE_LIGHT_PATHS:-scene}" "${LM_PROBE_BACK_FACES:-2000000}" "${LM_ALPHA_TILES_PER_BAKE:-2}" \
   "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
+if [ "$USE_GLIM" = 1 ]; then
+  [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
+  GLIM_KEY="glim $(code glim_export.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" | cut -c1-12) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048}"
+  K_BS=$(key "$K_BS" "$GLIM_KEY")
+  K_BF=$(key "$K_BF" "$GLIM_KEY")
+fi
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
   local s="$1" k="$2"; shift 2
   [ "${EB_STAGE_CACHE:-1}" = 1 ] && [ "$(cat "$SK/$s" 2>/dev/null)" = "$k" ] || return 1
@@ -406,7 +453,7 @@ is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and it
 # Both bakes cached (identical scene): keep the status the last run reached instead of going back to baking.
 BAKES_CACHED=0
 furniture_complete=1
-if [ -n "${EB_PAGE_GROUPS:-}" ] && ! page_state check-complete; then furniture_complete=0; fi
+if [ "$USE_GLIM" != 1 ] && [ -n "${EB_PAGE_GROUPS:-}" ] && ! page_state check-complete; then furniture_complete=0; fi
 is_cached bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr" \
   && is_cached bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" "$P/furniture_prebake_combined.blend" \
   && [ "$furniture_complete" = 1 ] && BAKES_CACHED=1
@@ -421,6 +468,43 @@ if { want bake_space || want bake_furniture; } && [ -f "$FW/furn_unwrap_high.ble
     fi
   fi
 fi
+# GLIM: one run bakes every space and furniture tile (the bounce reads the other group's lightmap, so they cannot be split).
+glim_bake_run() {
+  "$EB_REPO/lib/gpu_monitor.sh" "$EB_LOG_DIR/bake_glim.gpu.csv" 9>&- &
+  local mp=$! rc=0
+  python3 "$EB_PIPE/glim_run.py" --scene "$R/glim/scene" --out "$R/glim/out" --raw "$RAW" --bin "$EB_GLIM_BIN" \
+    --log "$EB_LOG_DIR/glim_bake.out" --report "$QAD/glim_report.json" || rc=$?
+  kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
+  return $rc
+}
+if [ "$USE_GLIM" = 1 ]; then
+  if { want bake_space || want bake_furniture; } && fresh bake_furniture "$K_BF" "$RAW/Furniture_High_combined.1001.exr" \
+       "$RAW/Space_Lightmap_combined.1001.exr" "$P/furniture_prebake_combined.blend"; then
+    bake_progress space running
+    bake_progress furniture running
+    rm -rf "$R/glim"; mkdir -p "$R/glim"
+    rm -f "$SK/bake_space" "$SK/bake_furniture" "$PAGE_STATE/setup.json" "$PAGE_STATE/complete.json"
+    rm -f "$RAW"/Space_Lightmap_combined.*.exr "$RAW"/Furniture_High_combined.*.exr "$RAW"/Furniture_High_alpha.*.png
+    ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
+    # Cycles setup only (LM_SKIP_COMBINED): orient inside-out faces, mark open sheets (lm_sheet), bake the opacity sheet
+    step glim_setup bake_obj furniture_setup "$P/furniture_prebake_in.blend" "$P/furniture_prebake_combined.blend" Furniture_High \
+      "$EB_FURN_SAMPLES" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE"
+    if [ "${EB_ISLAND_SMOOTH:-0}" = space ] || [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then     # island_smooth reads this blend
+      ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
+      step glim_setup_space bake_obj space_setup "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap \
+        "$EB_SPACE_SAMPLES" LM_SKIP_COMBINED=1 LM_ALPHA_SHEET=0
+    fi
+    GLIM_SAMPLES="${EB_GLIM_SAMPLES:-32}"
+    step glim_export "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/glim_export.py" -- \
+      --out "$R/glim/scene" --uv SimpleBake --res "$GLIM_FURN_PX" --res-prefix "S=$GLIM_SPACE_PX,F=$GLIM_FURN_PX" \
+      --group-tag Space_Lightmap=S,Furniture_High=F --world-pano "${EB_GLIM_WORLD_PANO:-2048}" --white-gain "${EB_GLIM_WHITE_GAIN:-0.962}" \
+      --config "{\"direct_light_samples\":$GLIM_SAMPLES,\"indirect_samples\":$GLIM_SAMPLES,\"direct_emission_samples\":$GLIM_SAMPLES,\"indirect_clamp\":${EB_GLIM_CLAMP:-25}}" \
+      --group-opts "{\"denoise\":$GLIM_DENOISE,\"fix_seams\":true}"
+    step glim_bake glim_bake_run
+    done_stage bake_space "$K_BS"
+    done_stage bake_furniture "$K_BF"
+  fi
+else
 if want bake_space && fresh bake_space "$K_BS" "$RAW/Space_Lightmap_combined.1001.exr"; then
   bake_progress space running
   ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
@@ -441,6 +525,7 @@ if want bake_furniture && { [ "$furniture_complete" = 0 ] || fresh bake_furnitur
       "$EB_FURN_SAMPLES" LM_ORIENT=1 LM_PROBE_PX=512 LM_TWO_SIDED=sheet LM_ALPHA_SHEET="$ALPHA_MODE"
   fi
   done_stage bake_furniture "$K_BF"
+fi
 fi
 if want bake_furniture; then bake_progress furniture done; fi
 bake_progress finalize running
@@ -479,12 +564,14 @@ fi
 K_DN=$(key "$K_PO" "$(code gpu_dn_win.py oidn_rtlm.py exr_to_agx_png.py island_smooth.py island_rim.py texel_flood.py comp_denoise.py)" "$EB_REPO/assets/comp_denoise.blend" "$EB_DENOISE_DEVICE" "$EB_DENOISE_BLENDER" \
   "${EB_DENOISE_FILTER:-rt}" "${COMP_DEVICE:-CPU}" "${EB_ISLAND_SMOOTH:-0}" "${EB_ISM_MODE:-noisy}" "${EB_ISM_SIGMA:-2}" "${EB_ISM_RANGE:-0}" \
   "${EB_ISM_T0:-0.02}" "${EB_ISM_T1:-0.06}" "${EB_FURN_ISM_MODE:-}" "${EB_ISM_SEAM:-0}" \
-  "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}")
+  "${EB_ISM_SELECT:-all}" "${EB_ISM_NARROW_PX:-6}" "${EB_ISM_EDGE_LOG:-0}" "${EB_OIDN_DEVICE:-cpu}" "$USE_GLIM ${EB_GLIM_DENOISE:-1}")
 if want denoise && fresh denoise "$K_DN" "$PNG/Space_Lightmap_combined.1001.png"; then
   rm -f "$DN"/*.exr "$PNG"/*.png
   cp "$POST"/*.exr "$DN/"
   ls "$DN"/*.exr > "$DN/list.txt"
-  if [ "${EB_DENOISE_FILTER:-rt}" = comp ]; then        # compositor graph of assets/comp_denoise.blend (Denoise + masked blur)
+  if [ "$USE_GLIM" = 1 ] && [ "${EB_GLIM_DENOISE:-1}" = 1 ]; then        # GLIM denoised each sheet itself (OIDN RTLightmap)
+    echo "$(date -Is) denoise: done by GLIM, sheets copied as they are" | tee -a "$EB_LOG_DIR/pipeline.log"
+  elif [ "${EB_DENOISE_FILTER:-rt}" = comp ]; then        # compositor graph of assets/comp_denoise.blend (Denoise + masked blur)
     mapfile -t EXRS < "$DN/list.txt"
     step denoise env COMP_DENOISE_DEVICE="$EB_DENOISE_DEVICE" \
       "$EB_BLENDER" -b --factory-startup --python-exit-code 1 --python "$EB_PIPE/comp_denoise.py" -- \
@@ -598,7 +685,8 @@ alpha_sheet = bool(glob.glob(os.path.join(raw, 'Furniture_High_alpha.*.png')))
 opt = [f"alpha sheet: {'baked' if alpha_sheet else 'none (material alpha on UV0)'} (EB_ALPHA_SHEET={os.environ.get('EB_ALPHA_MODE')})",
        f"web GLB next to the bake: {os.environ.get('EB_WEB_EARLY', '1') == '1'}",
        f"early web_opt (geometry + material KTX2): {os.environ.get('EB_WEB_EARLY_OPT', '1') == '1'}",
-       'fill / PNG: one process per sheet', f"stage cache: {os.environ.get('EB_STAGE_CACHE', '1') == '1'}",
+       'fill / PNG: one process per sheet', f"bake engine: {os.environ.get('EB_BAKE_ENGINE_USED', 'cycles')}",
+       f"stage cache: {os.environ.get('EB_STAGE_CACHE', '1') == '1'}",
        f"web_opt after baked_ready in background: {os.environ.get('EB_WEB_ASYNC', '0') == '1'}"]
 info = {'optimizations': opt, 'baked_ready_s': h.get('baked_ready'), 'optimized_ready_s': h.get('optimized_ready'),
         'total_s': round(sum(float(r[1]) for r in rows if len(r) > 1), 1),
