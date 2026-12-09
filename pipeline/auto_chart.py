@@ -250,12 +250,60 @@ def _pack_glim(obj, uv_name, tex_px):
     me.update()
 
 
+# LM_UV_PACKER=xatlas: GLIM's packer as above, and a piece whose UV2 fills less than XATLAS_BELOW of the square
+# (a few big islands that do not pack tight) gets its charts made again from the geometry by xatlas (pipeline/xatlas_uv.py) when that
+# fills at least XATLAS_GAIN times more with an even texel density. Otherwise the layout stays as it is.
+# Measured on 14 dev models (2026-12-08): 4 improved (fill 0.23-0.37 -> 0.42-0.71), 10 below the gain and left alone.
+XATLAS_BELOW = float(os.environ.get('LM_XATLAS_BELOW', 0.5))
+XATLAS_GAIN = float(os.environ.get('LM_XATLAS_GAIN', 1.15))
+
+
+def xatlas_improve(obj, uv_name, tex_px, fill):
+    """Replace layer uv_name by an xatlas layout when it is clearly better (object mode in and out). Returns an info dict ('used' tells)."""
+    info = {'used': False, 'fill_before': round(float(fill), 4)}
+    if UV_PACKER != 'xatlas' or not (0.0 < fill < XATLAS_BELOW):
+        return info
+    import xatlas_uv
+    me = obj.data
+    me.calc_loop_triangles()
+    nt, nl = len(me.loop_triangles), len(me.loops)
+    if not nt:
+        return info
+    tri = np.empty(nt * 3, np.int64); me.loop_triangles.foreach_get('loops', tri); tri = tri.reshape(-1, 3)
+    co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
+    lv = np.empty(nl, np.int64); me.loops.foreach_get('vertex_index', lv)
+    pos = np.ascontiguousarray(co.reshape(-1, 3)[lv])
+    old = np.empty(nl * 2, np.float32); me.uv_layers[uv_name].data.foreach_get('uv', old); old = old.reshape(-1, 2)
+    a3 = 0.5 * np.linalg.norm(np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]]), axis=1)
+    use = tri[a3 > max(1e-12, float(a3.sum()) * 1e-9)]
+    if not len(use):
+        return info
+    try:
+        new, st = xatlas_uv.rechart(pos, lv, use, max(64, int(tex_px)))
+    except Exception as ex:   # xatlas missing or no layout: keep the layout
+        info['error'] = str(ex)[:120]
+        return info
+    out = old.copy()
+    used = np.zeros(nl, bool); used[use.reshape(-1)] = True
+    out[used] = new[used]
+    new_fill = float(xatlas_uv.tri_area(out, tri).sum())
+    p5, p95 = xatlas_uv.density_spread(pos, out, use)
+    o5, o95 = xatlas_uv.density_spread(pos, old, use)
+    info.update(fill_after=round(new_fill, 4), spread=[round(p5, 3), round(p95, 3)], spread_before=[round(o5, 3), round(o95, 3)], **st)
+    if new_fill >= fill * XATLAS_GAIN and new_fill <= 1.0 and st['dropped'] <= max(2, 0.001 * len(use)) \
+            and p5 >= min(0.8, o5) and p95 <= max(1.3, o95) and out.min() >= 0.0 and out.max() <= 1.0:
+        me.uv_layers[uv_name].data.foreach_set('uv', out.ravel())
+        me.update()
+        info['used'] = True
+    return info
+
+
 def _pack_edit(obj, uv_name, tex_px, margin_px):
     """Average island scales and pack all islands of the active layer into 0-1 (edit mode, all selected)."""
     bpy.context.scene.tool_settings.use_uv_select_sync = False
     bpy.ops.uv.select_all(action='SELECT')
     bpy.ops.uv.average_islands_scale()
-    if UV_PACKER == 'glim':
+    if UV_PACKER in ('glim', 'xatlas'):
         try:
             bpy.ops.object.mode_set(mode='OBJECT')
             _pack_glim(obj, uv_name, tex_px)
