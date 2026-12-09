@@ -495,6 +495,8 @@ def model_cache_key(me, mw):
         h.update(('|aniso1|%g|%g|%g' % (ANISO_SCALE, ANISO_RATIO, ANISO_MAX)).encode())
     if auto_chart.UV_PACKER != 'uvpm':          # another UV2 packer is another cache entry (UVPackmaster keys stay as they were)
         h.update(f'|packer:{auto_chart.UV_PACKER}'.encode())
+        if auto_chart.UV_PACKER == 'xatlas':    # the xatlas thresholds change which pieces are re-charted
+            h.update(f'|xatlas:{auto_chart.XATLAS_BELOW:g}|{auto_chart.XATLAS_GAIN:g}'.encode())
     return h.hexdigest()
 
 
@@ -854,6 +856,9 @@ def lightmap_uv(piece, stored=None, force=False):
                     me.uv_layers.remove(me.uv_layers[UV])
                     continue
             fill = _uv_fill(me, UV)
+            if auto_chart.UV_PACKER == 'xatlas' and 0.05 < fill < auto_chart.XATLAS_BELOW:
+                check[f'{key}xatlas'] = auto_chart.xatlas_improve(piece, UV, _model_side(me), fill)
+                fill = _uv_fill(me, UV)
             check[f'{key}repacked_fill'] = round(fill, 4)
             if 0.05 < fill <= 1.0:
                 buf = np.empty(len(me.loops) * 2, np.float32)
@@ -873,6 +878,9 @@ def lightmap_uv(piece, stored=None, force=False):
         try:
             info = auto_chart.unwrap(piece, UV, side, margin_px=2)
             fill = _uv_fill(me, UV)
+            if auto_chart.UV_PACKER == 'xatlas' and 0.05 < fill < auto_chart.XATLAS_BELOW:
+                info['xatlas'] = auto_chart.xatlas_improve(piece, UV, side, fill)
+                fill = _uv_fill(me, UV)
             check['auto_chart'] = {**info, 'fill': round(fill, 4), 'side_px': round(side)}
             # fill > 1: charts overlap outside the square (a pack that did not run); clamping them
             # would flatten the faces onto the border, so fall back to Smart UV instead

@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 
@@ -60,6 +61,9 @@ def parse():
     p.add_argument('--world-pano', type=int, default=0,
                    help='>0이면 하늘을 Cycles 파노라마(가로 픽셀 수)로 찍어 큐브맵을 만든다 (절차적 하늘용). '
                         'Light Path의 Is Camera/Glossy Ray를 0으로 바꿔 확산광이 보는 하늘을 찍는다')
+    p.add_argument('--mesh-cache', default='',
+                   help='폴더를 주면 메시 배열을 거기 쓰고 glim_build.py(Blender 없음)를 별도 프로세스로 돌려 meshes.bin 을 만든다. '
+                        'Blender 는 그동안 하늘·조명을 처리한다 (EB_GLIM_EXPORT=cache)')
     p.add_argument('--sun-node', default='RE_IndependentSun_Emission',
                    help='하늘 속 태양 원반 Background 노드 이름. 있으면 끈 하늘과의 차이로 방향광을 만든다')
     return p.parse_args(argv)
@@ -68,21 +72,6 @@ def parse():
 A = parse()
 CAL = json.load(open(A.calib))
 os.makedirs(A.out, exist_ok=True)
-RES_MAP = {k: int(v) for k, v in (kv.split(':') for kv in A.res_map.split(',') if kv)}
-TAGS = [kv.split('=') for kv in A.group_tag.split(',') if kv]
-RES_PREFIX = {k: int(v) for k, v in (kv.split('=') for kv in A.res_prefix.split(',') if kv)}
-B_ROWS = 3          # combined_setup.py B_ROWS: 뒷면 시트는 UV를 3행(UDIM +30) 위로 옮긴다
-FLIP_GAP = 0.002    # combined_setup.py FLIP_GAP: 뒷면 복사본은 뒤쪽으로 이만큼 띄운다
-
-
-def group_res(gname, tile):
-    """그룹 해상도: --res-map(이름 또는 타일) > --res-prefix(접두어) > --res"""
-    return RES_MAP.get(gname, RES_MAP.get(str(tile), RES_PREFIX.get(gname[:1], A.res)))
-
-
-def group_tag(name):
-    return next((t for k, t in TAGS if name.startswith(k)), '')
-
 # Blender Z-up -> GLIM Y-up
 YUP = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float64)
 
@@ -169,32 +158,17 @@ def image_alpha(img, ch='a'):
     return idx
 
 
-SHEET_TILES = {}            # 타일 -> 불투명도 시트의 alphas 번호 (-1: 시트 없음)
+def sheet_loader_bpy(path):
+    """불투명도 시트 PNG 첫 채널을 (h, w) 0~1 실수로 (Blender pixels 순서: 아래 행이 앞). glim_build.Builder 가 알파로 바꿔 쓴다"""
+    img = bpy.data.images.load(path, check_existing=False)
+    img.colorspace_settings.name = 'Non-Color'          # 불투명도 값 그대로 (combined_setup.py가 Non-Color로 저장)
+    w, h = img.size
+    px = np.empty(w * h * img.channels, np.float32)
+    img.pixels.foreach_get(px)
+    a = px.reshape(h, w, img.channels)[..., 0].copy()
+    bpy.data.images.remove(img)
+    return a
 
-
-def sheet_alpha(tile):
-    """불투명도 시트(--alpha-sheet) 한 장을 알파 그림으로. 뒷면 시트(타일 +30)는 앞면 타일의 시트를 쓴다"""
-    tile = tile - 10 * B_ROWS if tile >= 1001 + 10 * B_ROWS else tile
-    if tile in SHEET_TILES:
-        return SHEET_TILES[tile]
-    idx = -1
-    path = A.alpha_sheet.replace('{tile}', str(tile)) if A.alpha_sheet else ''
-    if path and os.path.exists(path):
-        img = bpy.data.images.load(path, check_existing=False)
-        img.colorspace_settings.name = 'Non-Color'          # 불투명도 값 그대로 (combined_setup.py가 Non-Color로 저장)
-        w, h = img.size
-        px = np.empty(w * h * img.channels, np.float32)
-        img.pixels.foreach_get(px)
-        a = px.reshape(h, w, img.channels)[..., 0]
-        bpy.data.images.remove(img)
-        step = max(1, math.ceil(max(w, h) / ALPHA_MAX))
-        a = np.ascontiguousarray(a[::step, ::step][::-1])
-        fn = f'alpha_{len(alpha_tex)}.r8'
-        (np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8).tofile(os.path.join(A.out, fn))
-        idx = len(alpha_tex)
-        alpha_tex.append(dict(file=fn, w=int(a.shape[1]), h=int(a.shape[0]), image=os.path.basename(path), mean=round(float(a.mean()), 4)))
-    SHEET_TILES[tile] = idx
-    return idx
 
 
 def tex_uv_source(node):
@@ -411,48 +385,40 @@ def memission(m):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import glim_raster  # noqa: E402
+import glim_build  # noqa: E402
 
 # 발광 삼각형 그리기: 빠른 구현(기본) / 예전 구현(EB_GLIM_EXPORT_FAST=0, 운영 되돌리기용). 둘은 결과가 바이트 단위로 같다
 FAST_RASTER = os.environ.get('EB_GLIM_EXPORT_FAST', '1') != '0'
 
 
-def raster_emission(out, uv, off, tri, uvt, em):
-    """발광 삼각형을 라이트맵 텍셀(0행이 위)에 그린다 (자세한 규칙은 glim_raster.py)"""
-    tex = emit_img[em['tex']] if em['tex'] else None
-    if FAST_RASTER:
-        glim_raster.raster_emission_fast(out, uv, off, tri, uvt, em, tex)
-    else:
-        glim_raster.raster_emission_ref(out, uv - off, tri, uvt, em, tex)
-
-
-def loop_uv(me, name, xf, raw=None):
-    """루프별 UV0 (재질 알파 텍스처용). raw: 같은 메시에서 읽은 UV 층을 이름별로 모아 두는 dict — 12M 루프를 읽는 데 0.35초라
-    재질마다 다시 읽지 않는다 (돌려주는 배열은 읽기 전용으로 쓴다)"""
+def raw_uv_layer(me, name, raw):
+    """루프별 UV 층 (재질 알파·방출 텍스처용). name '' = 활성 렌더 UV. raw: 같은 메시에서 읽은 층을 이름별로 모아 두는 dict — 12M 루프를
+    읽는 데 0.35초라 재질마다 다시 읽지 않는다 (돌려주는 배열은 읽기 전용으로 쓴다). float32: 알파 재질마다 루프 수만큼 잡히므로
+    (큰 장면에서 수 GB) 배정밀도로 두지 않는다"""
     lay = me.uv_layers.get(name) if name else None
     if lay is None:
         lay = next((l for l in me.uv_layers if l.active_render), None) or me.uv_layers.active
     nl = len(me.loops)
     if lay is None:
         return np.zeros((nl, 2), np.float32)
-    if raw is not None and lay.name in raw:
-        a = raw[lay.name]
-    else:
+    if lay.name not in raw:
         a = np.empty(nl * 2, np.float32)
         lay.data.foreach_get('uv', a)
-        a = a.reshape(-1, 2)
-        if raw is not None:
-            raw[lay.name] = a
-    if xf is not None:
-        p = np.c_[a.astype(np.float64), np.zeros(nl), np.ones(nl)] @ xf.T
-        a = p[:, :2].astype(np.float32)
-    return a      # float32: 알파 재질마다 루프 수만큼 잡히므로 (큰 장면에서 수 GB) 배정밀도로 두지 않는다
+        raw[lay.name] = a.reshape(-1, 2)
+    return raw[lay.name]
 
 
-tiles = {}          # (그룹 접두어, tile) -> list of (name, pos, nrm, uv, idx, flags, uv0)
-emission = {}       # (그룹 접두어, tile) -> (res, res, 3) 방출 그림(0행이 위)
-casters = []
-stats['alpha_triangles'] = 0
+# 메시 처리(좌표 변환, 타일 나누기, 양면 시트, 알파·발광 묶음, meshes.bin)는 glim_build.py 가 한다.
+# --mesh-cache 가 없으면 이 프로세스에서 바로, 있으면 Blender 가 메시 배열만 캐시 폴더에 쓰고 glim_build.py 를 별도 프로세스로 돌린다
+builder_args = dict(res=A.res, res_map=A.res_map, res_prefix=A.res_prefix, sheet_flip=A.sheet_flip, alpha_sheet=A.alpha_sheet,
+                    group_tag=A.group_tag, albedo=A.albedo, white_gain=A.white_gain, group_opts=A.group_opts)
+if A.mesh_cache:
+    cache_w = glim_build.CacheWriter(A.mesh_cache, builder_args)
+    add_instance = cache_w.add
+else:
+    builder = glim_build.Builder(builder_args, A.out, log=log, emit_img=emit_img, alpha_tex=alpha_tex,
+                                 sheet_loader=sheet_loader_bpy, fast_raster=FAST_RASTER)
+    add_instance = builder.add_instance
 log('시작')
 for inst in dg.object_instances:
     ob = inst.object
@@ -479,19 +445,15 @@ for inst in dg.object_instances:
     me_names = [m.name if m is not None else '' for m in me.materials] or ['']
     tmat = np.empty(nt, np.int32)
     me.loop_triangles.foreach_get('material_index', tmat)
-    tmat = np.clip(tmat, 0, len(mal) - 1)
-    akey = np.array([i if a is not None else -1 for i, a in enumerate(mal)])[tmat]
     mem = [memission(m) for m in me.materials] or [None]
-    ekey = np.array([e is not None for e in mem])[tmat]
     nl = len(me.loops)
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get('co', co)
     lvi = np.empty(nl, np.int32)
     me.loops.foreach_get('vertex_index', lvi)
-    pos = co.reshape(-1, 3)[lvi].astype(np.float64)
     nrm = np.empty(nl * 3, np.float32)
     me.corner_normals.foreach_get('vector', nrm)
-    nrm = nrm.reshape(-1, 3).astype(np.float64)
+    nrm = nrm.reshape(-1, 3)
     tri = np.empty(nt * 3, np.int32)
     me.loop_triangles.foreach_get('loops', tri)
     tri = tri.reshape(-1, 3)
@@ -500,159 +462,39 @@ for inst in dg.object_instances:
     if uvl is not None:
         uv = np.empty(nl * 2, np.float32)
         uvl.data.foreach_get('uv', uv)
-        uv = uv.reshape(-1, 2).astype(np.float64)
-    # 재질별 루프 UV(알파 텍스처·방출 텍스처용)는 재질마다 루프 수만큼 잡히므로(370만 면에 재질 수백 개면 수십 GB) 미리 모두 만들지 않고
-    # 필요할 때 읽어 몇 개만 들고 있는다. 시트 뒷면 복사본의 루프는 원본 루프(flip_loops)와 같은 UV다.
-    uv_cache, flip_loops, raw_uv = {}, None, {}
-
-    def mat_uv(kind, k, spec):
-        # 같은 UV 층·같은 변환을 쓰는 재질은 같은 배열을 쓴다 (알파·방출 구분 없이)
-        key = (spec['uv'], None if spec['xf'] is None else spec['xf'].tobytes())
-        if key not in uv_cache:
-            if len(uv_cache) >= 6:
-                uv_cache.pop(next(iter(uv_cache)))
-            a = loop_uv(me, spec['uv'], spec['xf'], raw_uv)
-            if flip_loops is not None:
-                a = np.concatenate([a, a[flip_loops]])
-            uv_cache[key] = a
-        return uv_cache[key]
-
+        uv = uv.reshape(-1, 2)
     sheet_sel = None
     if A.sheet_flip and uv is not None and 'lm_sheet' in me.attributes:
-        # 열린 시트(커튼·블라인드)의 면: 운영 굽기는 뒤집은 복사본을 FLIP_GAP 뒤에 두고 UV를 B_ROWS행 올려 굽는다
         sh = np.empty(len(me.polygons), bool)
         me.attributes['lm_sheet'].data.foreach_get('value', sh)
         tpoly = np.empty(nt, np.int32)
         me.loop_triangles.foreach_get('polygon_index', tpoly)
         sheet_sel = sh[tpoly]
-    if sheet_sel is not None and sheet_sel.any():
-        st = tri[sheet_sel]
-        used_l = np.unique(st.ravel())
-        remap = np.full(nl, -1, np.int64)
-        remap[used_l] = np.arange(len(used_l)) + nl
-        # 뒷면 위치: 같은 원본 정점을 쓰는 루프는 같은 곳으로 옮긴다(코너 노멀마다 옮기면 분할 노멀 모서리가 벌어진다).
-        # 운영 Cycles 복사본이 정점 노멀로 한 번 옮기는 것과 같다
-        nverts = len(me.vertices)
-        vn = np.stack([np.bincount(lvi, nrm[:, i], minlength=nverts) for i in range(3)], 1)
-        vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
-        pos = np.concatenate([pos, pos[used_l] - vn[lvi[used_l]] * FLIP_GAP])
-        nrm = np.concatenate([nrm, -nrm[used_l]])
-        uv = np.concatenate([uv, uv[used_l] + (0.0, float(B_ROWS))])
-        tri = np.concatenate([tri, remap[st][:, ::-1]]).astype(tri.dtype)
-        tmat = np.concatenate([tmat, tmat[sheet_sel]])
-        akey = np.concatenate([akey, akey[sheet_sel]])
-        ekey = np.concatenate([ekey, ekey[sheet_sel]])
-        flip_loops = used_l
-        nt += int(sheet_sel.sum())
-        nl += len(used_l)
-        stats['sheet_flip_triangles'] = stats.get('sheet_flip_triangles', 0) + int(sheet_sel.sum())
-
-    mw = np.array(inst.matrix_world, dtype=np.float64)
-    m3, t = mw[:3, :3], mw[:3, 3]
-    pos = pos @ m3.T + t
-    nrm = nrm @ np.linalg.inv(m3)
-    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
-    if np.linalg.det(m3) < 0:
-        tri = tri[:, ::-1]
-    pos, nrm = (pos @ YUP.T).astype(np.float32), (nrm @ YUP.T).astype(np.float32)
+    raw_uv = {}
     name = src.name if not inst.is_instance else f'{src.name}@{inst.parent.name if inst.parent else "inst"}'
-    stats['alpha_triangles'] += int((akey >= 0).sum())
-
-    def sub(sel_tri):
-        used, inv = np.unique(sel_tri.ravel(), return_inverse=True)
-        return used, inv.reshape(-1, 3).astype(np.uint32)
-
-    def aflags(k, used, tl=None, luv=None):
-        """알파 묶음 k의 메시 플래그와 UV0 (시트 알파면 그 타일의 시트와 라이트맵 UV)"""
-        if k < 0:
-            return {}, None
-        a = mal[k]
-        if a.get('sheet'):
-            ti = sheet_alpha(int(tl)) if (tl is not None and group_tag(src.name) == 'F') else -1
-            if ti < 0:
-                miss = stats.setdefault('alpha_sheet_missing', [])
-                if me_names[k] not in miss:
-                    miss.append(me_names[k])
-                return {}, None                        # 시트가 없으면 불투명 (예전과 같음)
-            return dict(transparent=True, alpha_blend=True, alpha_intensity=1.0, alpha_index=ti, alpha_wrap=False), luv
-        f = dict(transparent=True, alpha_blend=True, alpha_intensity=a['intensity'], alpha_index=a['tex'],
-                 alpha_wrap=a['wrap'])
-        return f, (mat_uv('a', k, a)[used].astype(np.float32) if a['tex'] >= 0 else None)
-
-    if uv is None:
-        for k in np.unique(akey):
-            used, idx = sub(tri[akey == k])
-            f, u0 = aflags(k, used)
-            casters.append((name, pos[used], nrm[used], np.zeros((len(used), 2), np.float32), idx, f, u0))
-        stats['casters_only'] += 1
-        ob.to_mesh_clear()
-        continue
-    stats['objects'] += 1
-    log(f'{src.name}: 삼각형 {nt} 루프 {nl}')
-    c = uv[tri].mean(axis=1)
-    tu, tv = np.floor(c[:, 0]).astype(int), np.floor(c[:, 1]).astype(int)
-    tile = 1001 + tu + 10 * tv
-    for tl in np.unique(tile):
-        u0, v0 = (tl - 1001) % 10, (tl - 1001) // 10
-        log(f'  타일 {tl}: 삼각형 {int((tile == tl).sum())}')
-        key = (group_tag(src.name), int(tl))
-        for k in np.unique(akey):
-            for e in (False, True):
-                m_ = (tile == tl) & (akey == k) & (ekey == e)
-                if not m_.any():
-                    continue
-                used, idx = sub(tri[m_])
-                luv = (uv[used] - (u0, v0)).astype(np.float32)
-                f, uvz = aflags(k, used, tl, luv)
-                if e:
-                    f = dict(f, emissive=True, emission_multiplier=1.0)
-                    gname = f'{key[0]}{key[1]}'
-                    eres = group_res(gname, key[1])
-                    eimg = emission.setdefault(key, np.zeros((eres, eres, 3), np.float32))
-                    for s in np.unique(tmat[m_]):
-                        raster_emission(eimg, uv, (u0, v0), tri[m_ & (tmat == s)], mat_uv('e', s, mem[s]) if mem[s]['tex'] else None, mem[s])
-                    stats['emissive_triangles'] = stats.get('emissive_triangles', 0) + int(m_.sum())
-                    log(f'  타일 {tl} 방출 삼각형 {int(m_.sum())}')
-                tiles.setdefault(key, []).append((name, pos[used], nrm[used], luv, idx, f, uvz))
-    uv_cache.clear()
+    add_instance(dict(name=name, src_name=src.name, matrix=np.array(inst.matrix_world, dtype=np.float64), co=co, lvi=lvi, nrm=nrm,
+                      tri=tri, tmat=tmat, uv=uv, sheet_sel=sheet_sel, mal=mal, mem=mem, me_names=me_names,
+                      loop_uv=lambda n, me=me, raw=raw_uv: raw_uv_layer(me, n, raw)))
     raw_uv.clear()
     ob.to_mesh_clear()
 
 log('메시 읽기 끝')
-# ---- 그룹 + meshes.bin --------------------------------------------------
-groups, meshes = [], []
-gopts = json.loads(A.group_opts)
-with open(os.path.join(A.out, 'meshes.bin'), 'wb') as fb:
-    def put(name, gi, pos, nrm, uv, idx, uv0=None, **flags):
-        off = fb.tell()
-        fb.write(pos.astype('<f4').tobytes())
-        fb.write(nrm.astype('<f4').tobytes())
-        fb.write(uv.astype('<f4').tobytes())
-        if uv0 is not None:
-            fb.write(uv0.astype('<f4').tobytes())
-            flags['has_uv0'] = True
-        fb.write(idx.astype('<u4').tobytes())
-        meshes.append(dict(name=name, offset=off, vertices=len(pos), indices=idx.size, group=gi, **flags))
+build_proc = None
+if A.mesh_cache:
+    cache_w.finish(emit_img, alpha_tex)
+    build_res = os.path.join(A.mesh_cache, 'build_result.json')
+    if os.path.exists(build_res):
+        os.remove(build_res)
+    # 하늘·조명(Cycles)은 아래에서 Blender 가 계속하고, 그동안 이 프로세스가 meshes.bin 을 만든다
+    build_proc = subprocess.Popen([os.environ.get('EB_GLIM_BUILD_PYTHON', 'python3'),
+                                   os.path.join(os.path.dirname(os.path.abspath(__file__)), 'glim_build.py'),
+                                   '--cache', A.mesh_cache, '--out', A.out] + ([] if FAST_RASTER else ['--no-fast']))
+    log('glim_build.py 시작 (별도 프로세스)')
+else:
+    groups, meshes = builder.write()
+    stats.update(builder.stats)
+    log('meshes.bin 쓰기 끝')
 
-    for key in sorted(tiles):
-        gi = len(groups)
-        gname = f'{key[0]}{key[1]}'
-        g = dict(name=gname, res=group_res(gname, key[1]), albedo_color=[int(round(A.albedo * A.white_gain))] * 3 + [255],
-                 denoise=False, dilate=True, fix_seams=False)
-        g.update(gopts)
-        if key in emission:
-            g['emission'] = f'emission_{gi}.f32'
-            emission[key].astype('<f4').tofile(os.path.join(A.out, g['emission']))
-        groups.append(g)
-        for (name, pos, nrm, uv, idx, flags, uv0) in tiles[key]:
-            put(name, gi, pos, nrm, uv, idx, uv0, **flags)
-    if casters:
-        gi = len(groups)
-        groups.append(dict(name='casters', res=16, discard=True, dilate=False))
-        for (name, pos, nrm, uv, idx, flags, uv0) in casters:
-            put(name, gi, pos, nrm, uv, idx, uv0, fix_seams=False, **flags)
-
-log('meshes.bin 쓰기 끝')
 # ---- 조명 ----------------------------------------------------------------
 LP_DEPTH = ('Transmission Depth', 'Ray Depth', 'Diffuse Depth', 'Glossy Depth', 'Transparent Depth')
 
@@ -1024,6 +866,17 @@ for e in lights:
     if e.get('name') != 'world_sun':   # 하늘 태양은 위에서 이미 곱함
         e['color'] = (np.array(e['color']) * A.white_gain).tolist()
 stats['white_gain'] = A.white_gain
+
+if build_proc is not None:
+    t_wait = time.time()
+    if build_proc.wait() != 0:
+        raise SystemExit('glim_build.py 가 실패했다 (위 로그 참고)')
+    log(f'glim_build.py 끝 (기다린 시간 {time.time() - t_wait:.1f}초)')
+    res = json.load(open(os.path.join(A.mesh_cache, 'build_result.json')))
+    groups, meshes = res['groups'], res['meshes']
+    alpha_tex[:] = res['alpha_tex']
+    stats.update(res['stats'])
+    stats['build_s'] = res['build_s']
 
 config = {}
 config.update(json.loads(A.config))

@@ -196,8 +196,17 @@ if want space_unwrap && fresh space_unwrap "$K_SU" "$SW/space_unwrap.blend"; the
   require_file "$SW/space_unwrap.blend" "space unwrap"
   done_stage space_unwrap "$K_SU"
 fi
+# EB_BLENDER_CHAIN=1 (default): the Blender scripts of the space / furniture prebake that only hand a blend to the next
+# script run in ONE Blender (pipeline/blender_chain.py), so the in-between blends (space_bake_working, space_prebake_white,
+# furniture_prebake, furniture_prebake_white) are neither written nor loaded again. 0 = one Blender per script (old path,
+# old cache keys). eb-uv25 (4.1 M furniture triangles, ext4, 2026-12-08): space prebake 21.8 -> 8.8 s, furniture 46.2 -> 21.8 s,
+# same blend content (meshes, UVs, attributes, materials, scene settings).
+CHAIN="${EB_BLENDER_CHAIN:-1}"
+CHAIN_KEY=()
+if [ "$CHAIN" = 1 ]; then CHAIN_KEY=("chain $(sha1sum "$EB_PIPE/blender_chain.py" | cut -c1-16)"); fi   # not code(): no qa/ copy, its sha1sum fails under set -e
+chain() { "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/blender_chain.py" -- "$@"; }
 K_SP=$(key "$K_SU" "$SW/space_unwrap.blend" "$(code space_lm.py white_materials.py space_repack.py)" "$EB_SPACE_WHITE_GROUP" \
-  "${EB_SPACE_PACK:-grid}" "${EB_SPACE_TEXEL_SCALE:-2.2}" "${EB_SPACE_WHITE_NO_AO:-0}")
+  "${EB_SPACE_PACK:-grid}" "${EB_SPACE_TEXEL_SCALE:-2.2}" "${EB_SPACE_WHITE_NO_AO:-0}" "${CHAIN_KEY[@]}")
 export WHITE_NO_AO="${EB_SPACE_WHITE_NO_AO:-0}"         # 1: space BAKE_WHITE without the AO node (plain white), A/B test
 # EB_SPACE_PACK=udim: space islands x EB_SPACE_TEXEL_SCALE over several 4096 tiles (pipeline/space_repack.py);
 # the layout is saved once in space_uv_pack.npz and reused by the furniture prebake and space.glb
@@ -205,11 +214,17 @@ export SPACE_PACK="${EB_SPACE_PACK:-grid}" SPACE_TEXEL_SCALE="${EB_SPACE_TEXEL_S
 export ATLAS_INSET_PX="${EB_LM_UV_INSET_PX:-0}"           # qa/glb_atlas_check.py allows the web UV inset
 if want space_prebake && fresh space_prebake "$K_SP" "$P/space_prebake_4k_white.blend"; then
   rm -f "$SPACE_UV_CACHE"
+  if [ "$CHAIN" = 1 ]; then
+    step space_prebake chain LM_PREBAKE_ONLY=1 "$EB_PIPE/space_lm.py" bake - "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT" :: \
+      "$EB_PIPE/white_materials.py" "$SW/space_bake_working.blend" "$P/space_prebake_white.blend" ${EB_SPACE_WHITE_GROUP:+"$EB_SPACE_WHITE_GROUP"} :: \
+      "$EB_PIPE/space_repack.py" "$P/space_prebake_white.blend" "$P/space_prebake_4k_white.blend"
+  else
   step space_prebake env LM_PREBAKE_ONLY=1 "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/space_lm.py" -- \
     bake - "$SW" "$SOUT" "$EB_SIMPLEBAKE_PARENT"
   step space_white blender --python "$EB_PIPE/white_materials.py" -- "$SW/space_bake_working.blend" "$P/space_prebake_white.blend" \
     ${EB_SPACE_WHITE_GROUP:+"$EB_SPACE_WHITE_GROUP"}
   step space_repack blender --python "$EB_PIPE/space_repack.py" -- "$P/space_prebake_white.blend" "$P/space_prebake_4k_white.blend"
+  fi
   require_file "$P/space_prebake_4k_white.blend" "space prebake"
   done_stage space_prebake "$K_SP"
 fi
@@ -357,14 +372,22 @@ if want web && fresh web_prepare "$K_WG" "$WEB/furniture_high.glb" "$WEB/manifes
   fi
 fi
 
-K_FP=$(key "$K_RP" "$K_SP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)")
+K_FP=$(key "$K_RP" "$K_SP" "$(code furn_lm.py white_materials.py normals_fix.py space_repack.py)" "${CHAIN_KEY[@]}")
 if want furn_prebake && fresh furn_prebake "$K_FP" "$P/furniture_prebake_nf.blend"; then
+  if [ "$CHAIN" = 1 ]; then
+    step furn_prebake chain FURN_MODE=high LM_TILE=4096 LM_SAVE_PREBAKE="$P/furniture_prebake.blend" LM_PREBAKE_ONLY=1 \
+      "$EB_PIPE/furn_lm.py" bake "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY" :: \
+      "$EB_PIPE/white_materials.py" "$P/furniture_prebake.blend" "$P/furniture_prebake_white.blend" :: \
+      LM_SMART_NORMALS=0 "$EB_PIPE/normals_fix.py" "$P/furniture_prebake_white.blend" "$P/furniture_prebake_nf.blend" x :: \
+      "$EB_PIPE/space_repack.py" "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_nf.blend"
+  else
   step furn_prebake env FURN_MODE=high LM_TILE=4096 LM_SAVE_PREBAKE="$P/furniture_prebake.blend" LM_PREBAKE_ONLY=1 \
     "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/furn_lm.py" -- bake "$SW" "$FW" "$FOUT" "$EB_SIMPLEBAKE_PARENT" "$POLICY"
   step furn_white blender --python "$EB_PIPE/white_materials.py" -- "$P/furniture_prebake.blend" "$P/furniture_prebake_white.blend"
   step furn_normals env LM_SMART_NORMALS=0 "$EB_BLENDER" -b --python-exit-code 1 --python "$EB_PIPE/normals_fix.py" -- \
     "$P/furniture_prebake_white.blend" "$P/furniture_prebake_nf.blend" x
   step furn_space_repack blender --python "$EB_PIPE/space_repack.py" -- "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_nf.blend"
+  fi
   rm -f "$P"/*.blend1
   done_stage furn_prebake "$K_FP"
 fi
@@ -481,7 +504,7 @@ K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py pag
   "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
-  GLIM_KEY="glim $(code glim_export.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1}"
+  GLIM_KEY="glim $(code glim_export.py glim_build.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1} export_mode=${EB_GLIM_EXPORT:-}"
   K_BS=$(key "$K_BS" "$GLIM_KEY")
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
@@ -535,12 +558,17 @@ if [ "$USE_GLIM" = 1 ]; then
         "$EB_SPACE_SAMPLES" LM_SKIP_COMBINED=1 LM_ALPHA_SHEET=0
     fi
     GLIM_SAMPLES="${EB_GLIM_SAMPLES:-32}"
+    # EB_GLIM_EXPORT=cache: Blender writes only the mesh arrays to a cache; pipeline/glim_build.py (no Blender) builds meshes.bin
+    # in a second process while Blender renders the sky. Default: everything inside Blender, as before. Output is byte-identical.
+    GLIM_EXPORT_OPTS=()
+    [ "${EB_GLIM_EXPORT:-}" = cache ] && GLIM_EXPORT_OPTS=(--mesh-cache "$R/glim/mesh_cache")
     step glim_export "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/glim_export.py" -- \
-      --out "$R/glim/scene" --uv SimpleBake --res "$GLIM_FURN_PX" --res-prefix "S=$GLIM_SPACE_PX,F=$GLIM_FURN_PX" \
+      "${GLIM_EXPORT_OPTS[@]}" --out "$R/glim/scene" --uv SimpleBake --res "$GLIM_FURN_PX" --res-prefix "S=$GLIM_SPACE_PX,F=$GLIM_FURN_PX" \
       --group-tag Space_Lightmap=S,Furniture_High=F --world-pano "${EB_GLIM_WORLD_PANO:-2048}" --white-gain "${EB_GLIM_WHITE_GAIN:-0.962}" \
       --alpha-sheet "$RAW/Furniture_High_alpha.{tile}.png" \
       --config "{\"direct_light_samples\":$GLIM_SAMPLES,\"indirect_samples\":$GLIM_SAMPLES,\"direct_emission_samples\":$GLIM_SAMPLES,\"indirect_clamp\":${EB_GLIM_CLAMP:-25}}" \
       --group-opts "{\"denoise\":$GLIM_DENOISE,\"fix_seams\":true}"
+    rm -rf "$R/glim/mesh_cache"                         # the mesh cache is as large as meshes.bin: not needed after the export
     step glim_bake glim_bake_run
     echo "$GLIM_DENOISE" > "$R/glim/denoised"             # what this bake really did: a later `--from denoise` run trusts this, not today's setting
     done_stage bake_space "$K_BS"
