@@ -35,6 +35,12 @@ JOBS = int(os.environ.get('WEB_JOBS', 8))
 if not os.environ.get('WEB_ASSET_STORE'):
     raise SystemExit('web_opt: set WEB_ASSET_STORE (content-addressed KTX2 store for material textures)')
 STORE = Path(os.environ['WEB_ASSET_STORE'])
+# WEB_ENC_FAST=1: (a) a mobile texture that would be the same size as the full one is copied instead of encoded again
+# (byte-identical output: dev YZxm 7 of 9 lightmap sheets, 33 s of CPU), (b) biggest sources are encoded first.
+# WEB_MIP_FILTER=<name>: toktx mipmap filter (default: toktx's lanczos4). Changes the pixels of every mip level, so it is
+# off unless named; box is ~35 % faster on the 4096 sheets but its mips differ (L1 PSNR 38-55 dB vs lanczos4).
+ENC_FAST = os.environ.get('WEB_ENC_FAST') == '1'
+MIP_FILTER = ['--filter', os.environ['WEB_MIP_FILTER']] if os.environ.get('WEB_MIP_FILTER') else []
 ENC_VERSION = 'etc1s-q160|uastc2-z18|m512|v1'
 STATS = {'store_hit': 0, 'store_miss': 0}
 # Shared copy of STORE in S3 (WEB_ASSET_STORE_S3 = '<bucket>/<prefix>', set by tools/bake_project.sh). A queue worker
@@ -292,13 +298,17 @@ def encode(rel):
         # Change only the lossless wrapper for lightmaps. Material cache keys and UASTC blocks stay the same.
         zstd_level = '3' if kind[rel] in ('lightmap', 'combined') else '18'
         enc = ['--encode', 'uastc', '--uastc_quality', '2', '--zcmp', zstd_level, '--assign_oetf', 'linear']
-    run([TOKTX, '--t2', '--genmipmap', '--lower_left_maps_to_s0t0', *enc, str(out), str(tmp)])
+    run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc, str(out), str(tmp)])
     if kind[rel] == 'combined':
         mw, mh = Image.open(tmp).size
         k = min(1.0, COMB_MOBILE_PX / max(mw, mh))
         if k < 1.0:
             Image.open(tmp).resize((int(mw * k) // 4 * 4, int(mh * k) // 4 * 4), Image.LANCZOS).save(tmp)
-        run([TOKTX, '--t2', '--genmipmap', '--lower_left_maps_to_s0t0', *enc, str(mob), str(tmp)])
+            run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc, str(mob), str(tmp)])
+        elif ENC_FAST:
+            shutil.copyfile(out, mob)      # same pixels, same settings: the encoder would write the same file
+        else:
+            run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc, str(mob), str(tmp)])
     elif kind[rel] != 'lightmap':
         # mobile: material textures at most 512 px (_m.ktx2), lightmaps stay 1K
         mw, mh = Image.open(tmp).size
@@ -306,8 +316,11 @@ def encode(rel):
         if k < 1.0:
             m4 = (max(4, int(mw * k) // 4 * 4), max(4, int(mh * k) // 4 * 4))
             Image.open(tmp).resize(m4, Image.LANCZOS).save(tmp)
-        run([TOKTX, '--t2', '--genmipmap', '--lower_left_maps_to_s0t0', *enc,
-             str(srcp.with_name(srcp.stem + '_m.ktx2')), str(tmp)])
+        if k >= 1.0 and ENC_FAST:
+            shutil.copyfile(out, mob)
+        else:
+            run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc,
+                 str(srcp.with_name(srcp.stem + '_m.ktx2')), str(tmp)])
     tmp.unlink()
     if key:
         sd = STORE / key[:2] / key
@@ -321,7 +334,8 @@ def encode(rel):
 
 done = {}
 with cf.ThreadPoolExecutor(JOBS) as ex:
-    for rel, r in ex.map(encode, sorted(kind)):
+    order = sorted(kind, key=lambda r: -(WEB / r).stat().st_size if (WEB / r).exists() else 0) if ENC_FAST else sorted(kind)
+    for rel, r in ex.map(encode, order):
         if r:
             done[rel] = r
 tot = lambda i, sel: round(sum(v[i] for k, v in done.items() if sel(k)) / 1e6, 1)
