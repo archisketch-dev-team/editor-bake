@@ -506,6 +506,13 @@ if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
   GLIM_KEY="glim $(code glim_export.py glim_build.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1} export_mode=${EB_GLIM_EXPORT:-}"
   K_BS=$(key "$K_BS" "$GLIM_KEY")
+  # EB_GLIM_ORIENT=glim: no Cycles orient probe; pipeline/glim_orient.py measures both sides with a low-res two-sided GLIM probe,
+  # takes the same region vote as orient_probe.py and flips the windings in the mesh cache (no Blender). The final bake stays one-sided.
+  GLIM_ORIENT_ENV=(LM_ORIENT=1 LM_PROBE_PX=512)
+  if [ "${EB_GLIM_ORIENT:-cycles}" = glim ]; then
+    GLIM_ORIENT_ENV=()
+    GLIM_KEY="$GLIM_KEY orient=glim $(code glim_orient.py) ${EB_GLIM_ORIENT_PX:-512} ${EB_GLIM_ORIENT_SAMPLES:-16} ${EB_GLIM_ORIENT_LEAK:-0} $(sha1sum "${EB_GLIM_ORIENT_BIN:-$EB_GLIM_BIN}" 2>/dev/null | cut -c1-12 || true)"
+  fi
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
 is_cached() {  # <stage> <key> <outputs...>: true = last run had this key and its outputs exist (no log)
@@ -551,7 +558,7 @@ if [ "$USE_GLIM" = 1 ]; then
     ln -sf "$P/furniture_prebake_nf.blend" "$P/furniture_prebake_in.blend"
     # Cycles setup only (LM_SKIP_COMBINED): orient inside-out faces, mark open sheets (lm_sheet), bake the opacity sheet
     step glim_setup bake_obj furniture_setup "$P/furniture_prebake_in.blend" "$P/furniture_prebake_combined.blend" Furniture_High \
-      "$EB_FURN_SAMPLES" LM_SKIP_COMBINED=1 LM_ORIENT=1 LM_PROBE_PX=512 LM_ALPHA_SHEET="$ALPHA_MODE"
+      "$EB_FURN_SAMPLES" LM_SKIP_COMBINED=1 "${GLIM_ORIENT_ENV[@]}" LM_ALPHA_SHEET="$ALPHA_MODE"
     if [ "${EB_ISLAND_SMOOTH:-0}" = space ] || [ "${EB_ISLAND_SMOOTH:-0}" = all ]; then     # island_smooth reads this blend
       ln -sf "$P/space_prebake_4k_white.blend" "$P/space_prebake_in.blend"
       step glim_setup_space bake_obj space_setup "$P/space_prebake_in.blend" "$P/space_prebake_combined.blend" Space_Lightmap \
@@ -561,14 +568,21 @@ if [ "$USE_GLIM" = 1 ]; then
     # EB_GLIM_EXPORT=cache: Blender writes only the mesh arrays to a cache; pipeline/glim_build.py (no Blender) builds meshes.bin
     # in a second process while Blender renders the sky. Default: everything inside Blender, as before. Output is byte-identical.
     GLIM_EXPORT_OPTS=()
-    [ "${EB_GLIM_EXPORT:-}" = cache ] && GLIM_EXPORT_OPTS=(--mesh-cache "$R/glim/mesh_cache")
+    { [ "${EB_GLIM_EXPORT:-}" = cache ] || [ "${EB_GLIM_ORIENT:-cycles}" = glim ]; } && GLIM_EXPORT_OPTS=(--mesh-cache "$R/glim/mesh_cache")
     step glim_export "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/glim_export.py" -- \
       "${GLIM_EXPORT_OPTS[@]}" --out "$R/glim/scene" --uv SimpleBake --res "$GLIM_FURN_PX" --res-prefix "S=$GLIM_SPACE_PX,F=$GLIM_FURN_PX" \
       --group-tag Space_Lightmap=S,Furniture_High=F --world-pano "${EB_GLIM_WORLD_PANO:-2048}" --white-gain "${EB_GLIM_WHITE_GAIN:-0.962}" \
       --alpha-sheet "$RAW/Furniture_High_alpha.{tile}.png" \
       --config "{\"direct_light_samples\":$GLIM_SAMPLES,\"indirect_samples\":$GLIM_SAMPLES,\"direct_emission_samples\":$GLIM_SAMPLES,\"indirect_clamp\":${EB_GLIM_CLAMP:-25}}" \
       --group-opts "{\"denoise\":$GLIM_DENOISE,\"fix_seams\":true}"
-    rm -rf "$R/glim/mesh_cache"                         # the mesh cache is as large as meshes.bin: not needed after the export
+    if [ "${EB_GLIM_ORIENT:-cycles}" = glim ]; then
+      ORIENT_PY="${EB_POST_PYTHON:-$(ls "$(dirname "$(readlink -f "$EB_BLENDER")")"/*/python/bin/python3.[0-9]* 2>/dev/null | head -1)}"
+      step glim_orient "$ORIENT_PY" "$EB_PIPE/glim_orient.py" --cache "$R/glim/mesh_cache" --scene "$R/glim/scene" \
+        --bin "${EB_GLIM_ORIENT_BIN:-$EB_GLIM_BIN}" --work "$R/glim/orient" --probe-px "${EB_GLIM_ORIENT_PX:-512}" \
+        --samples "${EB_GLIM_ORIENT_SAMPLES:-16}" --leak "${EB_GLIM_ORIENT_LEAK:-0}" --report "$QAD/glim_orient.json"
+      rm -rf "$R/glim/orient/scene"
+    fi
+    [ "${EB_GLIM_KEEP_CACHE:-0}" = 1 ] || rm -rf "$R/glim/mesh_cache"   # the mesh cache is as large as meshes.bin: not needed after the export
     step glim_bake glim_bake_run
     echo "$GLIM_DENOISE" > "$R/glim/denoised"             # what this bake really did: a later `--from denoise` run trusts this, not today's setting
     done_stage bake_space "$K_BS"

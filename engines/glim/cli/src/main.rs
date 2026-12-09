@@ -188,6 +188,9 @@ struct MeshRef {
     no_shadows: bool,
     #[serde(default)]
     backface_gi: bool,
+    /// 뒷면 텍셀도 굽는다(Lightmap-<번호>_Back.exr). 뒷면 GI는 켜지 않는다
+    #[serde(default)]
+    two_sided: bool,
     #[serde(default)]
     emissive: bool,
     #[serde(default)]
@@ -460,6 +463,7 @@ fn main() {
             transmission: m.transmission,
             emission_multiplier: m.emission_multiplier,
             shadow_terminator: true,
+            two_sided_texels: m.two_sided,
         };
         app_add_mesh(app, mesh);
         n_vert += nv as u64;

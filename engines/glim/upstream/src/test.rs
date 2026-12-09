@@ -465,6 +465,7 @@ mod tests {
                     transmission: 0.0,
                     emission_multiplier: 0.0,
                     shadow_terminator: true,
+                    two_sided_texels: false,
                 };
                 app_add_mesh(app, mesh);
             }

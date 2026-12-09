@@ -211,6 +211,7 @@ pub fn decompact_diffuse(
     mesh: &Mesh,
     group: &LightmapGroup,
     l0: bool,
+    back: bool,
 ) {
     let texels = &all.visibility;
     let coverage = &all.coverage;
@@ -225,8 +226,12 @@ pub fn decompact_diffuse(
     // offsets are in units of all texels, back faces included
     let diffuse_offset = if l0 { texels.len() } else { 0 };
 
-    // editor-bake-Vulkan: 이 그룹의 앞면 텍셀 구간만 읽는다
-    let (range_start, range_end) = all.group_ranges.get(group_id as usize).copied().unwrap_or((0, all.front_count));
+    // editor-bake-Vulkan: 이 그룹의 앞면(back이면 양면 GI 삼각형의 뒷면) 텍셀 구간만 읽는다
+    let (range_start, range_end) = if back {
+        all.back_group_ranges.get(group_id as usize).copied().unwrap_or((0, 0))
+    } else {
+        all.group_ranges.get(group_id as usize).copied().unwrap_or((0, all.front_count))
+    };
 
     for compacted_index in range_start..range_end {
         let texel = &texels[compacted_index];
@@ -810,6 +815,8 @@ pub struct Texels {
     pub front_count: usize,
     /// editor-bake-Vulkan: 그룹별 앞면 텍셀 구간 [start, end)
     pub group_ranges: Vec<(usize, usize)>,
+    /// editor-bake-Vulkan: 그룹별 뒷면 텍셀 구간 [start, end) (backface_gi 삼각형만, 없으면 (0, 0))
+    pub back_group_ranges: Vec<(usize, usize)>,
     // corresponds to each lightmap group
     // pub coverage_counts: Vec<Vec<u8>>,
 }
@@ -900,27 +907,31 @@ pub fn rasterize_texels(
 
     // editor-bake-Vulkan: 앞면 텍셀은 (그룹, 셀) 순으로 정렬돼 있다 → 그룹마다 연속 구간을 기록해
     // decompact가 자기 그룹 텍셀만 읽게 한다 (원래: 그룹마다 전체 텍셀을 훑음)
-    let mut group_ranges = vec![(0usize, 0usize); groups.len()];
-    {
-        let mut i = 0;
-        while i < front_count {
+    let ranges = |visibility: &[VisibilityTexel], from: usize, to: usize| {
+        let mut r = vec![(0usize, 0usize); groups.len()];
+        let mut i = from;
+        while i < to {
             let g = texel_group(mesh, &visibility[i]);
             let start = i;
-            while i < front_count && texel_group(mesh, &visibility[i]) == g {
+            while i < to && texel_group(mesh, &visibility[i]) == g {
                 i += 1;
             }
-            if (g as usize) < group_ranges.len() {
-                group_ranges[g as usize] = (start, i);
+            if (g as usize) < r.len() {
+                r[g as usize] = (start, i);
             }
         }
-    }
+        r
+    };
+    let group_ranges = ranges(&visibility, 0, front_count);
 
     // back faces of double sided GI triangles, appended after the front texels
     // so the bounces can cache their lighting too
     select(&mut visibility, &mut coverage, &|t| {
         let vertex_index = mesh.indices[t.primitive_id as usize * 3];
-        mesh.vertices[vertex_index as usize].backface_gi()
+        mesh.vertices[vertex_index as usize].back_texels()
     });
+    // 뒷면 텍셀도 (그룹, 셀) 순서다
+    let back_group_ranges = ranges(&visibility, front_count, visibility.len());
 
     // todo set coverage to 1.0 for texels with only one triangle
     // for higher precision when decompacting
@@ -932,6 +943,7 @@ pub fn rasterize_texels(
         coverage,
         front_count,
         group_ranges,
+        back_group_ranges,
         // coverage_counts,
     }
 }

@@ -2870,6 +2870,7 @@ fn render_lightmaps(app: &mut Glim) {
             &app.gpu_mesh.merged_mesh,
             &group,
             app.config.lightmap_mode == LightmapMode::CombinedSH,
+            false,
         );
         let elapsed = start.elapsed().as_secs_f32();
         bench.push(("Diffuse Decompact", elapsed));
@@ -2910,6 +2911,34 @@ fn render_lightmaps(app: &mut Glim) {
             }));
             if jobs.len() >= TAIL_JOBS {
                 bench.extend(jobs.pop_front().unwrap().join().unwrap());
+            }
+            // editor-bake-Vulkan: 양면 GI(backface_gi) 삼각형의 뒷면 조명을 같은 UV로 Lightmap-<번호>_Back.exr 에 쓴다.
+            // 앞면과 같은 노이즈 제거·dilate·이음매·채우기를 거친다. 뒷면 텍셀이 없는 그룹은 쓰지 않는다(원래 동작 그대로).
+            let (bs, be) = texels.back_group_ranges.get(group_index).copied().unwrap_or((0, 0));
+            if be > bs {
+                decompact_diffuse(&mut buffer, &texels, &readback_buffer_slice, &app.gpu_mesh.merged_mesh, &group, false, true);
+                if settings.denoise {
+                    if settings.dilate {
+                        dilate_texture(&mut buffer, &mut mask, resolution, DILATE_DENOISE);
+                    }
+                    if let Some(oidn) = &oidn {
+                        oidn.denoise(&mut buffer, resolution, resolution, false);
+                    }
+                }
+                let back_path = app.output_dir.join(format!("Lightmap-{}_Back.exr", group_index));
+                let mut job_buffer = mem::replace(&mut buffer, vec![Vec4::ZERO; max_resolution * max_resolution]);
+                let seams = &app.seams;
+                let seams_debug = app.config.seams_debug;
+                // 표면 자기 방출도 더한다 (Cycles 메시 방출은 양면, 예전 뒷면 복사본도 방출을 가졌다)
+                let emissive_multiplier = app.config.emissive_multiplier;
+                jobs.push_back(scope.spawn(move || {
+                    let mut job_mask = vec![false; max_resolution * max_resolution];
+                    let mut job_copy = vec![Vec4::ZERO; max_resolution * max_resolution];
+                    finish_diffuse(&mut job_buffer, &mut job_mask, &mut job_copy, group, group_index, seams, seams_debug, &back_path, emissive_multiplier)
+                }));
+                if jobs.len() >= TAIL_JOBS {
+                    bench.extend(jobs.pop_front().unwrap().join().unwrap());
+                }
             }
             continue;
         }

@@ -53,6 +53,10 @@ pub struct FfiMesh {
 
     /// smooth surface shadow ray offset (Cycles shadow terminator geometry offset 0.1), off is 0
     pub shadow_terminator: bool,
+
+    /// editor-bake-Vulkan: bakes back-face texels too (output Lightmap-<n>_Back.exr) without backface GI:
+    /// rays that hit these back faces still count as hitting a back face (leak detection moves samples, no bounce light)
+    pub two_sided_texels: bool,
 }
 
 // must match core.slang
@@ -78,6 +82,8 @@ impl Vertex {
     pub const EMISSIVE_BIT: u8 = 1 << 1;
     pub const FIX_SEAMS_BIT: u8 = 1 << 2;
     pub const SHADOW_TERMINATOR_BIT: u8 = 1 << 3;
+    /// editor-bake-Vulkan: CPU only (raster), the shaders read bits 0-3
+    pub const TWO_SIDED_TEXELS_BIT: u8 = 1 << 4;
 
     #[inline]
     pub fn decode_normal(&self) -> Vec3 {
@@ -102,6 +108,12 @@ impl Vertex {
     #[inline]
     pub fn backface_gi(&self) -> bool {
         (self.flags & Vertex::BACKFACE_GI_BIT) != 0
+    }
+
+    /// back-face texels are baked for this triangle (backface GI or two sided texels)
+    #[inline]
+    pub fn back_texels(&self) -> bool {
+        (self.flags & (Vertex::BACKFACE_GI_BIT | Vertex::TWO_SIDED_TEXELS_BIT)) != 0
     }
 
     #[inline]
@@ -272,6 +284,7 @@ impl Mesh {
         let lightmap_group = mesh.lightmap_group as u8;
         let backface_gi = mesh.backface_gi;
         let shadow_terminator = mesh.shadow_terminator;
+        let two_sided_texels = mesh.two_sided_texels;
 
         self.vertices.reserve(vertex_count);
         self.tangents.reserve(vertex_count);
@@ -293,6 +306,9 @@ impl Mesh {
             }
             if shadow_terminator {
                 flags |= Vertex::SHADOW_TERMINATOR_BIT;
+            }
+            if two_sided_texels {
+                flags |= Vertex::TWO_SIDED_TEXELS_BIT;
             }
 
             let mut uv = lightmap_uvs[i];

@@ -121,7 +121,10 @@ void main(uint3 threadID: SV_DispatchThreadID)
             {
                 Surface hitSurf = Surface::Get(hit.primitiveID, hit.bary, true);
 
-                if (hitSurf.backfaceGI)
+                // editor-bake-Vulkan: a front texel treats two sided texel triangles (flag bit 4) like one sided
+                // geometry, so a front texel that sees their back faces is still moved out (as without backface GI)
+                bool twoSidedFront = frontFace && (TriangleVertices(hit.primitiveID)[0].GetFlags() & (1u << 4)) != 0u;
+                if (hitSurf.backfaceGI && !twoSidedFront)
                 {
                     continue;
                 }
