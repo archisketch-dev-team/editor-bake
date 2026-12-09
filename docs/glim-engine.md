@@ -30,6 +30,7 @@ denoise      GLIM이 이미 노이즈를 지웠으면 그대로 복사 (EB_GLIM_
 | `EB_GLIM_SAMPLES` | 32 | 직접광·방출·반사광 표본 수 |
 | `EB_GLIM_CLAMP` | 25 | 반사광 표본 한도. 운영 Cycles `clamp_indirect=10`과 같은 밝기 (아래) |
 | `EB_GLIM_EXPORT_FAST` | 1 | 0이면 glim_export 의 발광 삼각형 그리기를 예전 구현(삼각형마다 반복)으로 되돌린다. 결과는 바이트 단위로 같다(pipeline/glim_raster.py) |
+| `EB_GLIM_EXPORT` | cache | 메시 처리를 Blender 밖 `pipeline/glim_build.py` 로 돌린다. `blender` 이면 예전처럼 Blender 안에서 모두 처리한다. 결과는 바이트 단위로 같다 |
 | `EB_GLIM_DENOISE` | 1 | GLIM 안에서 OIDN RTLightmap. 0이면 노이즈를 그대로 두고 기존 `EB_DENOISE_FILTER`가 처리 |
 | `EB_GLIM_WHITE_GAIN` | 0.962 | 운영 흰 재질(거칠기 0.5 Principled)이 람베르트보다 어두운 만큼 |
 | `EB_GLIM_WORLD_PANO` | 2048 | 하늘을 큐브맵으로 만들 때 파노라마 가로 픽셀 |

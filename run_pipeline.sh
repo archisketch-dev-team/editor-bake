@@ -504,7 +504,7 @@ K_BF=$(key "$K_FP" "$(code combined_setup.py orient_probe.py orient_parts.py pag
   "${EB_PAGE_HEAVY_FACES:-8000000}" "${EB_GPU_IDS:-0}" "$FOUT/report_furn_items_high.json")
 if [ "$USE_GLIM" = 1 ]; then
   [ "${EB_GLIM_DENOISE:-1}" = 1 ] && GLIM_DENOISE=true || GLIM_DENOISE=false
-  GLIM_KEY="glim $(code glim_export.py glim_build.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1} export_mode=${EB_GLIM_EXPORT:-}"
+  GLIM_KEY="glim $(code glim_export.py glim_build.py glim_raster.py glim_run.py glim_calibration.json) $(sha1sum "$EB_GLIM_BIN" 2>/dev/null | cut -c1-12 || true) ${EB_GLIM_SAMPLES:-32} ${EB_GLIM_CLAMP:-25} $GLIM_DENOISE $GLIM_SPACE_PX $GLIM_FURN_PX ${EB_GLIM_WHITE_GAIN:-0.962} ${EB_GLIM_WORLD_PANO:-2048} ${EB_ISLAND_SMOOTH:-0} export_fast=${EB_GLIM_EXPORT_FAST:-1} export_mode=${EB_GLIM_EXPORT:-cache}"
   K_BS=$(key "$K_BS" "$GLIM_KEY")
   K_BF=$(key "$K_BF" "$GLIM_KEY")
 fi
@@ -558,10 +558,11 @@ if [ "$USE_GLIM" = 1 ]; then
         "$EB_SPACE_SAMPLES" LM_SKIP_COMBINED=1 LM_ALPHA_SHEET=0
     fi
     GLIM_SAMPLES="${EB_GLIM_SAMPLES:-32}"
-    # EB_GLIM_EXPORT=cache: Blender writes only the mesh arrays to a cache; pipeline/glim_build.py (no Blender) builds meshes.bin
-    # in a second process while Blender renders the sky. Default: everything inside Blender, as before. Output is byte-identical.
+    # EB_GLIM_EXPORT=cache (default): Blender writes only the mesh arrays to a cache; pipeline/glim_build.py (no Blender) builds
+    # meshes.bin in a second process while Blender renders the sky. EB_GLIM_EXPORT=blender: everything inside Blender, as before.
+    # Output is byte-identical.
     GLIM_EXPORT_OPTS=()
-    [ "${EB_GLIM_EXPORT:-}" = cache ] && GLIM_EXPORT_OPTS=(--mesh-cache "$R/glim/mesh_cache")
+    [ "${EB_GLIM_EXPORT:-cache}" = cache ] && GLIM_EXPORT_OPTS=(--mesh-cache "$R/glim/mesh_cache")
     step glim_export "$EB_BLENDER" -b --python-exit-code 1 "$P/furniture_prebake_combined.blend" --python "$EB_PIPE/glim_export.py" -- \
       "${GLIM_EXPORT_OPTS[@]}" --out "$R/glim/scene" --uv SimpleBake --res "$GLIM_FURN_PX" --res-prefix "S=$GLIM_SPACE_PX,F=$GLIM_FURN_PX" \
       --group-tag Space_Lightmap=S,Furniture_High=F --world-pano "${EB_GLIM_WORLD_PANO:-2048}" --white-gain "${EB_GLIM_WHITE_GAIN:-0.962}" \
