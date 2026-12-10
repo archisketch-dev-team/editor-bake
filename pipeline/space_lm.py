@@ -171,6 +171,111 @@ def orient_into_rooms(parts):
     return stats
 
 
+def orient_closed_constructions(parts):
+    """Turn closed construction solids (a column built from molecule- panels) outward; a bake shades the normal side.
+
+    orient_into_rooms leaves construction finishes as they come, and a column's panels can come facing its inside:
+    an office scene (2026-12-10): both wooden columns near one wall baked black on every side (old and GLIM bakes alike)
+    because each of their faces looked into the column. Panels that touch each other (corners within CLOSE_GAP)
+    form a shell; in a shell that closes a volume (|signed volume| over half its box) every face that looks into
+    the solid is reversed. Open panels (a wall finish, a floor tile) enclose nothing and stay as they are.
+    LM_ORIENT_CONSTRUCTIONS=0 skips this.
+    """
+    if os.environ.get('LM_ORIENT_CONSTRUCTIONS', '1') != '1':
+        return {'skipped': True}
+    import bmesh
+    from mathutils import Vector, kdtree
+    from mathutils.bvhtree import BVHTree
+    CLOSE_GAP = 0.5                                   # scene units (10 cm): 5 cm
+    objs = [o for o in parts if o.name.startswith(CONSTRUCTION_FINISHES) and len(o.data.polygons)]
+    stats = {'objects': len(objs), 'shells': 0, 'closed': 0, 'reversed_shells': 0, 'reversed_faces': 0}
+    if not objs:
+        return stats
+    verts, owner = [], []                             # world vertex, object index
+    for k, o in enumerate(objs):
+        mw = o.matrix_world
+        for v in o.data.vertices:
+            verts.append(mw @ v.co); owner.append(k)
+    tree = kdtree.KDTree(len(verts))
+    for i, v in enumerate(verts):
+        tree.insert(v, i)
+    tree.balance()
+    parent = list(range(len(objs)))
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for i, v in enumerate(verts):
+        for _co, j, _d in tree.find_range(v, CLOSE_GAP):
+            a, b = root(owner[i]), root(owner[j])
+            if a != b:
+                parent[b] = a
+    shells = {}
+    for k in range(len(objs)):
+        shells.setdefault(root(k), []).append(k)
+    stats['shells'] = len(shells)
+    for members in shells.values():
+        pts = [np.array([o.matrix_world @ v.co for v in o.data.vertices]) for o in (objs[k] for k in members)]
+        allp = np.concatenate(pts)
+        c = allp.mean(0)
+        vol = 0.0
+        for k, P in zip(members, pts):
+            for p in objs[k].data.polygons:
+                q = P[list(p.vertices)] - c
+                for t in range(1, len(q) - 1):
+                    vol += float(np.dot(q[0], np.cross(q[t], q[t + 1]))) / 6
+        ext = allp.max(0) - allp.min(0)
+        box = float(ext[0] * ext[1] * ext[2])
+        if box <= 0 or abs(vol) < 0.5 * box:
+            continue
+        stats['closed'] += 1
+        # Per face, as the panels of one column can disagree (its top faced out, its sides in): a ray from the face
+        # along its normal leaves a closed shell after an even number of the shell's faces, so an odd count means
+        # the face looks into the solid.
+        sv, sf = [], []
+        for k, P in zip(members, pts):
+            for p in objs[k].data.polygons:
+                sf.append([len(sv) + i for i in range(len(p.vertices))])
+                sv += [Vector(P[i]) for i in p.vertices]
+        shell = BVHTree.FromPolygons(sv, sf)
+        flipped = 0
+        for k, P in zip(members, pts):
+            o = objs[k]
+            bm = bmesh.new()
+            bm.from_mesh(o.data)
+            mw = o.matrix_world
+            flip = []
+            for f in bm.faces:
+                wp = [mw @ v.co for v in f.verts]
+                n = (wp[1] - wp[0]).cross(wp[2] - wp[0])
+                for i in range(3, len(wp)):
+                    n += (wp[i - 1] - wp[0]).cross(wp[i] - wp[0])
+                if n.length == 0:
+                    continue
+                n.normalize()
+                o_ = sum(wp, Vector()) / len(wp) + n * 1e-3
+                hits = 0
+                while hits < 64:
+                    loc = shell.ray_cast(o_, n)[0]
+                    if loc is None:
+                        break
+                    hits += 1
+                    o_ = loc + n * 1e-3
+                if hits % 2:
+                    flip.append(f)
+            if flip:
+                bmesh.ops.reverse_faces(bm, faces=flip)
+                bm.to_mesh(o.data)
+                flipped += len(flip)
+            bm.free()
+        if flipped:
+            stats['reversed_shells'] += 1
+            stats['reversed_faces'] += flipped
+    return stats
+
+
 def _pack_glim_group(space, group, count):
     """Pack the faces flagged in `group` (bool per polygon) into `count` tiles from tile 0 with GLIM's packer (object mode).
     Islands keep their relative scale, may turn by 90 degrees and never touch a tile border. Raises when no layout fits."""
@@ -220,6 +325,8 @@ def unwrap():
     bpy.ops.object.parent_clear(type='CLEAR_KEEP_TRANSFORM')
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
     report['flipped_faces'] = orient_into_rooms(parts)
+    report['closed_constructions'] = orient_closed_constructions(parts)
+    print('SPACE_LM closed_constructions', report['closed_constructions'], flush=True)
     # Ceilings in one plane over the same area shade each other black in the bake (see ceiling_ties).
     report['ceiling_ties'] = ceiling_ties.separate(parts, ceiling_kind)
     print('SPACE_LM ceiling_ties', report['ceiling_ties'], flush=True)
