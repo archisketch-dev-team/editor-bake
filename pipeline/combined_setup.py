@@ -359,30 +359,83 @@ print('SETUP', dst, obj_name, 'materials', len(mats), 'tiles', tiles, 'tile_px',
 def web_alpha_unresolved(materials):
     """Materials whose opacity the web viewer cannot read from the material itself.
     furn_web.high_material reads AP / Alpha as: a value, an image (through reroutes, a colour
-    Mix A input, Separate Color, Normal Map) or image x constant (Math Multiply). The source
-    linked to BAKE_WHITE 'Alpha' is that same AP source (white_materials.py)."""
+    Mix A input, Separate Color, Normal Map) or one image x constants x colour attributes that are 1 on every face
+    of the material (furn_web.alpha_product: nested Math Multiply). The source linked to BAKE_WHITE 'Alpha' is that
+    same AP source (white_materials.py). The rule here follows furn_web.alpha_product: with a stricter one a single
+    window glass (image x vertex alpha x 0.3, which the web reads) baked the opacity sheet of a whole office
+    (300 s, 2026-12-10) and the viewer then read every blend material from it."""
     PASS = {'REROUTE', 'SEPARATE_COLOR', 'SEPRGB', 'SEPARATE_RGB', 'MIX', 'MIX_RGB'}
-    bad = []
-    for m in materials:
-        gn = m.node_tree.nodes.get('BAKE_WHITE')
-        s = gn.inputs['Alpha'] if gn is not None else None
-        if s is None or not s.is_linked:
-            continue
-        n = s.links[0].from_node
-        if n.type == 'MATH' and n.operation == 'MULTIPLY':
-            lk = [i for i in n.inputs[:2] if i.is_linked]
-            if len(lk) != 1:
-                bad.append((m.name, 'MATH')); continue
-            n = lk[0].links[0].from_node
+
+    def image_source(sock):
+        n = sock.links[0].from_node
         hops = 0
         while n.type in PASS and hops < 6:
             ins = [i for i in n.inputs if i.is_linked]
             if not ins:
                 break
             n = ins[0].links[0].from_node; hops += 1
-        if n.type != 'TEX_IMAGE':
-            bad.append((m.name, n.type))
+        return n.type == 'TEX_IMAGE'
+
+    def product(sock, mat, depth=0):
+        """'tex' (one image x constants), 'const' or None (unknown): furn_web.alpha_product"""
+        if not sock.is_linked:
+            return 'const'
+        if depth > 6:
+            return None
+        if image_source(sock):
+            return 'tex'
+        link = sock.links[0]
+        n = link.from_node
+        if n.type == 'ATTRIBUTE' and n.attribute_type == 'GEOMETRY':
+            return 'const' if _colour_attr_is_one(mat, n.attribute_name, link.from_socket.name) else None
+        if n.type == 'VERTEX_COLOR':
+            return 'const' if _colour_attr_is_one(mat, n.layer_name, link.from_socket.name) else None
+        if n.type == 'MATH' and n.operation == 'MULTIPLY':
+            kinds = [product(i, mat, depth + 1) for i in n.inputs[:2]]
+            if None in kinds or kinds.count('tex') > 1:
+                return None
+            return 'tex' if 'tex' in kinds else 'const'
+        return None
+
+    bad = []
+    for m in materials:
+        gn = m.node_tree.nodes.get('BAKE_WHITE')
+        s = gn.inputs['Alpha'] if gn is not None else None
+        if s is None or not s.is_linked:
+            continue
+        if product(s, m) is None:
+            bad.append((m.name, s.links[0].from_node.type))
     return bad
+
+
+def _colour_attr_is_one(mat, attr, out_name):
+    """furn_web.vertex_alpha_is_one: colour attribute attr is 1 (alpha, or rgb) on every face that uses mat."""
+    meshes = [o.data for o in bpy.data.objects if o.type == 'MESH' and mat.name in o.data.materials]
+    if not meshes:
+        return False
+    for mesh in meshes:
+        ca = mesh.color_attributes.get(attr) if attr else mesh.color_attributes.active_color
+        if ca is None or ca.domain not in ('CORNER', 'POINT'):
+            return False
+        slots = [i for i, x in enumerate(mesh.materials) if x is not None and x.name == mat.name]
+        n = len(mesh.polygons)
+        mi = np.empty(n, np.int32); mesh.polygons.foreach_get('material_index', mi)
+        faces = np.isin(mi, slots)
+        if not faces.any():
+            continue
+        px = np.empty(len(ca.data) * 4, np.float32); ca.data.foreach_get('color', px)
+        px = px.reshape(-1, 4)
+        start = np.empty(n, np.int32); mesh.polygons.foreach_get('loop_start', start)
+        total = np.empty(n, np.int32); mesh.polygons.foreach_get('loop_total', total)
+        sel_t = total[faces]
+        idx = np.repeat(start[faces], sel_t) + (np.arange(int(sel_t.sum())) - np.repeat(np.cumsum(sel_t) - sel_t, sel_t))
+        if ca.domain == 'POINT':
+            loops = np.empty(len(mesh.loops), np.int32); mesh.loops.foreach_get('vertex_index', loops)
+            idx = np.unique(loops[idx])
+        ch = px[idx][:, 3] if out_name == 'Alpha' else px[idx][:, :3]
+        if ch.size and ch.min() < .999:
+            return False
+    return True
 
 
 B_ROWS = 3

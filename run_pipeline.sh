@@ -285,6 +285,13 @@ glim_probe_run() {
     tail -n 25 "$EB_LOG_DIR/glim_probe.out" | cut -c1-300; echo "glim-bake cannot bake on this GPU (see logs/glim_probe.log)" >&2; return 1; }
   [ -s "$out/Lightmap-0_Diffuse.exr" ] || { echo "glim-bake wrote no lightmap" >&2; return 1; }
   grep -E 'Using Vulkan Device|ray.?query|Open Image Denoise|OIDN' "$EB_LOG_DIR/glim_probe.out" | cut -c1-200 | head -6
+  # Any Vulkan device bakes (NVIDIA, AMD, Intel, or the CPU as a last resort), but a CPU one is many times slower:
+  # say so in the log and in the published timing (bake_fix_report.glim), never silently (a GPU node whose driver did
+  # not load into the container ends up here).
+  if grep -E 'Using Vulkan Device' "$EB_LOG_DIR/glim_probe.out" | grep -qiE 'llvmpipe|lavapipe|swiftshader|software'; then
+    echo "$(date -Is) WARN: glim-bake runs on a CPU Vulkan device ($(grep -m1 'Using Vulkan Device' "$EB_LOG_DIR/glim_probe.out" | cut -c1-120)): the GPU driver did not load" \
+      | tee -a "$EB_LOG_DIR/pipeline.log" >&2
+  fi
   if [ "${EB_GLIM_DENOISE:-1}" = 1 ]; then
     grep -q 'loaded with device' "$EB_LOG_DIR/glim_probe.out" || { echo "OIDN (libOpenImageDenoise.so.2) did not load: the GLIM denoise would be skipped" >&2; return 1; }
   fi
@@ -534,6 +541,17 @@ if { want bake_space || want bake_furniture; } && [ -f "$FW/furn_unwrap_high.ble
 fi
 # GLIM: one run bakes every space and furniture tile (the bounce reads the other group's lightmap, so they cannot be split).
 glim_bake_run() {
+  # the host the GLIM run had (published in metadata/bake_timing.json fixes.glim.host): a slow production bake is told
+  # apart from a CPU quota, GPU clocks / power or another process on the GPU
+  {
+    echo "nproc $(nproc 2>/dev/null)"
+    echo "cpu.max $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo -)"
+    echo "memory.max $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo -)"
+    nvidia-smi --query-gpu=name,driver_version,clocks.sm,clocks.max.sm,power.draw,power.limit,temperature.gpu,memory.used,memory.total,utilization.gpu \
+      --format=csv,noheader 2>/dev/null | sed 's/^/gpu /'
+    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed 's/^/gpu_app /'
+    echo "vk ${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-} icd $(ls /etc/vulkan/icd.d /usr/share/vulkan/icd.d 2>/dev/null | tr '\n' ' ')"
+  } > "$EB_LOG_DIR/glim_host.txt" 2>&1 || true
   "$EB_REPO/lib/gpu_monitor.sh" "$EB_LOG_DIR/bake_glim.gpu.csv" 9>&- &
   local mp=$! rc=0
   python3 "$EB_PIPE/glim_run.py" --scene "$R/glim/scene" --out "$R/glim/out" --raw "$RAW" --bin "$EB_GLIM_BIN" \
