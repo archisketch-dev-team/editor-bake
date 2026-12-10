@@ -70,6 +70,14 @@ step() {
   local log="$EB_LOG_DIR/$name.log" t0 rc
   t0=$(date +%s.%N)
   echo "$(date -Is) START $name" | tee -a "$EB_LOG_DIR/pipeline.log"
+  # The editor moves past 'LOD done' when the space / furniture work starts, not only when their bake starts: a heavy
+  # floorplan spent 36 min after LOD (unwrap, web model, GLIM setup) with no change on screen (prod 2026-12-10).
+  if [ -n "${BAKE_PROGRESS_FILE:-}" ]; then
+    case "$name" in
+      space_unwrap) printf '{"stage": "space", "state": "running"}\n' >> "$BAKE_PROGRESS_FILE" 2>/dev/null || true ;;
+      furn_unwrap) printf '{"stage": "furniture", "state": "running"}\n' >> "$BAKE_PROGRESS_FILE" 2>/dev/null || true ;;
+    esac
+  fi
   { echo "# $(date -Is)"; printf '# %q ' "$@"; echo; } > "$log"
   set +e
   "$@" >> "$log" 2>&1
