@@ -386,6 +386,35 @@ def web_alpha_unresolved(materials):
 
 
 B_ROWS = 3
+_alpha_cache = {}
+
+
+def _image_alpha_opaque(link):
+    """True when an opacity link comes straight (through reroutes) from an image's Alpha output and that image has
+    no alpha channel or every alpha value is 1 (a JPEG / RGB PNG, or an RGBA PNG saved fully opaque)."""
+    node, socket, hops = link.from_node, link.from_socket, 0
+    while node.type == 'REROUTE' and hops < 8:
+        if not node.inputs[0].is_linked:
+            return False
+        lk = node.inputs[0].links[0]
+        node, socket, hops = lk.from_node, lk.from_socket, hops + 1
+    # CLIP gives alpha 0 outside the image: only the extensions that keep the image's own values count
+    if node.type != 'TEX_IMAGE' or socket.name != 'Alpha' or node.image is None or node.extension == 'CLIP':
+        return False
+    img = node.image
+    if img.name not in _alpha_cache:
+        opaque = False
+        try:
+            if img.alpha_mode == 'NONE' or img.channels < 4:
+                opaque = True
+            elif img.size[0] * img.size[1] > 0:
+                px = np.empty(img.size[0] * img.size[1] * 4, np.float32)
+                img.pixels.foreach_get(px)
+                opaque = bool(px[3::4].min() >= 1.0)
+        except Exception:
+            opaque = False
+        _alpha_cache[img.name] = opaque
+    return _alpha_cache[img.name]
 
 
 def add_back_faces(obj):
@@ -490,6 +519,7 @@ if bake_dir:
         ta = phase_begin('alpha_bake')
         per_bake = max(1, int(os.environ.get('LM_ALPHA_TILES_PER_BAKE', '2')))
         undo_a = []
+        opaque_mats = set()
         for m in mats:
             tree = m.node_tree
             gn = tree.nodes.get('BAKE_WHITE')
@@ -505,6 +535,13 @@ if bake_dir:
             tree.links.new(em.outputs['Emission'], outn.inputs['Surface'])
             tex = tree.nodes['BAKE_TARGET']
             undo_a.append((tree, outn, old, em, tex, tex.image))
+            # opaque = the emitted opacity is a constant 1, or the alpha output of an image with no alpha below 1:
+            # such faces bake 1 into a sheet already filled with 1
+            if src_a is not None and src_a.is_linked:
+                if _image_alpha_opaque(src_a.links[0]):
+                    opaque_mats.add(m.name)
+            elif float(em.inputs['Color'].default_value[0]) >= 1.0:
+                opaque_mats.add(m.name)
         scene.cycles.bake_type = 'EMIT'
         spp_keep = scene.cycles.samples
         scene.cycles.samples = 1
@@ -516,6 +553,25 @@ if bake_dir:
         # memory peak (21.2 GB, BDCG 2026-12-03).
         alpha_parts = len(me.polygons) > int(os.environ.get('LM_PAGE_HEAVY_FACES', '8000000'))
         alpha_stack = contextlib.ExitStack()
+        # A tile none of whose faces has a non-constant or < 1 opacity bakes 1 everywhere, which the white fill
+        # already holds: it is saved white without a bake call (same PNG). LM_ALPHA_SKIP_OPAQUE=0 bakes every tile.
+        alpha_tiles = None
+        if os.environ.get('LM_ALPHA_SKIP_OPAQUE', '1') == '1':
+            slot_opaque = np.array([bool(s.material and s.material.name in opaque_mats) for s in obj.material_slots]
+                                   or [False])
+            fmi = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('material_index', fmi)
+            see = ~slot_opaque[np.clip(fmi, 0, len(slot_opaque) - 1)]
+            alpha_tiles = set()
+            if see.any():
+                fls = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_start', fls)
+                flt = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', flt)
+                uv_all = np.empty(len(me.loops) * 2, np.float32); me.uv_layers[UV].data.foreach_get('uv', uv_all)
+                uv_all = uv_all.reshape(-1, 2)[np.repeat(see, flt)]
+                alpha_tiles = set((1001 + np.floor(uv_all[:, 0]) + 10 * np.floor(uv_all[:, 1])).astype(np.int64).tolist())
+                del uv_all, fls, flt
+            del fmi, see
+            print('ALPHA_TILES', sorted(alpha_tiles), 'of', list(tiles), 'opaque materials', len(opaque_mats), 'of',
+                  len(mats), flush=True)
         if alpha_parts:
             import orient_probe
             alpha_stack.enter_context(orient_probe.source_arrays(me))
@@ -542,6 +598,13 @@ if bake_dir:
                 aimg.tiles.active = t
                 with bpy.context.temp_override(edit_image=aimg):
                     bpy.ops.image.tile_fill(color=(1, 1, 1, 1), width=tile_px, height=tile_px, float=False, alpha=False)
+            if alpha_tiles is not None and not (set(group) & alpha_tiles):
+                aimg.filepath_raw = os.path.join(bake_dir, f'{obj_name}_alpha.<UDIM>.png')
+                aimg.file_format = 'PNG'
+                aimg.save()
+                print('ALPHA_GROUP', group, 'opaque, not baked', flush=True)
+                bpy.data.images.remove(aimg)
+                continue
             for _tree, _outn, _old, _em, tex, _im0 in undo_a:
                 tex.image = aimg
             tg = time.perf_counter()
