@@ -46,11 +46,50 @@ def furniture_uv(logs):
     if not methods:
         return {}
     report = {'models': sum(methods.values()), 'methods': dict(sorted(methods.items()))}
+    report.update(unwrap_timing(path))
     if before:
         report['aniso_reunwrap'] = {'models': len(before), 'share_before_mean': round(sum(before) / len(before), 3),
                                     'share_after_mean': round(sum(after) / len(after), 3),
                                     'share_after_max': round(max(after), 3)}
     return report
+
+
+def unwrap_timing(path, top=10):
+    """Where furn_unwrap spent its time (furn_lm.py FURN_T per source, FURN_LM per phase): seconds per step summed
+    over all sources, sources per model-cache state (memory / local / s3 / miss), and the slowest sources."""
+    rows, phases = [], {}
+    for line in path.read_text(errors='replace').splitlines():
+        if line.startswith('FURN_T '):
+            try:
+                rows.append(json.loads(line[7:]))
+            except ValueError:
+                continue
+        elif line.startswith('FURN_LM '):
+            parts = line.split()
+            if len(parts) == 3:
+                try:
+                    phases[parts[1]] = float(parts[2])
+                except ValueError:
+                    pass
+    if not rows:
+        return {'phases_at_s': phases} if phases else {}
+    steps = {}
+    for row in rows:
+        for key in ('eval', 'key', 'load', 's3', 'prepare', 'uv', 'total'):
+            if isinstance(row.get(key), (int, float)):
+                steps[key] = steps.get(key, 0.0) + row[key]
+    cache = {}
+    for row in rows:
+        state = row.get('cache', 'none')
+        entry = cache.setdefault(state, {'sources': 0, 'seconds': 0.0})
+        entry['sources'] += 1
+        entry['seconds'] += row.get('total') or 0
+    slow = sorted(rows, key=lambda r: -(r.get('total') or 0))[:top]
+    return {'phases_at_s': phases,
+            'step_seconds': {k: round(v, 1) for k, v in steps.items()},
+            'cache': {k: {'sources': v['sources'], 'seconds': round(v['seconds'], 1)} for k, v in sorted(cache.items())},
+            'slowest': [{k: r.get(k) for k in ('name', 'faces', 'how', 'cache', 'total', 'load', 's3', 'prepare',
+                                                'prepare_steps') if k in r} for r in slow]}
 
 
 def peak_memory(logs):
