@@ -21,11 +21,17 @@ for (const m of root.listMaterials()) {
     .setEmissiveTexture(null).setMetallicRoughnessTexture(null);
   for (const ext of m.listExtensions()) ext.dispose();   // 투과·클리어코트 등 확장도 텍스처를 들고 있어 뺀다(에디터 재질이 대신한다)
 }
+// 문서에 등록된 재질 확장도 지운다(안 지우면 extensionsRequired 에 남아 읽는 쪽에 그 기능을 요구한다).
+for (const ext of doc.getRoot().listExtensionsUsed()) if (ext.extensionName.startsWith('KHR_materials_')) ext.dispose();
 for (const t of root.listTextures()) t.dispose();
 await doc.transform(prune({ propertyTypes: ['texture', 'sampler'] }));
 // 보기 전용이라 형상을 양자화한다(KHR_mesh_quantization): 위치 14비트(5 m 가구에서 약 0.3 mm), 법선 10비트, UV 12비트.
+// - 위치 보정값은 노드 이동·스케일로 들어간다. 재질을 붙이는 쪽은 길이 값(투과 두께 thickness)을 그 스케일로 나눠야 한다.
+// - [0,1] 밖의 UV(반복 텍스처)는 라이브러리가 양자화하지 않고 실수로 둔다(재질의 반복은 그대로 맞는다).
+// - 이미 정수인 위치는 노드 보정이 겹칠 수 있어 그런 파일은 양자화하지 않는다(LOD 도구는 실수 위치만 내보낸다).
 // 베이크는 이 파일을 쓰지 않는다(라이트맵 UV2 는 원래 LOD 파일 그대로).
-if (process.env.EB_GEO_QUANTIZE !== '0') await doc.transform(quantize({ quantizePosition: 14, quantizeNormal: 10, quantizeTexcoord: 12 }));
+const floatPositions = root.listMeshes().every((m) => m.listPrimitives().every((p) => p.getAttribute('POSITION')?.getComponentSize() === 4));
+if (floatPositions) await doc.transform(quantize({ quantizePosition: 14, quantizeNormal: 10, quantizeTexcoord: 12 }));
 await io.write(output, doc);
 const n = root.listMeshes().reduce((s, m) => s + m.listPrimitives().length, 0);
 console.log(JSON.stringify({ materials: root.listMaterials().map((m) => m.getName()), primitives: n }));

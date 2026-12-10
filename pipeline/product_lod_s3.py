@@ -214,71 +214,80 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
                                         tool_version, LEVELS, MODES, CODEC, UV2_STEP]).encode()).hexdigest()
     keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
-    # The geometry-only copy of each level (<version>.<GEO_STEP>.glb, glb_geo_only.mjs): no textures, materials by
-    # name only, quantized. The editor and the viewers put the KTX2 materials of the editor asset they already loaded
-    # on it, so a LOD costs its geometry only and keeps the KTX2 textures. Its name follows the level's, so a cached
-    # set gets one too. The bake itself never reads it (it needs the full-precision UV2 of the level file).
-    geo_keys = {level: f'modelings/{product}/LOD/{level}/{version}.{GEO_STEP}.glb' for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
-    geo_missing = [level for level in LEVELS if level in missing or head(s3, target, geo_keys[level]) is None]
-    failed_geo = set()
-    if missing or geo_missing:
+    if missing:
         with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
             work = Path(tmp).resolve()
+            if cached['LOD0'] is not None:
+                # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
+                lod0 = work / 'lod0.glb'
+                s3.download_file(target, keys['LOD0'], str(lod0))
+            else:
+                lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
+            expected = uv2_report(lod0, optimizer)['primitives']
+            for level in missing:
+                if LEVELS[level] is None:
+                    continue
+                # One run per level: the seam mode applies to the whole run.
+                subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
+                                str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
+                               cwd=optimizer, check=True, capture_output=True)
             def level_path(level):
                 error = LEVELS[level]
                 return lod0 if error is None else work / f'{level.lower()}.{round(float(error) * 1e6)}ppm.glb'
-            if missing:
-                if cached['LOD0'] is not None:
-                    # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
-                    lod0 = work / 'lod0.glb'
-                    s3.download_file(target, keys['LOD0'], str(lod0))
-                else:
-                    lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
-                expected = uv2_report(lod0, optimizer)['primitives']
-                for level in missing:
-                    if LEVELS[level] is None:
-                        continue
-                    # One run per level: the seam mode applies to the whole run.
-                    subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
-                                    str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
-                                   cwd=optimizer, check=True, capture_output=True)
-                for level in missing:
-                    # Never publish a level without the lightmap UV channel.
-                    check_lod_uv2(level_path(level), level, expected, optimizer)
-            def put(path, name):
-                with path.open('rb') as stream:
-                    try:
-                        s3.put_object(Bucket=target, Key=name, Body=stream, ContentType='model/gltf-binary',
-                                      IfNoneMatch='*', Metadata={'source-version': version})
-                    except ClientError as exc:
-                        if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
-                            raise
-                        if head(s3, target, name) is None:
-                            raise
             for level in missing:
-                put(level_path(level), keys[level])
-            # Best effort: a failed copy only drops that level from 'geometry' (the viewers then load the full level);
-            # the levels themselves are already published and the bake goes on with them.
-            for level in geo_missing:
-                try:
-                    path = level_path(level) if level in missing else None
-                    if path is None or not path.exists():
-                        path = work / f'{level.lower()}.cached.glb'
-                        s3.download_file(target, keys[level], str(path))
-                    geo = work / f'{level.lower()}.{GEO_STEP}.glb'
-                    subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(path), str(geo)],
-                                   env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
-                    put(geo, geo_keys[level])
-                except (subprocess.CalledProcessError, ClientError, OSError) as exc:
-                    detail = getattr(exc, 'stderr', None)
-                    detail = (detail or b'').decode(errors='replace').strip().splitlines()[:2] if detail else str(exc)
-                    print(f'Product LOD geometry copy skipped: {product} {level}: {detail}', flush=True)
-                    failed_geo.add(level)
+                # Never publish a level without the lightmap UV channel.
+                check_lod_uv2(level_path(level), level, expected, optimizer)
+            for level in missing:
+                put_once(s3, target, keys[level], level_path(level), version)
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
-            'geometry': {level: f's3://{target}/{name}' for level, name in geo_keys.items() if level not in failed_geo}}
+            'geometry': geometry_copies(s3, target, product, keys, version, optimizer, scratch)}
+
+
+def put_once(s3, target, name, path, version):
+    """Publish an immutable object; a copy another worker stored first wins."""
+    with path.open('rb') as stream:
+        try:
+            s3.put_object(Bucket=target, Key=name, Body=stream, ContentType='model/gltf-binary',
+                          IfNoneMatch='*', Metadata={'source-version': version})
+        except ClientError as exc:
+            if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
+                raise
+            if head(s3, target, name) is None:
+                raise
+
+
+def geometry_copies(s3, target, product, keys, version, optimizer, scratch):
+    """The geometry-only copy of each level (<version>.<GEO_STEP>.glb, glb_geo_only.mjs): no textures, materials by
+    name only, quantized. The editor and the viewers put the KTX2 materials of the editor asset they already loaded
+    on it, so a LOD costs its geometry only and keeps the KTX2 textures. The bake never reads it.
+
+    Best effort, after the levels are published: any failure (S3, network, converter, disk) only drops that level
+    from the result, and the viewers then load the full level. The copy is always made from the STORED level, so it
+    matches the level even when another worker won the upload race."""
+    out = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix='product-lod-geo-', dir=scratch) as tmp:
+            work = Path(tmp).resolve()
+            for level, name in keys.items():
+                geo_key = f'{name[:-len(".glb")]}.{GEO_STEP}.glb'
+                try:
+                    if head(s3, target, geo_key) is None:
+                        stored, geo = work / f'{level.lower()}.glb', work / f'{level.lower()}.{GEO_STEP}.glb'
+                        s3.download_file(target, name, str(stored))
+                        subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(stored), str(geo)],
+                                       env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+                        put_once(s3, target, geo_key, geo, version)
+                    out[level] = f's3://{target}/{geo_key}'
+                except Exception as exc:   # noqa: BLE001 - never let the optional copy stop the levels or the bake
+                    detail = getattr(exc, 'stderr', None)
+                    detail = detail.decode(errors='replace').strip().splitlines()[:2] if detail else repr(exc)
+                    print(f'Product LOD geometry copy skipped: {product} {level}: {detail}', flush=True)
+    except Exception as exc:   # noqa: BLE001 - e.g. the scratch directory
+        print(f'Product LOD geometry copies skipped: {product}: {exc!r}', flush=True)
+    return out
 
 
 def main():
