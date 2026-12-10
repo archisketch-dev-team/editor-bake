@@ -7,6 +7,7 @@
 #   --fresh-cache  use an empty test model cache under the run root (never the EB_MODEL_CACHE_PROTECTED ones)
 #   --verify-warm  after furn_unwrap, unwrap again from the filled cache and require identical hashes
 source "$(dirname "$0")/lib/common.sh"
+ORIG_ARGS=("$@")      # a GLIM step that fails runs the pipeline again on Cycles with the same arguments (on_exit)
 
 STAGES=(space_unwrap space_prebake furn_unwrap repack furn_prebake bake_space bake_furniture post denoise web qa)
 CFG="" FROM="${STAGES[0]}" TO="${STAGES[-1]}" FRESH=0 WARM=0
@@ -33,6 +34,7 @@ mkdir -p "$SW" "$SOUT" "$FW" "$FOUT" "$P" "$RAW" "$POST" "$DN" "$PNG" "$WEB" "$Q
 # A second writer could otherwise erase or replace a page between baking it and recording it.
 exec 9>"$R/.pipeline.lock"
 flock -n 9 || { echo "A pipeline is already writing $R" >&2; exit 1; }
+rm -f "$EB_LOG_DIR/last_failed"       # only this run's failed step decides the GLIM -> Cycles fallback (on_exit)
 check_tools
 if [ $FRESH = 1 ]; then
   EB_MODEL_CACHE="$R/model_cache_test"
@@ -68,6 +70,18 @@ atlas_hash() {
 # safety net: any failed step leaves state 'failed' with the step name (no endless loading)
 on_exit() {
   local rc=$?
+  # A GLIM step failed (GPU without Vulkan ray query, out of GPU or host memory on a big floorplan): bake the same run
+  # once more on Cycles instead of failing the job. The stages before the bake are cached, so only the bake reruns.
+  # EB_GLIM_FALLBACK=0 turns this off (fail as before).
+  if [ $rc -ne 0 ] && [ "${EB_BAKE_ENGINE_USED:-cycles}" = glim ] && [ "${EB_GLIM_FALLBACK:-1}" = 1 ] &&
+     grep -q '^glim_' "$EB_LOG_DIR/last_failed" 2>/dev/null; then
+    echo "$(date -Is) GLIM failed at $(head -n1 "$EB_LOG_DIR/last_failed"): baking again on Cycles" | tee -a "$EB_LOG_DIR/pipeline.log" >&2
+    wait 2>/dev/null || true                 # the web stage that runs next to the bake holds the run lock (fd 9)
+    mv "$EB_LOG_DIR/last_failed" "$EB_LOG_DIR/glim_failed"
+    trap - EXIT
+    exec 9>&-
+    EB_BAKE_ENGINE=cycles EB_GLIM_FALLBACK=0 exec "$0" "${ORIG_ARGS[@]}"
+  fi
   if [ $rc -ne 0 ] && [ -f "$WEB/bake_status.json" ]; then
     python3 "$EB_PIPE/bake_status.py" "$WEB" failed --error "$(cat "$EB_LOG_DIR/last_failed" 2>/dev/null || echo "exit $rc")" || true
   fi
@@ -274,7 +288,7 @@ fi
 # ---------------------------------------------------------------- bake engine
 # EB_BAKE_ENGINE=glim: GLIM (Vulkan ray query, engines/glim, pipeline/glim_*.py) bakes space and furniture together in one
 # GPU run instead of the two Cycles bakes. Cycles still orients the faces and bakes the opacity sheet (setup only).
-# Furniture too heavy for one bake (FURNITURE_HEAVY) stays on the Cycles page workers.
+# Furniture above EB_GLIM_MAX_FACES stays on the Cycles page workers; a failed GLIM step bakes again on Cycles (on_exit).
 # GLIM needs a GPU with Vulkan ray query and, for its denoise, the OIDN library. Bake a 64x64 floor quad first (engines/glim/selftest,
 # < 2 s) so a node without them fails here, before the web model and the prebake, not after them. It runs once the engine is decided
 # (a furniture too heavy for GLIM bakes on Cycles and needs none of this).
@@ -291,10 +305,17 @@ glim_probe_run() {
 }
 USE_GLIM=0
 if [ "${EB_BAKE_ENGINE:-cycles}" = glim ]; then
-  if [ "$FURNITURE_HEAVY" = 1 ]; then
-    echo "$(date -Is) EB_BAKE_ENGINE=glim, but the furniture is heavy (> ${EB_PAGE_HEAVY_FACES:-8000000} faces): Cycles page bake" | tee -a "$EB_LOG_DIR/pipeline.log"
+  # The Cycles page split (FURNITURE_HEAVY, > EB_PAGE_HEAVY_FACES) exists for Cycles' memory. GLIM bakes the whole scene in
+  # one GPU run (eb-uv25, 3.85 M triangles: 2.5 GB VRAM, 7.5 GB host for the export), and its setup is the same Cycles
+  # orient + opacity run the page path starts with, so a heavy scene stays on GLIM up to EB_GLIM_MAX_FACES
+  # (a heavy office scene, 2026-12-10: 3069 s Cycles page bake). Above it, or if a GLIM step fails, Cycles bakes it (on_exit).
+  if [ "$FURNITURE_HEAVY" = 1 ] && (( ${faces:-0} > ${EB_GLIM_MAX_FACES:-15000000} )); then
+    echo "$(date -Is) EB_BAKE_ENGINE=glim, but the furniture has ${faces} faces (> ${EB_GLIM_MAX_FACES:-15000000}): Cycles page bake" | tee -a "$EB_LOG_DIR/pipeline.log"
   else
     USE_GLIM=1
+    if [ "$FURNITURE_HEAVY" = 1 ]; then
+      echo "$(date -Is) heavy furniture (${faces} faces) baked in one GLIM run" | tee -a "$EB_LOG_DIR/pipeline.log"
+    fi
   fi
 fi
 export EB_BAKE_ENGINE_USED=cycles
