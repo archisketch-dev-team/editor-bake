@@ -33,6 +33,8 @@ MODES = {'LOD1': '--uv-lock', 'LOD2': '--uv-lock'}
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent
 UV2_STEP = 'uv2-v1'
+# Format of the geometry-only copy (glb_geo_only.mjs). A new format gets a new name, so old copies are never reused.
+GEO_STEP = 'geo1'
 
 
 def uv2_report(glb, optimizer):
@@ -212,44 +214,71 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
                                         tool_version, LEVELS, MODES, CODEC, UV2_STEP]).encode()).hexdigest()
     keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
+    # The geometry-only copy of each level (<version>.<GEO_STEP>.glb, glb_geo_only.mjs): no textures, materials by
+    # name only, quantized. The editor and the viewers put the KTX2 materials of the editor asset they already loaded
+    # on it, so a LOD costs its geometry only and keeps the KTX2 textures. Its name follows the level's, so a cached
+    # set gets one too. The bake itself never reads it (it needs the full-precision UV2 of the level file).
+    geo_keys = {level: f'modelings/{product}/LOD/{level}/{version}.{GEO_STEP}.glb' for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
-    if missing:
+    geo_missing = [level for level in LEVELS if level in missing or head(s3, target, geo_keys[level]) is None]
+    failed_geo = set()
+    if missing or geo_missing:
         with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
             work = Path(tmp).resolve()
-            if cached['LOD0'] is not None:
-                # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
-                lod0 = work / 'lod0.glb'
-                s3.download_file(target, keys['LOD0'], str(lod0))
-            else:
-                lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
-            expected = uv2_report(lod0, optimizer)['primitives']
-            for level in missing:
-                if LEVELS[level] is None:
-                    continue
-                # One run per level: the seam mode applies to the whole run.
-                subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
-                                str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
-                               cwd=optimizer, check=True, capture_output=True)
             def level_path(level):
                 error = LEVELS[level]
                 return lod0 if error is None else work / f'{level.lower()}.{round(float(error) * 1e6)}ppm.glb'
-            for level in missing:
-                # Never publish a level without the lightmap UV channel.
-                check_lod_uv2(level_path(level), level, expected, optimizer)
-            for level in missing:
-                path = level_path(level)
+            if missing:
+                if cached['LOD0'] is not None:
+                    # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
+                    lod0 = work / 'lod0.glb'
+                    s3.download_file(target, keys['LOD0'], str(lod0))
+                else:
+                    lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
+                expected = uv2_report(lod0, optimizer)['primitives']
+                for level in missing:
+                    if LEVELS[level] is None:
+                        continue
+                    # One run per level: the seam mode applies to the whole run.
+                    subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
+                                    str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
+                                   cwd=optimizer, check=True, capture_output=True)
+                for level in missing:
+                    # Never publish a level without the lightmap UV channel.
+                    check_lod_uv2(level_path(level), level, expected, optimizer)
+            def put(path, name):
                 with path.open('rb') as stream:
                     try:
-                        s3.put_object(Bucket=target, Key=keys[level], Body=stream, ContentType='model/gltf-binary',
+                        s3.put_object(Bucket=target, Key=name, Body=stream, ContentType='model/gltf-binary',
                                       IfNoneMatch='*', Metadata={'source-version': version})
                     except ClientError as exc:
                         if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
                             raise
-                        if head(s3, target, keys[level]) is None:
+                        if head(s3, target, name) is None:
                             raise
+            for level in missing:
+                put(level_path(level), keys[level])
+            # Best effort: a failed copy only drops that level from 'geometry' (the viewers then load the full level);
+            # the levels themselves are already published and the bake goes on with them.
+            for level in geo_missing:
+                try:
+                    path = level_path(level) if level in missing else None
+                    if path is None or not path.exists():
+                        path = work / f'{level.lower()}.cached.glb'
+                        s3.download_file(target, keys[level], str(path))
+                    geo = work / f'{level.lower()}.{GEO_STEP}.glb'
+                    subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(path), str(geo)],
+                                   env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+                    put(geo, geo_keys[level])
+                except (subprocess.CalledProcessError, ClientError, OSError) as exc:
+                    detail = getattr(exc, 'stderr', None)
+                    detail = (detail or b'').decode(errors='replace').strip().splitlines()[:2] if detail else str(exc)
+                    print(f'Product LOD geometry copy skipped: {product} {level}: {detail}', flush=True)
+                    failed_geo.add(level)
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
-            'models': {level: f's3://{target}/{name}' for level, name in keys.items()}}
+            'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
+            'geometry': {level: f's3://{target}/{name}' for level, name in geo_keys.items() if level not in failed_geo}}
 
 
 def main():

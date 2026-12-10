@@ -66,3 +66,38 @@ def test_single_worker_does_not_retry():
     def prepare(product, url):
         raise subprocess.CalledProcessError(137, ['node'], stderr=b'Killed')
     assert p.prepare_all({'A': 'a'}, prepare, workers=1) == {'A': {'error': 'Killed'}}
+
+
+class _FakeS3:
+    """Levels already stored, geometry copies missing; records uploads."""
+
+    def __init__(self):
+        self.puts = []
+
+    def head_object(self, Bucket, Key):
+        if Key.endswith(f'.{p.GEO_STEP}.glb'):
+            raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+        return {'ETag': '"e"', 'VersionId': 'v'}
+
+    def download_file(self, bucket, key, path):
+        Path(path).write_bytes(b'glb')
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.puts.append(Key)
+
+
+def test_geometry_copy_for_cached_levels_is_best_effort(monkeypatch, tmp_path):
+    def run(cmd, **kwargs):
+        assert cmd[1].endswith('glb_geo_only.mjs'), cmd   # cached levels are not rebuilt
+        if 'lod2' in cmd[2]:
+            raise subprocess.CalledProcessError(1, cmd, stderr=b'broken')
+        Path(cmd[3]).write_bytes(b'geo')
+
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    s3 = _FakeS3()
+    url = 'https://resources.archisketch.com/render/a/b.glb'
+    out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
+    assert out['reused'] == ['LOD0', 'LOD1', 'LOD2']
+    assert set(out['models']) == {'LOD0', 'LOD1', 'LOD2'}
+    assert set(out['geometry']) == {'LOD0', 'LOD1'}             # the failed level is dropped, nothing else
+    assert all(k.endswith(f'.{p.GEO_STEP}.glb') for k in s3.puts) and len(s3.puts) == 2
