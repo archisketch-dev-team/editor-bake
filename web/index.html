@@ -1567,7 +1567,25 @@ let cameraMoving = false, bloomSkipped = false, lastMoveAt = 0, bloomTimer = 0, 
 // GPU upload of a finer cell mid-flight); the first still frame goes back to full resolution and the right LODs.
 // Room clicks stuttered while flying over the office (2026-11-26). The slow tour turn keeps full quality.
 const BASE_PR = renderer.getPixelRatio();
-let motionRes = LOW ? 0.75 : 0.6;
+// 이동 중 해상도 낮추기 (2026-12-10): 기본은 끔(움직일 때도 원래 해상도). 기기가 약하면(메모리 4 GB 이하·CPU 4코어 이하) 켜고 시작하고,
+// 그 밖에는 움직이는 동안 프레임 45개 중앙값이 30 fps보다 느리면 자동으로 켠다(governFast). 화질 자동(22 fps 아래에서 LOD 단계 내림)보다
+// 먼저 걸리므로, 느린 기기는 해상도부터 낮추고 그래도 느리면 LOD를 내린다. 사용자가 스위치를 직접 바꾸면 자동은 꺼진다.
+const FAST_RES = LOW ? 0.75 : 0.6;
+const WEAK_DEVICE = (navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4);
+let fastAuto = !qs.has('fast'), motionRes = qs.get('fast') === '1' || (fastAuto && WEAK_DEVICE) ? FAST_RES : 1;
+const fastFrames = [];
+function governFast(dt) {
+  if (!fastAuto || motionRes !== 1 || !cameraMoving || dt >= 250) return;
+  fastFrames.push(dt);
+  if (fastFrames.length < 45) return;
+  fastFrames.sort((a, b) => a - b);
+  const median = fastFrames[22];
+  fastFrames.length = 0;
+  if (median <= 1000 / 30) return;
+  motionRes = FAST_RES;
+  const f = document.getElementById('pvFast'); if (f) f.checked = true;
+  console.info(`이동 중 해상도 낮추기: 자동으로 켬 (프레임 중앙값 ${median.toFixed(1)} ms)`);
+}
 // finer LOD steps allowed per frame while moving (cells, super cells / instanced placements)
 // Finer LOD steps per frame. Moving fast: none. In the slow end of a flight (flyEnding) and standing still: a few per
 // frame, so the detail fills in over a few frames instead of all at once (the switch read as a quality jump, 2026-11-26).
@@ -2161,6 +2179,7 @@ const qualityFrames = [];
 function governQuality(dt) {
   if (!qualityAuto || qualityTier >= QUALITY_TIERS.length - 1 || !lodState.ready) return;
   if (!cameraMoving || dt >= 250) return;
+  if (fastAuto && motionRes === 1) return;   // 해상도 낮추기가 먼저(governFast). 그래도 느리면 LOD를 내린다
   qualityFrames.push(dt);
   if (qualityFrames.length < 45) return;
   qualityFrames.sort((a, b) => a - b);
@@ -2198,6 +2217,7 @@ function renderFrame() {
   const dt = now - lastT;
   fps = dt < 250 ? (fps * 0.8 + 200 / Math.max(1, dt)) : 0;
   lastT = now;
+  governFast(dt);
   governQuality(dt);
   if (frame === 1 || frame % 10 === 0 || dt >= 250) {
     const i = renderer.info.render;
@@ -3248,7 +3268,7 @@ await (async function presentation() {
         <input id="pvBrightness" type="range" min="25" max="150" value="75" step="5" aria-label="조명 밝기"><div class="pv-rl"><span>어둡게</span><span>밝게</span></div></div>
       <h3 class="pv-kicker">성능</h3>
       <div class="pv-pcard"><span class="pv-pic">${ds('sun')}</span><div class="pv-pcopy"><b>빛 번짐</b><small>밝은 곳이 번져 보이는 효과예요</small></div><label class="pv-swl"><input type="checkbox" id="pvBloom" aria-label="빛 번짐"><span></span></label></div>
-      <div class="pv-pcard"><span class="pv-pic">${ds('move')}</span><div class="pv-pcopy"><b>이동 중 해상도 낮추기</b><small>이동할 때 화면을 더 부드럽게 표시해요</small></div><label class="pv-swl"><input type="checkbox" id="pvFast" checked aria-label="이동 중 해상도 낮추기"><span></span></label></div>
+      <div class="pv-pcard"><span class="pv-pic">${ds('move')}</span><div class="pv-pcopy"><b>이동 중 해상도 낮추기</b><small>이동할 때 화면을 더 부드럽게 표시해요</small></div><label class="pv-swl"><input type="checkbox" id="pvFast" aria-label="이동 중 해상도 낮추기"><span></span></label></div>
       <footer class="pv-pfoot"><span class="pv-pnote">${ds('info')}큰 도면에서 느리면 화질을 낮춰보세요</span><button class="pv-reset" id="pvReset" type="button">기본값 복원</button></footer>
     </div>
     <div class="pv-oscrim" id="pvOScrim"></div>
@@ -3887,10 +3907,12 @@ await (async function presentation() {
     quality.value = LODS ? 'best' : 'auto'; quality.onchange();
     const b = el('pvBloom'); b.checked = bloomDefault; b.onchange({ target:b });
     const r = el('pvBrightness'); r.value = 75; r.oninput({ target:r });
-    const f = el('pvFast'); f.checked = true; f.onchange({ target:f });
+    const f = el('pvFast'); f.checked = WEAK_DEVICE; f.onchange({ target:f }); fastAuto = true;
   };
+  el('pvFast').checked = motionRes !== 1;
   el('pvFast').onchange = e => {
-    motionRes = e.target.checked ? (LOW ? 0.75 : 0.6) : 1;
+    if (e.isTrusted) fastAuto = false;   // 사용자가 직접 바꾸면 자동은 끈다
+    motionRes = e.target.checked ? FAST_RES : 1;
     requestRender();
   };
   const dock = el('pvDock');
