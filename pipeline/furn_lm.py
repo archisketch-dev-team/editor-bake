@@ -473,7 +473,11 @@ def uv_aniso_share(me, name):
     return float(w[aniso > ANISO_RATIO].sum() / max(float(w.sum()), 1e-30))
 
 
-def model_cache_key(me, mw):
+# LM_MODEL_CACHE_ANY_PACKER=0: a model cached under another UV2 packer is prepared again (before 2026-12-10)
+ANY_PACKER_CACHE = os.environ.get('LM_MODEL_CACHE_ANY_PACKER', '1') == '1'
+
+
+def model_cache_key(me, mw, packer=True):
     """Geometry + UV1 key of a model (not of its placement): vertex positions, topology,
     every UV layer, shading normals, material slots per face, and the scale (the clean-up
     tolerances are in scene units). Location / rotation are not part of it."""
@@ -493,11 +497,12 @@ def model_cache_key(me, mw):
                                                     TILE, MIN_TEXELS_PER_FACE, STRETCH_RATIO, STRETCH_MAX)).encode())
     if non_uniform(mw):
         h.update(('|aniso1|%g|%g|%g' % (ANISO_SCALE, ANISO_RATIO, ANISO_MAX)).encode())
-    if auto_chart.UV_PACKER != 'uvpm':          # another UV2 packer is another cache entry (UVPackmaster keys stay as they were)
+    base = h.copy()
+    if packer and auto_chart.UV_PACKER != 'uvpm':   # another UV2 packer is another cache entry (UVPackmaster keys stay as they were)
         h.update(f'|packer:{auto_chart.UV_PACKER}'.encode())
         if auto_chart.UV_PACKER == 'xatlas':    # the xatlas thresholds change which pieces are re-charted
             h.update(f'|xatlas:{auto_chart.XATLAS_BELOW:g}|{auto_chart.XATLAS_GAIN:g}'.encode())
-    return h.hexdigest()
+    return (h.hexdigest(), base.hexdigest()) if packer == 'both' else h.hexdigest()
 
 
 def uv_stretch_share(me, name):
@@ -593,6 +598,7 @@ def shared_cache(op, key):
     import shutil
     import subprocess
     proc = _shared.get('proc')
+    t_s3 = time.perf_counter()
     try:
         if proc is None:
             bucket, _, prefix = MODEL_CACHE_S3.partition('/')
@@ -604,6 +610,7 @@ def shared_cache(op, key):
         answer = proc.stdout.readline().strip()
     except OSError as error:
         answer = f'err {error}'
+    _shared['secs'] = _shared.get('secs', 0.0) + time.perf_counter() - t_s3
     if not answer or answer.startswith('err'):
         print(f'FURN_LM shared model cache {op} {key}: {answer or "helper exited"}', flush=True)
         if not answer:
@@ -967,10 +974,17 @@ def unwrap():
         n_uv, n_item = len(per_uv), len(per_item)
         lens = {k: len(v) for k, v in parts.items()}
         phase = 'model_prepare_failed'
+        # whole time of this source (FURN_UV secs), split into the steps below (FURN_T); the old secs only covered the
+        # piece loop after prepare_model, so a model prepared from scratch looked as fast as a cached one
+        t_src = time.perf_counter()
+        st = {'cache': 'none'}
+        s3_before = _shared.get('secs', 0.0)
         try:
             ev = src.evaluated_get(depsgraph)
             me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=depsgraph)
-            ckey = model_cache_key(me, mw) if (HIGH and MODEL_CACHE) else None
+            st['eval'] = time.perf_counter() - t_src
+            ckey, ukey = model_cache_key(me, mw, 'both') if (HIGH and MODEL_CACHE) else (None, None)
+            st['key'] = time.perf_counter() - t_src - st['eval']
             prepared = None
             ratio = ratios.get(name)
             if ckey:
@@ -989,11 +1003,23 @@ def unwrap():
                     scene.collection.objects.link(o)
                     prepared = (_uv_fill(o.data, UV), 'model_cache', {'face_budget': round(ratio, 3)})
                 else:
+                    tc = time.perf_counter()
                     cached = copy_loaded(loaded.get(ckey), me)
+                    st['cache'] = 'memory' if cached is not None else st['cache']
                     if cached is None:
+                        local = (MODEL_CACHE_DIR / f'{ckey}.blend').exists() and (MODEL_CACHE_DIR / f'{ckey}.json').exists()
                         cached = load_model_cache(ckey, me)
+                        st['cache'] = ('local' if local else 's3') if cached is not None else 'miss'
+                        if cached is None and ukey != ckey and ANY_PACKER_CACHE:
+                            # The same model prepared while UVPackmaster packed UV2 (its key has no packer name): the
+                            # cleaned mesh and the checked UV2 are as good, only another packer laid the islands out.
+                            # Switching LM_UV_PACKER to glim missed every one of them (prod BDCG 2026-12-10:
+                            # 207 models prepared again, furn_unwrap 4302 s).
+                            cached = load_model_cache(ukey, me)
+                            st['cache'] = 'uvpm' if cached is not None else 'miss'
                         if cached is not None:
                             loaded[ckey] = cached.copy()
+                    st['load'] = time.perf_counter() - tc
                     if cached is None:
                         transform_mesh(me, S)   # only the fresh mesh is used (prepare_model); a cached one replaces it
                     o = bpy.data.objects.new(name[:50] + '_lm', me if cached is None else cached)
@@ -1002,7 +1028,9 @@ def unwrap():
                         bpy.data.meshes.remove(me)
                         prepared = (_uv_fill(o.data, UV), 'model_cache', {})
                     else:
+                        tp = time.perf_counter()
                         prepared = prepare_model(o, src, ckey, aniso=non_uniform(mw))
+                        st['prepare'] = time.perf_counter() - tp
                     if ratio:
                         # simplify after the clean-up / UV2 (the cache keeps the full model); the collapse keeps
                         # UV2 on the kept vertices, so the lightmap layout stays valid
@@ -1070,7 +1098,8 @@ def unwrap():
                     fill, how, check = lightmap_uv(piece, stored)
                     if HIGH and how != 'stored':
                         save_uv2(src, piece)
-                secs = round(time.perf_counter() - tu, 2)
+                st['uv'] = st.get('uv', 0.0) + time.perf_counter() - tu
+                secs = round(time.perf_counter() - t_src, 2)
                 print('FURN_UV', len(per_item), name[:40], kind, len(piece.data.polygons), how, round(fill, 3),
                       check, secs, flush=True)
                 area = sum(p.area for p in piece.data.polygons) * UNIT_CM * UNIT_CM
@@ -1083,6 +1112,13 @@ def unwrap():
                 per_uv.append({'name': name, 'part': kind, 'uv': how, 'fill': round(fill, 3), 'secs': secs, **check})
             per_item.append({'name': name, 'faces_in': before, 'faces_out': sum(len(p.data.polygons) for p in pieces.values()),
                              'special': sorted({r for r in reasons.values() if r})})
+            st['s3'] = _shared.get('secs', 0.0) - s3_before
+            st['total'] = time.perf_counter() - t_src
+            if isinstance(prepared, tuple) and isinstance(prepared[2], dict) and 'sec' in prepared[2]:
+                st['prepare_steps'] = prepared[2]['sec']
+            print('FURN_T', json.dumps({'name': name[:60], 'faces': before, 'how': (prepared or (0, how))[1],
+                                        **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in st.items()}}),
+                  flush=True)
         except Exception as ex:
             # One broken product must not fail the whole bake: drop its pieces and record it (skipped_models.json).
             print('FURN_SKIP', name[:60], phase, repr(ex)[:300], flush=True)
