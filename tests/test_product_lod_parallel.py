@@ -215,3 +215,17 @@ def test_index_is_written_under_the_source_url_hash():
     assert idx['source'] == url and idx['levels']['LOD2'] == 'https://dev-resources.archisketch.com/modelings/M1/LOD/LOD2/v.glb'
     assert idx['textures']['LOD1'] == 'LOD0' and idx['geometry']['LOD1'].endswith('v.geo1.glb')
     assert set(idx['levels']) == {'LOD0', 'LOD1', 'LOD2'}
+
+
+def test_check_only_never_builds(monkeypatch, tmp_path):
+    """A scene bake (--check-only) reuses stored LODs and leaves the missing ones to the LOD server."""
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(p, 'stage_source', lambda *a: calls.append('stage'))
+    src = 'https://resources.archisketch.com/render/a/b.glb'
+    try:
+        p.prepare_product(_EmptyS3(), 'bucket', 'P1', src, tmp_path, 'tool', tmp_path, build=False)
+        raise AssertionError('expected NotBuiltHere')
+    except p.NotBuiltHere as exc:
+        assert 'queued for the LOD server' in str(exc)
+    assert calls == []
