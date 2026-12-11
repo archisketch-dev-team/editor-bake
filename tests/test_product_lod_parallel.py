@@ -1,3 +1,4 @@
+import json
 import signal
 import subprocess
 import sys
@@ -92,7 +93,7 @@ class _FakeS3:
 def test_geometry_copy_for_cached_levels_is_best_effort(monkeypatch, tmp_path):
     def run(cmd, **kwargs):
         assert cmd[1].endswith('glb_geo_only.mjs'), cmd   # cached levels are not rebuilt
-        if 'lod2' in cmd[2]:
+        if 'lod2.glb' in cmd[2]:
             raise subprocess.CalledProcessError(1, cmd, stderr=b'broken')
         Path(cmd[3]).write_bytes(b'geo')
 
@@ -100,10 +101,10 @@ def test_geometry_copy_for_cached_levels_is_best_effort(monkeypatch, tmp_path):
     s3 = _FakeS3()
     url = 'https://resources.archisketch.com/render/a/b.glb'
     out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
-    assert out['reused'] == ['LOD0', 'LOD1', 'LOD2']
-    assert set(out['models']) == {'LOD0', 'LOD1', 'LOD2'}
-    assert set(out['geometry']) == {'LOD0', 'LOD1'}             # the failed level is dropped, nothing else
-    assert all(k.endswith(f'.{p.GEO_STEP}.glb') for k in s3.puts) and len(s3.puts) == 2
+    assert out['reused'] == list(p.LEVELS)
+    assert set(out['models']) == set(p.LEVELS)
+    assert set(out['geometry']) == set(p.LEVELS) - {'LOD2'}      # the failed level is dropped, nothing else
+    assert all(k.endswith(f'.{p.GEO_STEP}.glb') for k in s3.puts) and len(s3.puts) == len(p.LEVELS) - 1
 
 
 def test_geometry_copy_s3_errors_never_stop_the_levels(monkeypatch, tmp_path):
@@ -117,8 +118,48 @@ def test_geometry_copy_s3_errors_never_stop_the_levels(monkeypatch, tmp_path):
     # HEAD of one copy refused (403): only that level is dropped
     s3 = _FakeS3(geo_head_code=lambda key: '403' if '/LOD1/' in key else '404')
     out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
-    assert set(out['models']) == {'LOD0', 'LOD1', 'LOD2'} and set(out['geometry']) == {'LOD0', 'LOD2'}
+    assert set(out['models']) == set(p.LEVELS) and set(out['geometry']) == set(p.LEVELS) - {'LOD1'}
     # network error while fetching the stored level: no copies, the levels stay
     s3 = _FakeS3(download_error=EndpointConnectionError(endpoint_url='https://s3'))
     out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
-    assert set(out['models']) == {'LOD0', 'LOD1', 'LOD2'} and out['geometry'] == {} and s3.puts == []
+    assert set(out['models']) == set(p.LEVELS) and out['geometry'] == {} and s3.puts == []
+
+
+class _EmptyS3(_FakeS3):
+    """Nothing stored yet: every level is built."""
+
+    def head_object(self, Bucket, Key):
+        if Key.startswith('render/'):
+            return {'ETag': '"e"', 'VersionId': 'v'}
+        raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+
+
+def test_new_levels_run_lod_v2_with_mode_units_and_keep_the_limit(monkeypatch, tmp_path):
+    calls, checked = [], []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1].endswith('lod_v2.js'):
+            out = Path(cmd[3]); out.write_bytes(b'lod')
+            limit = 'topology' if 'e2.glb' in cmd[3] else None
+            out.with_suffix('.json').write_text(json.dumps({'share': 0.3, 'limit': limit,
+                                                            'units': {'unit': 'mm', 'source': 'dimensions'}}))
+        elif cmd[1].endswith('glb_geo_only.mjs'):
+            Path(cmd[3]).write_bytes(b'geo')
+
+    lod0 = tmp_path / 'src.glb'; lod0.write_bytes(b'glb')
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    monkeypatch.setattr(p, 'stage_source', lambda *a: lod0)
+    monkeypatch.setattr(p, 'ensure_uv2', lambda glb, work, optimizer: glb)
+    monkeypatch.setattr(p, 'uv2_report', lambda glb, optimizer: {'primitives': 3})
+    monkeypatch.setattr(p, 'check_lod_uv2', lambda path, level, expected, optimizer: checked.append(level))
+    s3 = _EmptyS3()
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'dimensions': {'width': 600, 'height': 1214, 'depth': 0}}
+    out = p.prepare_product(s3, 'bucket', 'P1', src, tmp_path, 'tool', tmp_path)
+    lod = [c for c in calls if c[1].endswith('lod_v2.js')]
+    assert [Path(c[3]).stem for c in lod] == ['lod1', 'lod2', 'e1', 'e2']
+    assert all('--expect-mm=600.0,1214.0' in c for c in lod)          # 0 is not a dimension
+    assert {c[4] for c in lod} == {'--mode=bake', '--mode=editor'}
+    assert checked == ['LOD0', 'LOD1', 'LOD2']                         # editor levels do not need UV2
+    assert out['levels']['E2']['limit'] == 'topology' and out['levels']['LOD1']['units'] == 'mm'
+    assert set(out['models']) == set(p.LEVELS)
