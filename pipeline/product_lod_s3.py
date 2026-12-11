@@ -227,10 +227,16 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
         raise ValueError('invalid product ID')
     # A source is the render asset URL, or {'url': ..., 'dimensions': {'width', 'height', 'depth'} in mm} so the LOD
     # tool checks the model's units against the product size instead of guessing them from the extent.
-    expect_mm = None
+    # 'modelingId': the upload worker makes the LODs right after an upload, before it knows any product (a modeling is
+    # shared by the products that use it), under modelings/<modelingId>/LOD/. A bake then copies them to its product.
+    expect_mm, modeling_id = None, None
     if isinstance(url, dict):
         dims = url.get('dimensions') or {}
         expect_mm = [float(dims[k]) for k in ('width', 'height', 'depth') if float(dims.get(k) or 0) > 0] or None
+        modeling_id = url.get('modelingId')
+        if not (isinstance(modeling_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', modeling_id)) \
+                or modeling_id == product:
+            modeling_id = None
         url = url['url']
     source, key = source_asset(url)
     revision = head(s3, source, key)
@@ -242,11 +248,17 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
+    if missing and modeling_id:
+        copied = adopt_modeling_levels(s3, target, product, modeling_id, keys, missing)
+        for level in copied:
+            cached[level] = head(s3, target, keys[level])
+        missing = [level for level, obj in cached.items() if obj is None]
     # A model the LOD tool cannot take (geometry_glb.js v1: 'Requires indexed triangles ...') failed again on every bake:
     # prod Aupe1U1UQF 2026-12-11, 3 products, 330 s of the product LOD step for 0 new LODs. The failure is stored
     # for this exact source + tool version; a new upload or a tool change makes a new version and tries again.
     failed_key = f'modelings/{product}/LOD/failed/{version}.json'
-    if missing and head(s3, target, failed_key) is not None:
+    failed_by_upload = modeling_id and head(s3, target, f'modelings/{modeling_id}/LOD/failed/{version}.json')
+    if missing and (failed_by_upload or head(s3, target, failed_key) is not None):
         raise KnownFailure('LOD tool failed on this source before (cached)')
     if missing and cached['LOD0'] is None:
         # Seconds instead of minutes: read only the source's glTF JSON and ask the LOD tool's own input rules first.
@@ -267,6 +279,31 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
             'geometry': geometry_copies(s3, target, product, keys, version, optimizer, scratch)}
+
+
+def adopt_modeling_levels(s3, target, product, modeling_id, keys, missing):
+    """Copy levels (and their geometry copies) the upload made under modelings/<modelingId>/LOD/ to this product's
+    keys: same source and version, so the same bytes. Returns the levels copied. Any S3 error: nothing copied, the
+    caller makes the level itself as before."""
+    copied = []
+    for level in missing:
+        name = keys[level]
+        src = f'modelings/{modeling_id}/' + name.split('/', 2)[2]
+        try:
+            if head(s3, target, src) is None:
+                continue
+            s3.copy_object(Bucket=target, Key=name, CopySource={'Bucket': target, 'Key': src},
+                           MetadataDirective='COPY')
+            copied.append(level)
+            geo_src, geo = f'{src[:-len(".glb")]}.{GEO_STEP}.glb', f'{name[:-len(".glb")]}.{GEO_STEP}.glb'
+            if head(s3, target, geo_src) is not None and head(s3, target, geo) is None:
+                s3.copy_object(Bucket=target, Key=geo, CopySource={'Bucket': target, 'Key': geo_src},
+                               MetadataDirective='COPY')
+        except ClientError as exc:
+            print(f'Product LOD copy from modeling skipped: {product} {level}: {exc}', flush=True)
+    if copied:
+        print(f'Product LOD: {product} reused {copied} made at upload (modeling {modeling_id})', flush=True)
+    return copied
 
 
 def put_once(s3, target, name, path, version):
