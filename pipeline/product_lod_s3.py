@@ -214,42 +214,66 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
+    # A model the LOD tool cannot take (geometry_glb.js: 'Requires indexed triangles ...') failed again on every bake:
+    # prod Aupe1U1UQF 2026-12-11, 3 products, 330 s of the product LOD step for 0 new LODs. The failure is stored
+    # for this exact source + tool version; a new upload or a tool change makes a new version and tries again.
+    failed_key = f'modelings/{product}/LOD/failed/{version}.json'
+    if missing and head(s3, target, failed_key) is not None:
+        raise KnownFailure('LOD tool failed on this source before (cached)')
     if missing:
-        with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
-            work = Path(tmp).resolve()
-            if cached['LOD0'] is not None:
-                # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
-                lod0 = work / 'lod0.glb'
-                s3.download_file(target, keys['LOD0'], str(lod0))
-            else:
-                lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
-            expected = uv2_report(lod0, optimizer)['primitives']
-            for level in missing:
-                if LEVELS[level] is None:
-                    continue
-                # One run per level: the seam mode applies to the whole run.
-                subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
-                                str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
-                               cwd=optimizer, check=True, capture_output=True)
-            def level_path(level):
-                error = LEVELS[level]
-                return lod0 if error is None else work / f'{level.lower()}.{round(float(error) * 1e6)}ppm.glb'
-            for level in missing:
-                # Never publish a level without the lightmap UV channel.
-                check_lod_uv2(level_path(level), level, expected, optimizer)
-            for level in missing:
-                path = level_path(level)
-                with path.open('rb') as stream:
-                    try:
-                        s3.put_object(Bucket=target, Key=keys[level], Body=stream, ContentType='model/gltf-binary',
-                                      IfNoneMatch='*', Metadata={'source-version': version})
-                    except ClientError as exc:
-                        if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
-                            raise
-                        if head(s3, target, keys[level]) is None:
-                            raise
+        try:
+            _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch)
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            if not out_of_memory(exc):
+                try:
+                    s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
+                                  Body=json.dumps({'error': describe(exc)[:500]}).encode())
+                except ClientError:
+                    pass   # only a skip shortcut: the bake goes on with the original asset either way
+            raise
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()}}
+
+
+class KnownFailure(ValueError):
+    pass
+
+
+def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch):
+    """Build and store the missing levels (LOD0 from the source, LOD1 / LOD2 from LOD0)."""
+    with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
+        work = Path(tmp).resolve()
+        if cached['LOD0'] is not None:
+            # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
+            lod0 = work / 'lod0.glb'
+            s3.download_file(target, keys['LOD0'], str(lod0))
+        else:
+            lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
+        expected = uv2_report(lod0, optimizer)['primitives']
+        for level in missing:
+            if LEVELS[level] is None:
+                continue
+            # One run per level: the seam mode applies to the whole run.
+            subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
+                            str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
+                           cwd=optimizer, check=True, capture_output=True)
+        def level_path(level):
+            error = LEVELS[level]
+            return lod0 if error is None else work / f'{level.lower()}.{round(float(error) * 1e6)}ppm.glb'
+        for level in missing:
+            # Never publish a level without the lightmap UV channel.
+            check_lod_uv2(level_path(level), level, expected, optimizer)
+        for level in missing:
+            path = level_path(level)
+            with path.open('rb') as stream:
+                try:
+                    s3.put_object(Bucket=target, Key=keys[level], Body=stream, ContentType='model/gltf-binary',
+                                  IfNoneMatch='*', Metadata={'source-version': version})
+                except ClientError as exc:
+                    if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
+                        raise
+                    if head(s3, target, keys[level]) is None:
+                        raise
 
 
 def main():
