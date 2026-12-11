@@ -195,3 +195,23 @@ def test_levels_made_at_upload_under_the_modeling_are_copied_to_the_product():
     assert f'modelings/P1/LOD/LOD1/v.{m.GEO_STEP}.glb' in s3.objs
     # nothing under the modeling: nothing copied, the bake builds as before
     assert m.adopt_modeling_levels(S3(), 'bucket', 'P1', 'M1', keys, ['LOD1']) == []
+
+
+def test_index_is_written_under_the_source_url_hash():
+    import product_lod_s3 as m
+    puts = {}
+
+    class S3:
+        def put_object(self, Bucket, Key, **kw):
+            puts[Key] = json.loads(kw['Body'])
+
+    url = 'https://dev-resources.archisketch.com/modelings/M1/RENDER/1/M1.glb'
+    keys = {l: f'modelings/M1/LOD/{l}/v.glb' for l in m.LEVELS}
+    m.write_index(S3(), 'dev-archisketch-resources', 'M1', url, {'ETag': '"e"'}, 'v', keys,
+                  {'LOD1': 's3://dev-archisketch-resources/modelings/M1/LOD/LOD1/v.geo1.glb'})
+    name = __import__('hashlib').sha256(url.encode()).hexdigest()[:20]
+    idx = puts[f'modelings/M1/LOD/by-source/{name}.json']
+    assert idx == puts['modelings/M1/LOD/index.json']
+    assert idx['source'] == url and idx['levels']['LOD2'] == 'https://dev-resources.archisketch.com/modelings/M1/LOD/LOD2/v.glb'
+    assert idx['textures']['LOD1'] == 'LOD0' and idx['geometry']['LOD1'].endswith('v.geo1.glb')
+    assert set(idx['levels']) == {'LOD0', 'LOD1', 'LOD2'}
