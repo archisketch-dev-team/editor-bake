@@ -277,9 +277,44 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
             if not out_of_memory(exc):
                 _store_failure(s3, target, failed_key, describe(exc))
             raise
+    geometry = geometry_copies(s3, target, product, keys, version, optimizer, scratch)
+    write_index(s3, target, product, url, revision, version, keys, geometry)
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
-            'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
-            'geometry': geometry_copies(s3, target, product, keys, version, optimizer, scratch)}
+            'models': {level: f's3://{target}/{name}' for level, name in keys.items()}, 'geometry': geometry}
+
+
+CDN_HOSTS = {bucket: host for host, bucket in SOURCE_HOSTS.items()}
+
+
+def source_index_name(url):
+    """by-source index file name of a renderAsset URL (the exact string the product API returns)."""
+    return hashlib.sha256(url.encode('utf-8')).hexdigest()[:20] + '.json'
+INDEX_SCHEMA = 1
+
+
+def write_index(s3, target, product, url, revision, version, keys, geometry):
+    """modelings/<product>/LOD/index.json: the current LOD set of this product (or modeling), for readers that cannot
+    compute the version (editor, viewers): the source it was made from and the public URL of every level.
+    A reader uses it only while 'source' equals the product's current renderAsset; LOD1 / LOD2 carry no textures and
+    take LOD0's (pipeline/glb_attach_lod0.mjs rules). Best effort: a failure only leaves the previous index."""
+    host = CDN_HOSTS.get(target)
+    if not host:
+        return
+    base = f'https://{host}/'
+    body = {'schema': INDEX_SCHEMA, 'version': version, 'source': url, 'sourceETag': revision.get('ETag'),
+            'levels': {level: base + name for level, name in keys.items()},
+            'geometry': {level: base + key.split(f's3://{target}/', 1)[1] for level, key in (geometry or {}).items()},
+            'textures': {'LOD0': 'embedded', 'LOD1': 'LOD0', 'LOD2': 'LOD0', 'geometry': 'editorAsset'},
+            'bindBy': ['materialIndex', 'materialName', 'primitiveIndex', 'firstMaterial']}
+    # The CDN keeps JSON 3 days (max-age=259200), so a reader looks up the index of its renderAsset URL:
+    # by-source/<first 20 hex of sha256(renderAsset URL)>.json. index.json is the latest, for people.
+    data = json.dumps(body, indent=1).encode()
+    try:
+        for name in (f'by-source/{source_index_name(url)}', 'index.json'):
+            s3.put_object(Bucket=target, Key=f'modelings/{product}/LOD/{name}', ContentType='application/json',
+                          CacheControl='no-cache', Body=data)
+    except ClientError as exc:
+        print(f'Product LOD index not written: {product}: {exc}', flush=True)
 
 
 def adopt_modeling_levels(s3, target, product, modeling_id, keys, missing):
