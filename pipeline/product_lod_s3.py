@@ -220,16 +220,19 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     failed_key = f'modelings/{product}/LOD/failed/{version}.json'
     if missing and head(s3, target, failed_key) is not None:
         raise KnownFailure('LOD tool failed on this source before (cached)')
+    if missing and cached['LOD0'] is None:
+        # Seconds instead of minutes: read only the source's glTF JSON and ask the LOD tool's own input rules first.
+        # A source it cannot take is stored as failed before any download, glTF pack or Blender UV2 run.
+        reason = precheck_source(s3, source, key, revision)
+        if reason:
+            _store_failure(s3, target, failed_key, f'precheck: {reason}')
+            raise KnownFailure(f'LOD tool cannot take this source ({reason})')
     if missing:
         try:
             _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch)
         except (subprocess.CalledProcessError, ValueError) as exc:
             if not out_of_memory(exc):
-                try:
-                    s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
-                                  Body=json.dumps({'error': describe(exc)[:500]}).encode())
-                except ClientError:
-                    pass   # only a skip shortcut: the bake goes on with the original asset either way
+                _store_failure(s3, target, failed_key, describe(exc))
             raise
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()}}
@@ -237,6 +240,75 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
 
 class KnownFailure(ValueError):
     pass
+
+
+def _store_failure(s3, target, failed_key, error):
+    try:
+        s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
+                      Body=json.dumps({'error': error[:500]}).encode())
+    except ClientError:
+        pass   # only a skip shortcut: the bake goes on with the original asset either way
+
+
+def source_json(s3, bucket, key, revision):
+    """The glTF JSON of the source: a .gltf file is the JSON, a GLB only its JSON chunk (two ranged reads)."""
+    def read(first, last):
+        response = s3.get_object(Bucket=bucket, Key=key, IfMatch=revision['ETag'], Range=f'bytes={first}-{last}')
+        with closing(response['Body']) as body:
+            return body.read()
+    if PurePosixPath(key).suffix.lower() == '.gltf':
+        return json.loads(read(0, revision.get('ContentLength', 1 << 30)).decode('utf-8'))
+    head_bytes = read(0, 19)
+    if len(head_bytes) < 20 or head_bytes[:4] != b'glTF' or head_bytes[16:20] != b'JSON':
+        raise ValueError('source is not a GLB')
+    length = int.from_bytes(head_bytes[12:16], 'little')
+    return json.loads(read(20, 19 + length).decode('utf-8'))
+
+
+def tool_rejects(doc, uv2_by_blender):
+    """Why geometry_glb.js would throw on this model, or ''. Same rules as its input checks ('Requires a
+    self-contained, rigid GLB', 'Requires indexed triangles with independent float attributes and no shape keys').
+    A model without TEXCOORD_1 is re-exported by Blender first (product_uv2.py): that writes indexed float
+    triangles, but keeps shape keys, skins, animations and accessors shared between primitives (prod
+    XWxHVJfFD65ACC5A1B1498F 2026-12-11: index accessors 3 and 27 used twice, still 2 shared after Blender)."""
+    if doc.get('animations') or doc.get('skins'):
+        return 'animation or skin'
+    prims = [prim for mesh in doc.get('meshes', []) for prim in mesh.get('primitives', [])]
+    if any(prim.get('targets') for prim in prims):
+        return 'shape keys'
+    ids = [i for prim in prims for i in [prim.get('indices'), *prim.get('attributes', {}).values()] if i is not None]
+    if len(set(ids)) != len(ids):
+        return 'primitives share accessors'
+    if uv2_by_blender:
+        return ''
+    accessors = doc.get('accessors', [])
+    if any(prim.get('indices') is None for prim in prims):
+        return 'triangles without indices'
+    if any((prim.get('mode', 4)) != 4 for prim in prims):
+        return 'lines or points'
+    for prim in prims:
+        for name, i in prim.get('attributes', {}).items():
+            acc = accessors[i] if i < len(accessors) else {}
+            if acc.get('sparse'):
+                return 'sparse accessor'
+            ok_color = name.startswith('COLOR_') and acc.get('normalized') is not False and acc.get('componentType') in (5121, 5123)
+            if acc.get('componentType') != 5126 and not ok_color:
+                return f'{name} is not float'
+    return ''
+
+
+def precheck_source(s3, bucket, key, revision):
+    """'' when the LOD tool can take the source, else the reason. Never fails the product on its own: an unread
+    JSON returns '' and the normal path decides."""
+    try:
+        doc = source_json(s3, bucket, key, revision)
+    except (ClientError, ValueError, OSError):
+        return ''
+    prims = [prim for mesh in doc.get('meshes', []) for prim in mesh.get('primitives', [])]
+    if not prims:
+        return ''
+    uv2_by_blender = any('TEXCOORD_1' not in prim.get('attributes', {}) for prim in prims if prim.get('mode', 4) == 4)
+    return tool_rejects(doc, uv2_by_blender)
 
 
 def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch):
