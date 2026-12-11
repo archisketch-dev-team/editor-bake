@@ -29,15 +29,14 @@ SOURCE_HOSTS = {
 # LOD v2 (glb-lod-optimizer scripts/lod_v2.js, 2026-12-11): a triangle target AND a physical error cap in mm (the
 # model's units are detected, render models are mostly mm). The v1 levels ('0.0005' / '0.005' with --uv-lock) were
 # metres on mm models, i.e. 0.5 / 5 micrometres, and locked every UV2 seam: LOD1/LOD2 kept ~99% of the triangles.
-#   bake levels share LOD0's UV2 and lightmap: UV2 island borders are protected, vertices are not moved.
-#   E1/E2 are editor / viewer levels: no lightmap, so UV2 is ignored and vertices are refined (simplifyWithUpdate).
+#   LOD1 / LOD2 share LOD0's UV2 and lightmap: UV2 island borders are protected, vertices are not moved. The editor
+#   and viewers use the same three files: separate editor levels (E1 / E2, no UV2) were dropped to keep the stored
+#   data small (2026-12-11, at most LOD0-LOD2 per model).
 # normal_gain: weight of the shading error; higher keeps the shading closer at the cost of fewer removed triangles
 # (chair 026a: 300 -> LOD1 37% at 5.5 deg p99; 100 -> LOD2 22%).
 LEVELS = {'LOD0': None,
           'LOD1': {'mode': 'bake', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
-          'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100},
-          'E1': {'mode': 'editor', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
-          'E2': {'mode': 'editor', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100}}
+          'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100}}
 MODES = 'lod-v2'
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent

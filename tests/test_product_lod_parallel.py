@@ -141,7 +141,7 @@ def test_new_levels_run_lod_v2_with_mode_units_and_keep_the_limit(monkeypatch, t
         calls.append(cmd)
         if cmd[1].endswith('lod_v2.js'):
             out = Path(cmd[3]); out.write_bytes(b'lod')
-            limit = 'topology' if 'e2.glb' in cmd[3] else None
+            limit = 'topology' if 'lod2.glb' in cmd[3] else None
             out.with_suffix('.json').write_text(json.dumps({'share': 0.3, 'limit': limit,
                                                             'units': {'unit': 'mm', 'source': 'dimensions'}}))
         elif cmd[1].endswith('glb_geo_only.mjs'):
@@ -157,11 +157,11 @@ def test_new_levels_run_lod_v2_with_mode_units_and_keep_the_limit(monkeypatch, t
     src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'dimensions': {'width': 600, 'height': 1214, 'depth': 0}}
     out = p.prepare_product(s3, 'bucket', 'P1', src, tmp_path, 'tool', tmp_path)
     lod = [c for c in calls if c[1].endswith('lod_v2.js')]
-    assert [Path(c[3]).stem for c in lod] == ['lod1', 'lod2', 'e1', 'e2']
+    assert [Path(c[3]).stem for c in lod] == ['lod1', 'lod2']          # LOD0-LOD2 only
     assert all('--expect-mm=600.0,1214.0' in c for c in lod)          # 0 is not a dimension
-    assert {c[4] for c in lod} == {'--mode=bake', '--mode=editor'}
-    assert checked == ['LOD0', 'LOD1', 'LOD2']                         # editor levels do not need UV2
-    assert out['levels']['E2']['limit'] == 'topology' and out['levels']['LOD1']['units'] == 'mm'
+    assert {c[4] for c in lod} == {'--mode=bake'}
+    assert checked == ['LOD0', 'LOD1', 'LOD2']
+    assert out['levels']['LOD2']['limit'] == 'topology' and out['levels']['LOD1']['units'] == 'mm'
     assert set(out['models']) == set(p.LEVELS)
 
 
