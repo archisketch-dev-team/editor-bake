@@ -33,6 +33,8 @@ MODES = {'LOD1': '--uv-lock', 'LOD2': '--uv-lock'}
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent
 UV2_STEP = 'uv2-v1'
+# Format of the geometry-only copy (glb_geo_only.mjs). A new format gets a new name, so old copies are never reused.
+GEO_STEP = 'geo1'
 
 
 def uv2_report(glb, optimizer):
@@ -229,13 +231,58 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
             raise KnownFailure(f'LOD tool cannot take this source ({reason})')
     if missing:
         try:
-            _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch)
+            _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch, version)
         except (subprocess.CalledProcessError, ValueError) as exc:
             if not out_of_memory(exc):
                 _store_failure(s3, target, failed_key, describe(exc))
             raise
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
-            'models': {level: f's3://{target}/{name}' for level, name in keys.items()}}
+            'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
+            'geometry': geometry_copies(s3, target, product, keys, version, optimizer, scratch)}
+
+
+def put_once(s3, target, name, path, version):
+    """Publish an immutable object; a copy another worker stored first wins."""
+    with path.open('rb') as stream:
+        try:
+            s3.put_object(Bucket=target, Key=name, Body=stream, ContentType='model/gltf-binary',
+                          IfNoneMatch='*', Metadata={'source-version': version})
+        except ClientError as exc:
+            if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
+                raise
+            if head(s3, target, name) is None:
+                raise
+
+
+def geometry_copies(s3, target, product, keys, version, optimizer, scratch):
+    """The geometry-only copy of each level (<version>.<GEO_STEP>.glb, glb_geo_only.mjs): no textures, materials by
+    name only, quantized. The editor and the viewers put the KTX2 materials of the editor asset they already loaded
+    on it, so a LOD costs its geometry only and keeps the KTX2 textures. The bake never reads it.
+
+    Best effort, after the levels are published: any failure (S3, network, converter, disk) only drops that level
+    from the result, and the viewers then load the full level. The copy is always made from the STORED level, so it
+    matches the level even when another worker won the upload race."""
+    out = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix='product-lod-geo-', dir=scratch) as tmp:
+            work = Path(tmp).resolve()
+            for level, name in keys.items():
+                geo_key = f'{name[:-len(".glb")]}.{GEO_STEP}.glb'
+                try:
+                    if head(s3, target, geo_key) is None:
+                        stored, geo = work / f'{level.lower()}.glb', work / f'{level.lower()}.{GEO_STEP}.glb'
+                        s3.download_file(target, name, str(stored))
+                        subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(stored), str(geo)],
+                                       env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+                        put_once(s3, target, geo_key, geo, version)
+                    out[level] = f's3://{target}/{geo_key}'
+                except Exception as exc:   # noqa: BLE001 - never let the optional copy stop the levels or the bake
+                    detail = getattr(exc, 'stderr', None)
+                    detail = detail.decode(errors='replace').strip().splitlines()[:2] if detail else repr(exc)
+                    print(f'Product LOD geometry copy skipped: {product} {level}: {detail}', flush=True)
+    except Exception as exc:   # noqa: BLE001 - e.g. the scratch directory
+        print(f'Product LOD geometry copies skipped: {product}: {exc!r}', flush=True)
+    return out
 
 
 class KnownFailure(ValueError):
@@ -311,7 +358,7 @@ def precheck_source(s3, bucket, key, revision):
     return tool_rejects(doc, uv2_by_blender)
 
 
-def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch):
+def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch, version):
     """Build and store the missing levels (LOD0 from the source, LOD1 / LOD2 from LOD0)."""
     with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
         work = Path(tmp).resolve()
@@ -336,16 +383,7 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
             # Never publish a level without the lightmap UV channel.
             check_lod_uv2(level_path(level), level, expected, optimizer)
         for level in missing:
-            path = level_path(level)
-            with path.open('rb') as stream:
-                try:
-                    s3.put_object(Bucket=target, Key=keys[level], Body=stream, ContentType='model/gltf-binary',
-                                  IfNoneMatch='*', Metadata={'source-version': version})
-                except ClientError as exc:
-                    if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
-                        raise
-                    if head(s3, target, keys[level]) is None:
-                        raise
+            put_once(s3, target, keys[level], level_path(level), version)
 
 
 def main():
