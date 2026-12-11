@@ -1921,6 +1921,18 @@ fn bake_direct_emission(app: &mut Glim, visibility_texels_count: usize, lightmap
     drop(bake_direct_emission_shader);
 }
 
+/// editor-bake-Vulkan: GLIM_LIGHT_RR, the share of a texel's estimated area / disc light below which a light is
+/// traced by Russian roulette (bake_direct_light.slang). Unset: the default below; 0: every light, as before.
+fn light_rr_epsilon() -> f32 {
+    std::env::var("GLIM_LIGHT_RR")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(LIGHT_RR_DEFAULT)
+}
+
+const LIGHT_RR_DEFAULT: f32 = 0.02;
+
 fn bake_direct_lights(
     app: &mut Glim,
     visibility_texels_count: usize,
@@ -1948,7 +1960,7 @@ fn bake_direct_lights(
         pub mixed: u32,
 
         pub lightmap: vk::DeviceAddress,
-        pub pad0: u32,
+        pub rr_epsilon: f32,
         pub pad1: u32,
 
         pub lights: vk::DeviceAddress,
@@ -1986,7 +1998,7 @@ fn bake_direct_lights(
         max_samples: samples,
         mixed: mixed as u32,
         lightmap: lightmap.gpu_address,
-        pad0: 0,
+        rr_epsilon: light_rr_epsilon(),
         pad1: 0,
         lights: app.gpu_lights.gpu_address,
         lights_start: lights_start as u32,
