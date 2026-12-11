@@ -1,0 +1,665 @@
+"""Prepare reusable catalog furniture LODs before baking a scene."""
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
+
+import boto3
+from botocore.exceptions import ClientError
+
+from bake_progress import report
+
+
+BUCKETS = {'dev': 'dev-archisketch-resources', 'prod': 'archisketch-resources'}
+SOURCE_HOSTS = {
+    'dev-resources.archisketch.com': BUCKETS['dev'],
+    'resources.archisketch.com': BUCKETS['prod'],
+}
+# LOD v2 (glb-lod-optimizer scripts/lod_v2.js, 2026-12-11): a triangle target AND a physical error cap in mm (the
+# model's units are detected, render models are mostly mm). The v1 levels ('0.0005' / '0.005' with --uv-lock) were
+# metres on mm models, i.e. 0.5 / 5 micrometres, and locked every UV2 seam: LOD1/LOD2 kept ~99% of the triangles.
+#   LOD1 / LOD2 share LOD0's UV2 and lightmap: UV2 island borders are protected, vertices are not moved. They are
+#   stored WITHOUT textures (glb_geo_only.mjs --no-quantize): a reader takes the textures of LOD0's material of the
+#   same name. MODES 'lod-v2-notex' makes this a new version, so no textured LOD1 / LOD2 is mixed in. The editor
+#   and viewers use the same three files: separate editor levels (E1 / E2, no UV2) were dropped to keep the stored
+#   data small (2026-12-11, at most LOD0-LOD2 per model).
+# normal_gain: weight of the shading error; higher keeps the shading closer at the cost of fewer removed triangles
+# (chair 026a: 300 -> LOD1 37% at 5.5 deg p99; 100 -> LOD2 22%).
+LEVELS = {'LOD0': None,
+          'LOD1': {'mode': 'bake', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
+          'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100}}
+MODES = 'lod-v2-notex'
+CODEC = '--codec=meshopt'
+HERE = Path(__file__).resolve().parent
+# uv2-v2: a fragmented UV2 (glb_uv2.mjs 'fragmented') is re-unwrapped on welded topology (product_uv2.py
+# EB_UV2_RECHART). New name, so no lightmap or cache of the old UV2 is reused.
+UV2_STEP = 'uv2-v2'
+# Format of the geometry-only copy (glb_geo_only.mjs). A new format gets a new name, so old copies are never reused.
+GEO_STEP = 'geo1'
+
+
+def uv2_report(glb, optimizer):
+    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
+    out = subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'check', str(glb)], env=env,
+                         check=True, capture_output=True, text=True).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def ensure_uv2(glb, work, optimizer):
+    """Return a GLB whose every triangle primitive has TEXCOORD_1, creating it when missing."""
+    before = uv2_report(glb, optimizer)
+    if not before['primitives']:
+        raise ValueError('source has no triangle meshes')
+    # A UV2 split into tiny islands (one per face on SketchUp-style models) is re-unwrapped too: a LOD cannot cross
+    # an island border, so such a UV2 keeps LOD1/LOD2 near the full triangle count.
+    rechart = before.get('fragmented', 0) > 0
+    if before['missing'] == 0 and not rechart:
+        return glb
+    blender = os.environ.get('EB_BLENDER')
+    if not blender:
+        raise ValueError('source has no TEXCOORD_1 and EB_BLENDER is not set')
+    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer), 'EB_UV2_RECHART': '1' if rechart else '0'}
+    plain, made = work / 'uv2-in.glb', work / 'uv2-out.glb'
+    subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'plain', str(glb), str(plain)], env=env,
+                   check=True, capture_output=True)
+    def unwrap(env):
+        subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1',
+                        '--python', str(HERE / 'product_uv2.py'), '--', str(plain), str(made)],
+                       check=True, capture_output=True, env=env)
+        return uv2_report(made, optimizer)
+    after = unwrap(env)
+    if after.get('fragmented', 0) and not rechart:
+        # A UV2 copied from a fragmented UV0 is just as fragmented: unwrap again on welded topology.
+        after = unwrap({**env, 'EB_UV2_RECHART': '1'})
+    if after['missing'] or after['outOfRange']:
+        raise ValueError(f'could not create a valid TEXCOORD_1: {after}')
+    return made
+
+
+def check_lod_uv2(path, level, expected, optimizer):
+    report = uv2_report(path, optimizer)
+    if report['missing'] or report['primitives'] != expected:
+        raise ValueError(f'{level} lost TEXCOORD_1 or primitives: {report}, expected {expected} primitives')
+
+
+def head(s3, bucket, key):
+    try:
+        return s3.head_object(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if error.response['Error']['Code'] in {'404', 'NoSuchKey', 'NotFound'}:
+            return None
+        raise
+
+
+def source_asset(url):
+    source = urlsplit(url)
+    key = unquote(source.path).lstrip('/')
+    if (source.scheme != 'https' or source.netloc not in SOURCE_HOSTS
+            or PurePosixPath(key).suffix.lower() not in {'.glb', '.gltf'}):
+        raise ValueError('registered source must be a GLB or glTF on the furniture CDN')
+    return SOURCE_HOSTS[source.netloc], key
+
+
+def stage_source(s3, bucket, key, revision, work, optimizer):
+    # Fetch the exact main file version used in the cache key.
+    response = s3.get_object(Bucket=bucket, Key=key, IfMatch=revision['ETag'])
+    suffix = PurePosixPath(key).suffix.lower()
+    inputs = work / 'input'
+    inputs.mkdir()
+    original = inputs / f'source{suffix}'
+    with closing(response['Body']) as body, original.open('wb') as output:
+        for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+            output.write(chunk)
+    if suffix == '.glb':
+        if not has_empty_scene(json.loads(glb_json_chunk(original))):
+            return original
+        glb = work / 'source.glb'
+        pack_source(original, glb, optimizer)
+        return glb
+
+    doc = json.loads(original.read_text(encoding='utf-8'))
+    folder = PurePosixPath(key).parent
+    for item in doc.get('buffers', []) + doc.get('images', []):
+        uri = item.get('uri')
+        if not uri or uri.startswith('data:'):
+            continue
+        url = urlsplit(uri)
+        local = PurePosixPath(unquote(url.path))
+        if (url.scheme or url.netloc or url.query or url.fragment or local.is_absolute()
+                or '..' in local.parts or '\\' in str(local) or local.name in {'', original.name}):
+            raise ValueError('external glTF resources must be inside the source directory')
+        destination = inputs / local
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if not destination.exists():
+            s3.download_file(bucket, str(folder / local), str(destination))
+
+    glb = work / 'source.glb'
+    pack_source(original, glb, optimizer)
+    return glb
+
+
+def glb_json_chunk(path):
+    """The JSON chunk of a GLB (header 12 bytes, then chunk length + type + data)."""
+    with path.open('rb') as source:
+        head = source.read(20)
+        if len(head) < 20 or head[:4] != b'glTF' or head[16:20] != b'JSON':
+            raise ValueError('source is not a GLB')
+        return source.read(int.from_bytes(head[12:16], 'little')).decode('utf-8')
+
+
+def has_empty_scene(doc):
+    return any(not scene.get('nodes') for scene in doc.get('scenes', []))
+
+
+def pack_source(source, glb, optimizer):
+    """One GLB with one buffer, cleaned of what the glTF validator in geometry_glb.js rejects although
+    the model itself is fine (prod 2026-11-30): scenes without nodes (Bolide Table, OLLI chairs:
+    scenes [0 nodes, 1 node, 0 nodes], EMPTY_ENTITY) are removed, zero or non-unit normals (YUCCATREE,
+    ACCESSOR_VECTOR3_NON_UNIT) are replaced by a face normal or normalised."""
+    subprocess.run(['node', '--input-type=module', '-e', '''
+import {createIO} from './src/io.js';
+import {unpartition} from '@gltf-transform/functions';
+const io = await createIO();
+const doc = await io.read(process.argv[1]);
+await doc.transform(unpartition());
+const root = doc.getRoot();
+const scenes = root.listScenes();
+const kept = scenes.filter(scene => scene.listChildren().length > 0);
+if (kept.length) {
+  const current = root.getDefaultScene();
+  for (const scene of scenes) if (!kept.includes(scene)) scene.dispose();
+  root.setDefaultScene(current && kept.includes(current) ? current : kept[0]);
+}
+// Unit normals: a zero normal (YUCCATREE, 2026-11-30) fails the validator (ACCESSOR_VECTOR3_NON_UNIT).
+// It gets the normal of a triangle that uses the vertex, else +Z; other vectors are normalised.
+const done = new Set();
+for (const mesh of root.listMeshes()) for (const prim of mesh.listPrimitives()) {
+  const normal = prim.getAttribute('NORMAL'), position = prim.getAttribute('POSITION');
+  if (!normal || done.has(normal)) continue;
+  done.add(normal);
+  const n = normal.getArray(), count = normal.getCount();
+  const zero = [];
+  for (let i = 0; i < count; i++) {
+    const x = n[3 * i], y = n[3 * i + 1], z = n[3 * i + 2], len = Math.hypot(x, y, z);
+    if (!(len > 1e-12)) zero.push(i);
+    else if (Math.abs(len - 1) > 1e-6) { n[3 * i] = x / len; n[3 * i + 1] = y / len; n[3 * i + 2] = z / len; }
+  }
+  if (zero.length) {
+    const face = new Map(), p = position.getArray(), idx = prim.getIndices()?.getArray();
+    const want = new Set(zero);
+    for (let t = 0; idx && t + 2 < idx.length && face.size < want.size; t += 3) {
+      const [a, b, c] = [idx[t], idx[t + 1], idx[t + 2]];
+      const ux = p[3*b]-p[3*a], uy = p[3*b+1]-p[3*a+1], uz = p[3*b+2]-p[3*a+2];
+      const vx = p[3*c]-p[3*a], vy = p[3*c+1]-p[3*a+1], vz = p[3*c+2]-p[3*a+2];
+      const cx = uy*vz-uz*vy, cy = uz*vx-ux*vz, cz = ux*vy-uy*vx, l = Math.hypot(cx, cy, cz);
+      if (!(l > 1e-12)) continue;
+      for (const v of [a, b, c]) if (want.has(v) && !face.has(v)) face.set(v, [cx / l, cy / l, cz / l]);
+    }
+    for (const i of zero) { const [x, y, z] = face.get(i) || [0, 0, 1]; n[3*i] = x; n[3*i+1] = y; n[3*i+2] = z; }
+  }
+  normal.setArray(n);
+}
+await io.write(process.argv[2], doc);
+''', str(source), str(glb)], cwd=optimizer, check=True, capture_output=True)
+
+
+def optimizer_version(optimizer):
+    files = sorted((optimizer / 'src').glob('*.js'))
+    files += [optimizer / 'scripts/geometry_glb.js', optimizer / 'scripts/lod_v2.js', optimizer / 'package-lock.json']
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, build=True):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', product):
+        raise ValueError('invalid product ID')
+    # A source is the render asset URL, or {'url': ..., 'dimensions': {'width', 'height', 'depth'} in mm} so the LOD
+    # tool checks the model's units against the product size instead of guessing them from the extent.
+    # 'modelingId': the upload worker makes the LODs right after an upload, before it knows any product (a modeling is
+    # shared by the products that use it), under modelings/<modelingId>/LOD/. A bake then copies them to its product.
+    expect_mm, modeling_id = None, None
+    if isinstance(url, dict):
+        dims = url.get('dimensions') or {}
+        expect_mm = [float(dims[k]) for k in ('width', 'height', 'depth') if float(dims.get(k) or 0) > 0] or None
+        modeling_id = url.get('modelingId')
+        if not (isinstance(modeling_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', modeling_id)) \
+                or modeling_id == product:
+            modeling_id = None
+        url = url['url']
+    source, key = source_asset(url)
+    revision = head(s3, source, key)
+    if revision is None:
+        raise FileNotFoundError('registered source is missing from S3')
+    # Registered render folders are versioned. The source key and ETag invalidate the set on updates.
+    version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
+                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP]).encode()).hexdigest()
+    keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
+    cached = {level: head(s3, target, name) for level, name in keys.items()}
+    missing = [level for level, obj in cached.items() if obj is None]
+    if missing and modeling_id:
+        copied = adopt_modeling_levels(s3, target, product, modeling_id, keys, missing)
+        for level in copied:
+            cached[level] = head(s3, target, keys[level])
+        missing = [level for level, obj in cached.items() if obj is None]
+    # A model the LOD tool cannot take (geometry_glb.js v1: 'Requires indexed triangles ...') failed again on every bake:
+    # prod Aupe1U1UQF 2026-12-11, 3 products, 330 s of the product LOD step for 0 new LODs. The failure is stored
+    # for this exact source + tool version; a new upload or a tool change makes a new version and tries again.
+    failed_key = f'modelings/{product}/LOD/failed/{version}.json'
+    failed_by_upload = modeling_id and head(s3, target, f'modelings/{modeling_id}/LOD/failed/{version}.json')
+    if missing and (failed_by_upload or head(s3, target, failed_key) is not None):
+        raise KnownFailure('LOD tool failed on this source before (cached)')
+    if missing and not build:
+        # --check-only (scene bake): never wait for a LOD here. The LOD server makes it (main() queues it).
+        raise NotBuiltHere(f'missing {missing}: queued for the LOD server')
+    if missing and cached['LOD0'] is None:
+        # Seconds instead of minutes: read only the source's glTF JSON and ask the LOD tool's own input rules first.
+        # A source it cannot take is stored as failed before any download, glTF pack or Blender UV2 run.
+        reason = precheck_source(s3, source, key, revision)
+        if reason:
+            _store_failure(s3, target, failed_key, f'precheck: {reason}')
+            raise KnownFailure(f'LOD tool cannot take this source ({reason})')
+    reports = {}
+    if missing:
+        try:
+            reports = _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch,
+                                   version, expect_mm)
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            if not out_of_memory(exc):
+                _store_failure(s3, target, failed_key, describe(exc))
+            raise
+    geometry = geometry_copies(s3, target, product, keys, version, optimizer, scratch)
+    write_index(s3, target, product, url, revision, version, keys, geometry)
+    return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
+            'models': {level: f's3://{target}/{name}' for level, name in keys.items()}, 'geometry': geometry}
+
+
+CDN_HOSTS = {bucket: host for host, bucket in SOURCE_HOSTS.items()}
+
+
+def source_index_name(url):
+    """by-source index file name of a renderAsset URL (the exact string the product API returns)."""
+    return hashlib.sha256(url.encode('utf-8')).hexdigest()[:20] + '.json'
+INDEX_SCHEMA = 1
+
+
+def write_index(s3, target, product, url, revision, version, keys, geometry):
+    """modelings/<product>/LOD/index.json: the current LOD set of this product (or modeling), for readers that cannot
+    compute the version (editor, viewers): the source it was made from and the public URL of every level.
+    A reader uses it only while 'source' equals the product's current renderAsset; LOD1 / LOD2 carry no textures and
+    take LOD0's (pipeline/glb_attach_lod0.mjs rules). Best effort: a failure only leaves the previous index."""
+    host = CDN_HOSTS.get(target)
+    if not host:
+        return
+    base = f'https://{host}/'
+    body = {'schema': INDEX_SCHEMA, 'version': version, 'source': url, 'sourceETag': revision.get('ETag'),
+            'levels': {level: base + name for level, name in keys.items()},
+            'geometry': {level: base + key.split(f's3://{target}/', 1)[1] for level, key in (geometry or {}).items()},
+            'textures': {'LOD0': 'embedded', 'LOD1': 'LOD0', 'LOD2': 'LOD0', 'geometry': 'editorAsset'},
+            'bindBy': ['materialIndex', 'materialName', 'primitiveIndex', 'firstMaterial']}
+    # The CDN keeps JSON 3 days (max-age=259200), so a reader looks up the index of its renderAsset URL:
+    # by-source/<first 20 hex of sha256(renderAsset URL)>.json. index.json is the latest, for people.
+    data = json.dumps(body, indent=1).encode()
+    try:
+        for name in (f'by-source/{source_index_name(url)}', 'index.json'):
+            s3.put_object(Bucket=target, Key=f'modelings/{product}/LOD/{name}', ContentType='application/json',
+                          CacheControl='no-cache', Body=data)
+    except ClientError as exc:
+        print(f'Product LOD index not written: {product}: {exc}', flush=True)
+
+
+def adopt_modeling_levels(s3, target, product, modeling_id, keys, missing):
+    """Copy levels (and their geometry copies) the upload made under modelings/<modelingId>/LOD/ to this product's
+    keys: same source and version, so the same bytes. Returns the levels copied. Any S3 error: nothing copied, the
+    caller makes the level itself as before."""
+    copied = []
+    for level in missing:
+        name = keys[level]
+        src = f'modelings/{modeling_id}/' + name.split('/', 2)[2]
+        try:
+            if head(s3, target, src) is None:
+                continue
+            s3.copy_object(Bucket=target, Key=name, CopySource={'Bucket': target, 'Key': src},
+                           MetadataDirective='COPY')
+            copied.append(level)
+            geo_src, geo = f'{src[:-len(".glb")]}.{GEO_STEP}.glb', f'{name[:-len(".glb")]}.{GEO_STEP}.glb'
+            if head(s3, target, geo_src) is not None and head(s3, target, geo) is None:
+                s3.copy_object(Bucket=target, Key=geo, CopySource={'Bucket': target, 'Key': geo_src},
+                               MetadataDirective='COPY')
+        except ClientError as exc:
+            print(f'Product LOD copy from modeling skipped: {product} {level}: {exc}', flush=True)
+    if copied:
+        print(f'Product LOD: {product} reused {copied} made at upload (modeling {modeling_id})', flush=True)
+    return copied
+
+
+def put_once(s3, target, name, path, version):
+    """Publish an immutable object; a copy another worker stored first wins."""
+    with path.open('rb') as stream:
+        try:
+            s3.put_object(Bucket=target, Key=name, Body=stream, ContentType='model/gltf-binary',
+                          IfNoneMatch='*', Metadata={'source-version': version})
+        except ClientError as exc:
+            if exc.response['ResponseMetadata']['HTTPStatusCode'] not in {409, 412}:
+                raise
+            if head(s3, target, name) is None:
+                raise
+
+
+def geometry_copies(s3, target, product, keys, version, optimizer, scratch):
+    """The geometry-only copy of each level (<version>.<GEO_STEP>.glb, glb_geo_only.mjs): no textures, materials by
+    name only, quantized. The editor and the viewers put the KTX2 materials of the editor asset they already loaded
+    on it, so a LOD costs its geometry only and keeps the KTX2 textures. The bake never reads it.
+
+    Best effort, after the levels are published: any failure (S3, network, converter, disk) only drops that level
+    from the result, and the viewers then load the full level. The copy is always made from the STORED level, so it
+    matches the level even when another worker won the upload race."""
+    out = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix='product-lod-geo-', dir=scratch) as tmp:
+            work = Path(tmp).resolve()
+            for level, name in keys.items():
+                geo_key = f'{name[:-len(".glb")]}.{GEO_STEP}.glb'
+                try:
+                    if head(s3, target, geo_key) is None:
+                        stored, geo = work / f'{level.lower()}.glb', work / f'{level.lower()}.{GEO_STEP}.glb'
+                        s3.download_file(target, name, str(stored))
+                        subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(stored), str(geo)],
+                                       env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+                        put_once(s3, target, geo_key, geo, version)
+                    out[level] = f's3://{target}/{geo_key}'
+                except Exception as exc:   # noqa: BLE001 - never let the optional copy stop the levels or the bake
+                    detail = getattr(exc, 'stderr', None)
+                    detail = detail.decode(errors='replace').strip().splitlines()[:2] if detail else repr(exc)
+                    print(f'Product LOD geometry copy skipped: {product} {level}: {detail}', flush=True)
+    except Exception as exc:   # noqa: BLE001 - e.g. the scratch directory
+        print(f'Product LOD geometry copies skipped: {product}: {exc!r}', flush=True)
+    return out
+
+
+class KnownFailure(ValueError):
+    pass
+
+
+class NotBuiltHere(ValueError):
+    pass
+
+
+QUEUE_PREFIX = 'projects/_bake-assets/lod-queue/'   # read by render-package-fast modeling/util/product_lod_worker.py
+
+
+def queue_for_lod_server(s3, target, deployment, sources, chunk=20):
+    """Job files for the LOD server (same format as render-package-fast product_lod_after_upload.put_job)."""
+    import uuid
+    items = list(sources.items())
+    for first in range(0, len(items), chunk):
+        key = f'{QUEUE_PREFIX}{int(time.time() * 1000):015d}-{uuid.uuid4().hex[:8]}.json'
+        s3.put_object(Bucket=target, Key=key, ContentType='application/json',
+                      Body=json.dumps({'sources': dict(items[first:first + chunk]), 'deployment': deployment}).encode())
+
+
+def _store_failure(s3, target, failed_key, error):
+    try:
+        s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
+                      Body=json.dumps({'error': error[:500]}).encode())
+    except ClientError:
+        pass   # only a skip shortcut: the bake goes on with the original asset either way
+
+
+def source_json(s3, bucket, key, revision):
+    """The glTF JSON of the source: a .gltf file is the JSON, a GLB only its JSON chunk (two ranged reads)."""
+    def read(first, last):
+        response = s3.get_object(Bucket=bucket, Key=key, IfMatch=revision['ETag'], Range=f'bytes={first}-{last}')
+        with closing(response['Body']) as body:
+            return body.read()
+    if PurePosixPath(key).suffix.lower() == '.gltf':
+        return json.loads(read(0, revision.get('ContentLength', 1 << 30)).decode('utf-8'))
+    head_bytes = read(0, 19)
+    if len(head_bytes) < 20 or head_bytes[:4] != b'glTF' or head_bytes[16:20] != b'JSON':
+        raise ValueError('source is not a GLB')
+    length = int.from_bytes(head_bytes[12:16], 'little')
+    return json.loads(read(20, 19 + length).decode('utf-8'))
+
+
+def tool_rejects(doc, uv2_by_blender):
+    """Why lod_v2.js would fail on this model, or ''. It reads the model with glTF-Transform, so accessors shared
+    between primitives and non-float attributes are fine (they stopped the v1 tool, geometry_glb.js). Shape keys and
+    skins cannot follow a mesh whose vertices are removed. It reads every primitive's indices: a model without
+    TEXCOORD_1 is re-exported by Blender first (product_uv2.py), which writes indexed triangles; one that keeps its
+    own UV2 must already have them."""
+    prims = [prim for mesh in doc.get('meshes', []) for prim in mesh.get('primitives', [])]
+    if any(prim.get('targets') for prim in prims):
+        return 'shape keys'
+    if doc.get('skins'):
+        return 'skin'
+    if uv2_by_blender:
+        return ''
+    if any(prim.get('indices') is None for prim in prims):
+        return 'triangles without indices'
+    if any((prim.get('mode', 4)) != 4 for prim in prims):
+        return 'lines or points'
+    return ''
+
+def precheck_source(s3, bucket, key, revision):
+    """'' when the LOD tool can take the source, else the reason. Never fails the product on its own: an unread
+    JSON returns '' and the normal path decides."""
+    try:
+        doc = source_json(s3, bucket, key, revision)
+    except Exception:   # noqa: BLE001 - only a shortcut: an unread source takes the normal path
+        return ''
+    prims = [prim for mesh in doc.get('meshes', []) for prim in mesh.get('primitives', [])]
+    if not prims:
+        return ''
+    uv2_by_blender = any('TEXCOORD_1' not in prim.get('attributes', {}) for prim in prims if prim.get('mode', 4) == 4)
+    return tool_rejects(doc, uv2_by_blender)
+
+
+def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch, version, expect_mm):
+    """Build and store the missing levels (LOD0 from the source, the others from LOD0 with lod_v2.js). Returns
+    {level: share / limit / units} of the levels made here."""
+    reports = {}
+    with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
+        work = Path(tmp).resolve()
+        if cached['LOD0'] is not None:
+            # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
+            lod0 = work / 'lod0.glb'
+            s3.download_file(target, keys['LOD0'], str(lod0))
+        else:
+            lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
+        expected = uv2_report(lod0, optimizer)['primitives']
+        def level_path(level):
+            return lod0 if LEVELS[level] is None else work / f'{level.lower()}.glb'
+        for level in missing:
+            spec = LEVELS[level]
+            if spec is None:
+                continue
+            cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(lod0), str(level_path(level)),
+                   f"--mode={spec['mode']}", f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
+                   f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
+            if expect_mm:
+                cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+            subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
+            info = json.loads(level_path(level).with_suffix('.json').read_text())
+            # Stored without textures: they are LOD0's, under the same material names (2026-12-11: a 30 MB sofa
+            # stored its textures three times). Geometry and the lightmap UV2 stay full precision.
+            textured = level_path(level).with_name(f'{level.lower()}.textured.glb')
+            level_path(level).replace(textured)
+            subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(textured), str(level_path(level)), '--no-quantize'],
+                           env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+            # Short of the target, the reason stays in the result: 'error' = the shape / shading / UV budget is
+            # used up, 'topology' = protected UV2 borders, locked material borders or separate parts stop it.
+            reports[level] = {'share': info['share'], 'limit': info['limit'], 'units': info['units']['unit'],
+                              'unit_source': info['units']['source']}
+        for level in missing:
+            # Never publish a bake level without the lightmap UV channel (editor levels do not use it).
+            if LEVELS[level] is None or LEVELS[level]['mode'] == 'bake':
+                check_lod_uv2(level_path(level), level, expected, optimizer)
+        for level in missing:
+            put_once(s3, target, keys[level], level_path(level), version)
+    return reports
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('environment', choices=BUCKETS)
+    parser.add_argument('sources', type=Path, help='JSON mapping product ID to registered render asset URL')
+    parser.add_argument('report', type=Path)
+    parser.add_argument('--allow-prod-write', action='store_true')
+    parser.add_argument('--check-only', action='store_true',
+                        help='reuse existing LODs only; queue the missing ones for the LOD server instead of making them')
+    args = parser.parse_args()
+    if args.environment == 'prod' and not args.allow_prod_write:
+        parser.error('production writes require --allow-prod-write')
+
+    sources = json.loads(args.sources.read_text(encoding='utf-8'))
+    optimizer = Path(os.environ.get('EB_LOD_TOOL', Path.home() / '.local/webopt/glb-lod-optimizer')).resolve()
+    tool_version = optimizer_version(optimizer)
+    s3 = boto3.client('s3')   # low-level clients are thread safe
+
+    def prepare(product, url):
+        return prepare_product(s3, BUCKETS[args.environment], product, url, optimizer, tool_version, args.report.parent,
+                               build=not args.check_only)
+
+    workers = lod_workers()
+    started = time.monotonic()
+    total = len(sources)
+    report('lod', total=total, completed=0)
+    results = prepare_all(sources, prepare, workers, on_progress=lambda completed: report('lod', completed=completed))
+    if args.check_only:
+        queued = {p: sources[p] for p, item in results.items() if 'queued for the LOD server' in item.get('error', '')}
+        if queued:
+            try:
+                queue_for_lod_server(s3, BUCKETS[args.environment], args.environment, queued)
+                print(f'Product LOD: {len(queued)} missing, queued for the LOD server', flush=True)
+            except ClientError as exc:
+                print(f'Product LOD: missing ones not queued: {exc}', flush=True)
+    args.report.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
+    report('lod', state='done')
+    print(f'Product LOD: {sum("models" in item for item in results.values())}/{len(sources)} ready '
+          f'({workers} at a time, {time.monotonic() - started:.0f}s)', flush=True)
+
+
+# ---- several products at a time, within the container's memory ------------------------------------------
+# One product is a chain of subprocesses (glTF pack, Blender UV2 when TEXCOORD_1 is missing, one geometry_glb.js
+# per LOD level), so products run in threads that wait on their own subprocesses. The count is the smallest of
+# EB_LOD_WORKERS (default 3), half the CPUs and the free memory / EB_LOD_JOB_GB (default 4 GB per product).
+# A product whose tool was killed for memory (SIGKILL / exit 137, MemoryError, ENOMEM) is tried once more alone
+# after the others; any other error is final, as before (the bake then uses the original render asset).
+
+def _read_int(path):
+    try:
+        text = Path(path).read_text().strip().split()[0]
+        return None if text == 'max' else int(text)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def available_memory():
+    """Bytes this process may still use: the cgroup limit minus usage (v2, else v1), capped by MemAvailable."""
+    free = []
+    for limit, used in (('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'),
+                        ('/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes')):
+        total, current = _read_int(limit), _read_int(used)
+        if total and current is not None and total < 1 << 60:
+            free.append(total - current)
+            break
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith('MemAvailable:'):
+                free.append(int(line.split()[1]) * 1024)
+    except (OSError, ValueError):
+        pass
+    return min(free) if free else None
+
+
+def cpu_count():
+    quota = Path('/sys/fs/cgroup/cpu.max')
+    try:
+        q, period = quota.read_text().split()
+        if q != 'max':
+            return max(1, int(int(q) / int(period)))
+    except (OSError, ValueError):
+        pass
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+
+
+_MEASURE = object()
+
+
+def lod_workers(free=_MEASURE, cpus=_MEASURE):
+    """free=None means the memory could not be read: one product at a time."""
+    cap = max(1, int(os.environ.get('EB_LOD_WORKERS', '3')))
+    job = float(os.environ.get('EB_LOD_JOB_GB', '4')) * (1 << 30)
+    free = available_memory() if free is _MEASURE else free
+    cpus = cpu_count() if cpus is _MEASURE else cpus
+    by_memory = int(free // job) if free else 1
+    return max(1, min(cap, by_memory, max(1, cpus // 2)))
+
+
+def out_of_memory(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    if isinstance(exc, subprocess.CalledProcessError):
+        return exc.returncode in (-signal.SIGKILL, 128 + signal.SIGKILL)
+    return isinstance(exc, OSError) and exc.errno == errno.ENOMEM
+
+
+def describe(exc):
+    if isinstance(exc, ClientError):
+        return exc.response['Error']['Code']
+    if isinstance(exc, subprocess.CalledProcessError):
+        lines = (exc.stderr or b'').decode(errors='replace').strip().splitlines()[:4]
+        return '\n'.join(lines) or f'LOD tool exited {exc.returncode}'
+    return str(exc)
+
+
+FAILURES = (ClientError, OSError, ValueError, MemoryError, subprocess.CalledProcessError)
+
+
+def prepare_all(sources, prepare, workers, on_progress=lambda count: None):
+    """{product: result or {'error': ...}} in the order of sources. A missing catalog cache must not
+    prevent baking with the original render asset, so errors are recorded, not raised."""
+    results, retry = {}, set()
+
+    def one(product, url):
+        try:
+            return product, prepare(product, url), None
+        except FAILURES as exc:
+            return product, None, exc
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(one, product, url) for product, url in sources.items()]
+        for future in as_completed(futures):
+            product, result, exc = future.result()
+            if exc is None:
+                results[product] = result
+            elif workers > 1 and out_of_memory(exc):
+                retry.add(product)
+                continue
+            else:
+                results[product] = {'error': describe(exc)}
+                print(f'Product LOD skipped: {product}: {results[product]["error"]}', flush=True)
+            on_progress(len(results))
+    for product in (product for product in sources if product in retry):
+        print(f'Product LOD retry alone (memory): {product}', flush=True)
+        _, result, exc = one(product, sources[product])
+        results[product] = result if exc is None else {'error': describe(exc)}
+        if exc is not None:
+            print(f'Product LOD skipped: {product}: {results[product]["error"]}', flush=True)
+        on_progress(len(results))
+    return {product: results[product] for product in sources}
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><title>editor-bake Before / After</title>
+<style>body{background:#202124;color:#e8eaed;font:14px/1.6 sans-serif;margin:40px}a{color:#8ab4f8}code{color:#fdd663}
+table{border-collapse:collapse}td,th{border:1px solid #5f6368;padding:4px 10px;text-align:left}</style></head>
+<body>
+<h2>editor-bake 결과 비교</h2>
+<p>이 폴더는 <code>qa/compare_site.sh</code>가 만든다. <code>before/</code> = 기준 결과, <code>after/</code> = 이번 최적화 실행 결과. 둘 다 같은 뷰어(<code>web/index.html</code>)다.</p>
+<ul>
+  <li><a href="before/index.html?ab=../after/">A/B 비교 (Before 화면에서 시작, <b>B 키</b> 또는 버튼으로 전환)</a></li>
+  <li><a href="before/index.html?ktx=0">Before만</a> · <a href="after/index.html?ktx=0">After만</a></li>
+  <li><a href="after/index.html">After 배포 형태 (meshopt GLB + KTX2)</a></li>
+</ul>
+<p>A/B 화면 왼쪽 위 '비교' 칸: 현재 쪽(A·Before / B·After), Alpha 소스(각 결과 기본 / 원본 재질 / Alpha sheet), 카메라 프리셋(QA 7개 + 투명 재질별), 각 결과의 상태·atlas_hash·적용된 최적화. 파일 로드 실패나 Shader 오류는 오른쪽 아래 빨간 칸과 콘솔에 나온다.</p>
+<div id="t"></div>
+<script>
+(async () => {
+  const rows = [];
+  for (const s of ['before', 'after']) {
+    let st = null, inf = null;
+    try { st = await (await fetch(s + '/bake_status.json', { cache: 'no-store' })).json(); } catch (e) {}
+    try { inf = await (await fetch(s + '/run_info.json', { cache: 'no-store' })).json(); } catch (e) {}
+    rows.push(`<tr><td>${s}</td><td>${st ? st.state : '-'}</td><td>${st ? st.atlas_hash : '-'}</td><td>${inf && inf.baked_ready_s != null ? inf.baked_ready_s + 's' : '-'}</td><td>${inf ? (inf.optimizations || []).join('<br>') : '-'}</td></tr>`);
+  }
+  document.getElementById('t').innerHTML = '<table><tr><th>결과</th><th>상태</th><th>atlas_hash</th><th>baked_ready</th><th>설정</th></tr>' + rows.join('') + '</table>';
+})();
+</script>
+</body></html>

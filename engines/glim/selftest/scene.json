@@ -1,0 +1,48 @@
+{
+ "config": {
+  "direct_light_samples": 4,
+  "indirect_samples": 4,
+  "direct_emission_samples": 4
+ },
+ "sky": {
+  "color": [
+   0.2,
+   0.2,
+   0.2
+  ]
+ },
+ "groups": [
+  {
+   "name": "T1001",
+   "res": 64,
+   "denoise": true,
+   "dilate": true,
+   "fix_seams": false
+  }
+ ],
+ "meshes": [
+  {
+   "name": "floor",
+   "offset": 0,
+   "vertices": 4,
+   "indices": 6,
+   "group": 0
+  }
+ ],
+ "lights": [
+  {
+   "type": "point",
+   "position": [
+    0,
+    2,
+    0
+   ],
+   "color": [
+    50,
+    50,
+    50
+   ],
+   "range": 100.0
+  }
+ ]
+}
