@@ -5757,7 +5757,8 @@ await (async function presentation() {
   // a step (2026-12-08: walls and pieces are walked through, PC and touch alike); only the plan's bounds + 2 m keep the
   // walker near the space. A piece clicked turns the view to its middle (and walks closer when it is over 4 m away);
   // the panel opens as for any pick. Leaving puts back the camera from before.
-  const FP_EYE = 1.6, FP_SPEED = 1.4, FP_FAST = 3.2;
+  // walk 1.5x the first speeds (1.4 / 3.2 m/s felt slow on PC and phone, 2026-12-11)
+  const FP_EYE = 1.6, FP_SPEED = 2.1, FP_FAST = 4.8;
   const FP_CODES = { KeyW: 'f', ArrowUp: 'f', KeyS: 'b', ArrowDown: 'b', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r' };
   const fpDir = () => new THREE.Vector3(-Math.sin(fp.yaw) * Math.cos(fp.pitch), Math.sin(fp.pitch), -Math.cos(fp.yaw) * Math.cos(fp.pitch));
   const fpYaw = d => (Math.hypot(d.x, d.z) > 1e-4 ? Math.atan2(-d.x, -d.z) : fp.yaw);
@@ -5910,12 +5911,13 @@ await (async function presentation() {
     nav.keys.set(e.code, NAV_CODES[e.code]); nav.fast = e.shiftKey;
     if (!nav.raf) nav.raf = requestAnimationFrame(navStep);
   });
-  // a drag turns the view: the picture follows the pointer (a full screen height turns by the lens angle)
-  renderer.domElement.addEventListener('pointerdown', e => { if (fp.on && !fp.drag) fp.drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; });
+  // a drag turns the view: the picture follows the pointer (a full screen height turns by the lens angle).
+  // A finger turns twice as far: on a phone the small screen made looking around while walking too slow (2026-12-11).
+  renderer.domElement.addEventListener('pointerdown', e => { if (fp.on && !fp.drag) fp.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, touch: e.pointerType === 'touch' }; });
   addEventListener('pointermove', e => {
     const g = fp.drag;
     if (!fp.on || !g || g.id !== e.pointerId) return;
-    const k = THREE.MathUtils.degToRad(camera.fov) / innerHeight;
+    const k = THREE.MathUtils.degToRad(camera.fov) / innerHeight * (g.touch ? 2 : 1);
     fp.yaw += (e.clientX - g.x) * k;
     fp.pitch = THREE.MathUtils.clamp(fp.pitch + (e.clientY - g.y) * k, -1.3, 1.3);
     g.x = e.clientX; g.y = e.clientY;

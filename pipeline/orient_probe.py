@@ -145,11 +145,16 @@ def _copy(me, sel, uvname, name, back, attrs=False, flip=None):
     # the mesh's own corner normals (custom normals), as the old full me.copy() carried them:
     # without them the copy shades with plain vertex normals and the back side reads other light
     cn = layer('corner_normals', me.corner_normals, 'vector', nl, np.float32, 3)[lidx]
-    if flip:
-        # winding reversed: the copy faces the other way. Kept as before (split normals, then flip_normals()):
-        # flip_normals() moves the encoded normals with their corners, so the copy shades with the normals a
-        # face reversed by orient_parts.reverse_faces gets in the final mesh (5-10 deg off -n on smooth
-        # normals). Exact -n changed the orient vote on 25 k BDCG faces (2026-12-03).
+    if flip and __import__('os').environ.get('LM_PROBE_BACK_FREE', '1') == '1':
+        # winding reversed, exact -n as free custom normals: skips normals_split_custom_set (copy_back 14.5 -> 3.8 s
+        # on uv25, 3.7 M faces). Votes moved on 0.62 % flipped / 0.52 % sheet area, a probe seed change moves
+        # 1.52 % / 2.22 % (2026-12-11).
+        dme.flip_normals()
+        dme.attributes.new('custom_normal', 'FLOAT_VECTOR', 'CORNER').data.foreach_set('vector', (-cn).ravel())
+    elif flip:
+        # LM_PROBE_BACK_FREE=0, the old copy: split normals, then flip_normals(). flip_normals() moves the encoded
+        # normals with their corners, so the copy shades with the normals a face reversed by
+        # orient_parts.reverse_faces gets in the final mesh (5-10 deg off -n on smooth normals).
         dme.normals_split_custom_set(cn)
         dme.flip_normals()
     else:
@@ -305,8 +310,12 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     group_faces = int(os.environ.get('LM_PROBE_GROUP_FACES', 1_000_000))
     reach = float(os.environ.get('LM_PROBE_REACH_M', 1.5)) * 10          # scene units are 10 cm
     occ_cap = int(os.environ.get('LM_PROBE_OCCLUDER_FACES', 1_500_000))
+    split_s = dict.fromkeys(('prep', 'groups', 'copy_front', 'copy_casters', 'copy_back', 'bake', 'read', 'free'), 0.0)
+    split_s['prep'] = time.perf_counter() - t0
+    tg = time.perf_counter()
     groups = [(None, None)] if nf <= cap else _spatial_groups(me, obj, group_faces, reach, occ_cap)
     _release(me)
+    split_s['groups'] = time.perf_counter() - tg
     full_tile_count = 2 * len(tiles)
     probe_tile_count = 0
     keep = {}
@@ -337,10 +346,14 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
                 front = obj
             else:
                 obj.hide_render = True
+                tc = time.perf_counter()
                 front = bpy.data.objects.new('ORIENT_PROBE_F', _copy(me, gfaces, uvname, 'ORIENT_PROBE_F', back=False, attrs=True))
                 temp.append(front)
+                split_s['copy_front'] += time.perf_counter() - tc
+                tc = time.perf_counter()
                 if len(occ):
                     temp.append(bpy.data.objects.new('ORIENT_PROBE_O', _copy(me, occ, uvname, 'ORIENT_PROBE_O', back=False, attrs=True)))
+                split_s['copy_casters'] += time.perf_counter() - tc
             gt = tile[gfaces]
             # Include interior corners as well as centroids so a face that crosses a page keeps both targets.
             group_tiles = tiles if front is obj else atlas_tiles(front.data, uvname)
@@ -349,8 +362,14 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
             img = _probe_image(allt)
             for m in mats:
                 m.node_tree.nodes['BAKE_TARGET'].image = img
-            do = bpy.data.objects.new('ORIENT_PROBE_B', _copy(me, gfaces, uvname, 'ORIENT_PROBE_B', back=True))
+            tc = time.perf_counter()
+            # Heavy scenes: the back copy joins the front copy, so each group is one Cycles session (scene sync,
+            # BVH, device upload) instead of two. Same votes (0.0001 % of the area differs); uv25 probe 54 -> 45 s.
+            # LM_PROBE_JOIN=0: two objects as before.
+            join = front is not obj and os.environ.get('LM_PROBE_JOIN', '1') == '1'
+            do = bpy.data.objects.new('ORIENT_PROBE_B', _copy(me, gfaces, uvname, 'ORIENT_PROBE_B', back=True, attrs=join))
             temp.append(do)
+            split_s['copy_back'] += time.perf_counter() - tc
             for o in temp:
                 o.matrix_world = obj.matrix_world
                 scene.collection.objects.link(o)
@@ -359,16 +378,26 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
                 o.select_set(False)
             front.select_set(True); do.select_set(True)
             vl.objects.active = front
+            if join:
+                tj = time.perf_counter()
+                dmesh = do.data
+                bpy.ops.object.join()
+                temp.remove(do)
+                bpy.data.meshes.remove(dmesh)
+                split_s['join'] = split_s.get('join', 0.0) + time.perf_counter() - tj
             sizes.append((len(gfaces), int(len(occ)) if occ is not None else 0))
             _mem(f'group{gi}_before_bake')
             tb = time.perf_counter()
             bpy.ops.object.bake(type='COMBINED')
             t_bake += time.perf_counter() - tb
             _mem(f'group{gi}_after_bake')
+            tr0 = time.perf_counter()
             px = _read_tiles(img, allt)
             for t in np.unique(gt):
                 s = gfaces[gt == t]
                 fa[s] = px[t][y[s], x[s]]; fb[s] = px[t + 10 * B_ROWS][y[s], x[s]]
+            split_s['read'] += time.perf_counter() - tr0
+            tf = time.perf_counter()
             for o in temp:
                 d = o.data
                 bpy.data.objects.remove(o)
@@ -376,6 +405,8 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
             bpy.data.images.remove(img)
             obj.hide_render = hide_keep
             _trim()
+            split_s['free'] += time.perf_counter() - tf
+    split_s['bake'] = t_bake
     print('ORIENT_PROBE_GROUPS', len(groups), 'faces / shadow casters', sizes, flush=True)
     print('ORIENT_PROBE_TILES', probe_tile_count, 'of', len(groups) * full_tile_count, flush=True)
     scene.cycles.samples = spp
@@ -407,7 +438,8 @@ def probe_and_orient(obj, scene, uvname, mats, tiles, ratio=1.5):
     info = {'probe_bake_s': round(t_bake, 1), 'regions': int(nr), 'regions_flipped': int(flip_reg.sum()),
             'faces_flipped': int(flip.sum()), 'flipped_area_share': round(float(area[flip].sum() / area.sum()), 4),
             'regions_s': round(t_reg, 1), 'total_s': round(time.perf_counter() - t0, 1),
-            'sheet_faces': int(sheet.sum()), 'sheet_area_share': round(float(area[sheet].sum() / area.sum()), 4)}
+            'sheet_faces': int(sheet.sum()), 'sheet_area_share': round(float(area[sheet].sum() / area.sum()), 4),
+            'split_s': {k: round(v, 1) for k, v in split_s.items()}}
     att = me.attributes.get('lm_sheet') or me.attributes.new('lm_sheet', 'BOOLEAN', 'FACE')
     att.data.foreach_set('value', sheet.tolist())
     return flip, info

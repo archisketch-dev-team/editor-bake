@@ -242,40 +242,28 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
+    # A model the LOD tool cannot take (geometry_glb.js v1: 'Requires indexed triangles ...') failed again on every bake:
+    # prod Aupe1U1UQF 2026-12-11, 3 products, 330 s of the product LOD step for 0 new LODs. The failure is stored
+    # for this exact source + tool version; a new upload or a tool change makes a new version and tries again.
+    failed_key = f'modelings/{product}/LOD/failed/{version}.json'
+    if missing and head(s3, target, failed_key) is not None:
+        raise KnownFailure('LOD tool failed on this source before (cached)')
+    if missing and cached['LOD0'] is None:
+        # Seconds instead of minutes: read only the source's glTF JSON and ask the LOD tool's own input rules first.
+        # A source it cannot take is stored as failed before any download, glTF pack or Blender UV2 run.
+        reason = precheck_source(s3, source, key, revision)
+        if reason:
+            _store_failure(s3, target, failed_key, f'precheck: {reason}')
+            raise KnownFailure(f'LOD tool cannot take this source ({reason})')
     reports = {}
     if missing:
-        with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
-            work = Path(tmp).resolve()
-            if cached['LOD0'] is not None:
-                # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
-                lod0 = work / 'lod0.glb'
-                s3.download_file(target, keys['LOD0'], str(lod0))
-            else:
-                lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
-            expected = uv2_report(lod0, optimizer)['primitives']
-            def level_path(level):
-                return lod0 if LEVELS[level] is None else work / f'{level.lower()}.glb'
-            for level in missing:
-                spec = LEVELS[level]
-                if spec is None:
-                    continue
-                cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(lod0), str(level_path(level)),
-                       f"--mode={spec['mode']}", f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
-                       f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
-                if expect_mm:
-                    cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
-                subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
-                info = json.loads(level_path(level).with_suffix('.json').read_text())
-                # Short of the target, the reason stays in the result: 'error' = the shape / shading / UV budget is
-                # used up, 'topology' = protected UV2 borders, locked material borders or separate parts stop it.
-                reports[level] = {'share': info['share'], 'limit': info['limit'], 'units': info['units']['unit'],
-                                  'unit_source': info['units']['source']}
-            for level in missing:
-                # Never publish a bake level without the lightmap UV channel (editor levels do not use it).
-                if LEVELS[level] is None or LEVELS[level]['mode'] == 'bake':
-                    check_lod_uv2(level_path(level), level, expected, optimizer)
-            for level in missing:
-                put_once(s3, target, keys[level], level_path(level), version)
+        try:
+            reports = _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch,
+                                   version, expect_mm)
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            if not out_of_memory(exc):
+                _store_failure(s3, target, failed_key, describe(exc))
+            raise
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
             'geometry': geometry_copies(s3, target, product, keys, version, optimizer, scratch)}
@@ -324,6 +312,104 @@ def geometry_copies(s3, target, product, keys, version, optimizer, scratch):
         print(f'Product LOD geometry copies skipped: {product}: {exc!r}', flush=True)
     return out
 
+
+class KnownFailure(ValueError):
+    pass
+
+
+def _store_failure(s3, target, failed_key, error):
+    try:
+        s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
+                      Body=json.dumps({'error': error[:500]}).encode())
+    except ClientError:
+        pass   # only a skip shortcut: the bake goes on with the original asset either way
+
+
+def source_json(s3, bucket, key, revision):
+    """The glTF JSON of the source: a .gltf file is the JSON, a GLB only its JSON chunk (two ranged reads)."""
+    def read(first, last):
+        response = s3.get_object(Bucket=bucket, Key=key, IfMatch=revision['ETag'], Range=f'bytes={first}-{last}')
+        with closing(response['Body']) as body:
+            return body.read()
+    if PurePosixPath(key).suffix.lower() == '.gltf':
+        return json.loads(read(0, revision.get('ContentLength', 1 << 30)).decode('utf-8'))
+    head_bytes = read(0, 19)
+    if len(head_bytes) < 20 or head_bytes[:4] != b'glTF' or head_bytes[16:20] != b'JSON':
+        raise ValueError('source is not a GLB')
+    length = int.from_bytes(head_bytes[12:16], 'little')
+    return json.loads(read(20, 19 + length).decode('utf-8'))
+
+
+def tool_rejects(doc, uv2_by_blender):
+    """Why lod_v2.js would fail on this model, or ''. It reads the model with glTF-Transform, so accessors shared
+    between primitives and non-float attributes are fine (they stopped the v1 tool, geometry_glb.js). Shape keys and
+    skins cannot follow a mesh whose vertices are removed. It reads every primitive's indices: a model without
+    TEXCOORD_1 is re-exported by Blender first (product_uv2.py), which writes indexed triangles; one that keeps its
+    own UV2 must already have them."""
+    prims = [prim for mesh in doc.get('meshes', []) for prim in mesh.get('primitives', [])]
+    if any(prim.get('targets') for prim in prims):
+        return 'shape keys'
+    if doc.get('skins'):
+        return 'skin'
+    if uv2_by_blender:
+        return ''
+    if any(prim.get('indices') is None for prim in prims):
+        return 'triangles without indices'
+    if any((prim.get('mode', 4)) != 4 for prim in prims):
+        return 'lines or points'
+    return ''
+
+def precheck_source(s3, bucket, key, revision):
+    """'' when the LOD tool can take the source, else the reason. Never fails the product on its own: an unread
+    JSON returns '' and the normal path decides."""
+    try:
+        doc = source_json(s3, bucket, key, revision)
+    except Exception:   # noqa: BLE001 - only a shortcut: an unread source takes the normal path
+        return ''
+    prims = [prim for mesh in doc.get('meshes', []) for prim in mesh.get('primitives', [])]
+    if not prims:
+        return ''
+    uv2_by_blender = any('TEXCOORD_1' not in prim.get('attributes', {}) for prim in prims if prim.get('mode', 4) == 4)
+    return tool_rejects(doc, uv2_by_blender)
+
+
+def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch, version, expect_mm):
+    """Build and store the missing levels (LOD0 from the source, the others from LOD0 with lod_v2.js). Returns
+    {level: share / limit / units} of the levels made here."""
+    reports = {}
+    with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
+        work = Path(tmp).resolve()
+        if cached['LOD0'] is not None:
+            # Reuse the stored LOD0 so LOD1/LOD2 share its generated UV2.
+            lod0 = work / 'lod0.glb'
+            s3.download_file(target, keys['LOD0'], str(lod0))
+        else:
+            lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
+        expected = uv2_report(lod0, optimizer)['primitives']
+        def level_path(level):
+            return lod0 if LEVELS[level] is None else work / f'{level.lower()}.glb'
+        for level in missing:
+            spec = LEVELS[level]
+            if spec is None:
+                continue
+            cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(lod0), str(level_path(level)),
+                   f"--mode={spec['mode']}", f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
+                   f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
+            if expect_mm:
+                cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+            subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
+            info = json.loads(level_path(level).with_suffix('.json').read_text())
+            # Short of the target, the reason stays in the result: 'error' = the shape / shading / UV budget is
+            # used up, 'topology' = protected UV2 borders, locked material borders or separate parts stop it.
+            reports[level] = {'share': info['share'], 'limit': info['limit'], 'units': info['units']['unit'],
+                              'unit_source': info['units']['source']}
+        for level in missing:
+            # Never publish a bake level without the lightmap UV channel (editor levels do not use it).
+            if LEVELS[level] is None or LEVELS[level]['mode'] == 'bake':
+                check_lod_uv2(level_path(level), level, expected, optimizer)
+        for level in missing:
+            put_once(s3, target, keys[level], level_path(level), version)
+    return reports
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
