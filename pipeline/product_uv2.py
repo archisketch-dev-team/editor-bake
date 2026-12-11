@@ -5,6 +5,12 @@ Meshes that already have two UV layers are left untouched. UV0 is never edited.
 Same rule as the furniture bake (furn_lm.lightmap_uv): a clean UV0 (inside 0-1, no overlapping faces) is
 copied and its islands re-packed with UVPackmaster to fill the square (auto_chart.repack); any other UV0 gets
 a new unwrap (auto_chart.unwrap). Both packs use the same pixel margin.
+
+EB_UV2_RECHART=1 (product_lod_s3.py sets it when glb_uv2.mjs check finds a fragmented UV2): every mesh, also one
+that already has a UV2, gets a new unwrap on its welded topology. A model whose faces are all split apart (common
+for SketchUp exports) otherwise unwraps into one island per face, and a LOD cannot cross those island borders
+(2026-12-11, multi-desk set: 165,729 islands, median 1 triangle, LODs stuck at 90%; after welding 29,301 islands).
+Welding only joins the topology for the charts: the per-corner normals are kept and set back, UV0 is per corner too.
 """
 import os
 import sys
@@ -17,6 +23,30 @@ import auto_chart  # noqa: E402
 
 UV2 = 'ArchiFurnitureUV'
 TEX_PX = int(os.environ.get('EB_PRODUCT_UV2_TEX_PX', '1024'))
+RECHART = os.environ.get('EB_UV2_RECHART') == '1'
+
+
+def weld_keep_normals(obj):
+    """Merge vertices at the same position (topology only), keeping every corner normal as it was."""
+    import bmesh
+    me = obj.data
+    normals = np.empty(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get('vector', normals)
+    keep = me.attributes.new('eb_nrm', 'FLOAT_VECTOR', 'CORNER')
+    keep.data.foreach_set('vector', normals)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    before = len(bm.verts)
+    size = max(obj.dimensions) or 1.0
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=size * 1e-7)
+    after = len(bm.verts)
+    bm.to_mesh(me)
+    bm.free()
+    back = np.empty(len(me.loops) * 3, np.float32)
+    me.attributes['eb_nrm'].data.foreach_get('vector', back)
+    me.normals_split_custom_set(back.reshape(-1, 3))
+    me.attributes.remove(me.attributes['eb_nrm'])
+    return before, after
 
 
 def main():
@@ -31,8 +61,20 @@ def main():
     made = skipped = 0
     for name, obj in owners.items():
         mesh = obj.data
-        if len(mesh.uv_layers) >= 2:
+        if len(mesh.uv_layers) >= 2 and not RECHART:
             skipped += 1
+            continue
+        if RECHART:
+            v0, v1 = weld_keep_normals(obj)
+            if len(mesh.uv_layers) < 2:
+                mesh.uv_layers.new(name=UV2)
+            uv2 = mesh.uv_layers[1].name
+            mesh.uv_layers.active = mesh.uv_layers[uv2]
+            info = {'from': 'rechart', 'welded': [v0, v1], **auto_chart.unwrap(obj, uv2, TEX_PX, margin_px=2)}
+            mesh.uv_layers[0].active_render = True
+            info['fill'] = round(auto_chart.uv_fill(mesh, uv2), 3)
+            made += 1
+            print('PRODUCT_UV2', name, info, flush=True)
             continue
         if not mesh.uv_layers:
             mesh.uv_layers.new(name='UVMap')   # keep UV0 as TEXCOORD_0

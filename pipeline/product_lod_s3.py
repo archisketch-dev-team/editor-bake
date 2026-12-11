@@ -26,13 +26,24 @@ SOURCE_HOSTS = {
     'dev-resources.archisketch.com': BUCKETS['dev'],
     'resources.archisketch.com': BUCKETS['prod'],
 }
-LEVELS = {'LOD0': None, 'LOD1': '0.0005', 'LOD2': '0.005'}
-# Same seam rule as furn_lod.py: LOD1 and LOD2 keep the border of every UV island, texture and lightmap (a freed
-# border lets a face span two islands: stretched textures, or the black gutter of the baked lightmap).
-MODES = {'LOD1': '--uv-lock', 'LOD2': '--uv-lock'}
+# LOD v2 (glb-lod-optimizer scripts/lod_v2.js, 2026-12-11): a triangle target AND a physical error cap in mm (the
+# model's units are detected, render models are mostly mm). The v1 levels ('0.0005' / '0.005' with --uv-lock) were
+# metres on mm models, i.e. 0.5 / 5 micrometres, and locked every UV2 seam: LOD1/LOD2 kept ~99% of the triangles.
+#   bake levels share LOD0's UV2 and lightmap: UV2 island borders are protected, vertices are not moved.
+#   E1/E2 are editor / viewer levels: no lightmap, so UV2 is ignored and vertices are refined (simplifyWithUpdate).
+# normal_gain: weight of the shading error; higher keeps the shading closer at the cost of fewer removed triangles
+# (chair 026a: 300 -> LOD1 37% at 5.5 deg p99; 100 -> LOD2 22%).
+LEVELS = {'LOD0': None,
+          'LOD1': {'mode': 'bake', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
+          'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100},
+          'E1': {'mode': 'editor', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
+          'E2': {'mode': 'editor', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100}}
+MODES = 'lod-v2'
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent
-UV2_STEP = 'uv2-v1'
+# uv2-v2: a fragmented UV2 (glb_uv2.mjs 'fragmented') is re-unwrapped on welded topology (product_uv2.py
+# EB_UV2_RECHART). New name, so no lightmap or cache of the old UV2 is reused.
+UV2_STEP = 'uv2-v2'
 # Format of the geometry-only copy (glb_geo_only.mjs). A new format gets a new name, so old copies are never reused.
 GEO_STEP = 'geo1'
 
@@ -49,19 +60,27 @@ def ensure_uv2(glb, work, optimizer):
     before = uv2_report(glb, optimizer)
     if not before['primitives']:
         raise ValueError('source has no triangle meshes')
-    if before['missing'] == 0:
+    # A UV2 split into tiny islands (one per face on SketchUp-style models) is re-unwrapped too: a LOD cannot cross
+    # an island border, so such a UV2 keeps LOD1/LOD2 near the full triangle count.
+    rechart = before.get('fragmented', 0) > 0
+    if before['missing'] == 0 and not rechart:
         return glb
     blender = os.environ.get('EB_BLENDER')
     if not blender:
         raise ValueError('source has no TEXCOORD_1 and EB_BLENDER is not set')
-    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
+    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer), 'EB_UV2_RECHART': '1' if rechart else '0'}
     plain, made = work / 'uv2-in.glb', work / 'uv2-out.glb'
     subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'plain', str(glb), str(plain)], env=env,
                    check=True, capture_output=True)
-    subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1',
-                    '--python', str(HERE / 'product_uv2.py'), '--', str(plain), str(made)],
-                   check=True, capture_output=True)
-    after = uv2_report(made, optimizer)
+    def unwrap(env):
+        subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1',
+                        '--python', str(HERE / 'product_uv2.py'), '--', str(plain), str(made)],
+                       check=True, capture_output=True, env=env)
+        return uv2_report(made, optimizer)
+    after = unwrap(env)
+    if after.get('fragmented', 0) and not rechart:
+        # A UV2 copied from a fragmented UV0 is just as fragmented: unwrap again on welded topology.
+        after = unwrap({**env, 'EB_UV2_RECHART': '1'})
     if after['missing'] or after['outOfRange']:
         raise ValueError(f'could not create a valid TEXCOORD_1: {after}')
     return made
@@ -196,7 +215,7 @@ await io.write(process.argv[2], doc);
 
 def optimizer_version(optimizer):
     files = sorted((optimizer / 'src').glob('*.js'))
-    files += [optimizer / 'scripts/geometry_glb.js', optimizer / 'package-lock.json']
+    files += [optimizer / 'scripts/geometry_glb.js', optimizer / 'scripts/lod_v2.js', optimizer / 'package-lock.json']
     digest = hashlib.sha256()
     for path in files:
         digest.update(hashlib.sha256(path.read_bytes()).digest())
@@ -206,6 +225,13 @@ def optimizer_version(optimizer):
 def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', product):
         raise ValueError('invalid product ID')
+    # A source is the render asset URL, or {'url': ..., 'dimensions': {'width', 'height', 'depth'} in mm} so the LOD
+    # tool checks the model's units against the product size instead of guessing them from the extent.
+    expect_mm = None
+    if isinstance(url, dict):
+        dims = url.get('dimensions') or {}
+        expect_mm = [float(dims[k]) for k in ('width', 'height', 'depth') if float(dims.get(k) or 0) > 0] or None
+        url = url['url']
     source, key = source_asset(url)
     revision = head(s3, source, key)
     if revision is None:
@@ -216,6 +242,7 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
+    reports = {}
     if missing:
         with tempfile.TemporaryDirectory(prefix='product-lod-', dir=scratch) as tmp:
             work = Path(tmp).resolve()
@@ -226,22 +253,30 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
             else:
                 lod0 = ensure_uv2(stage_source(s3, source, key, revision, work, optimizer), work, optimizer)
             expected = uv2_report(lod0, optimizer)['primitives']
-            for level in missing:
-                if LEVELS[level] is None:
-                    continue
-                # One run per level: the seam mode applies to the whole run.
-                subprocess.run(['node', str(optimizer / 'scripts/geometry_glb.js'), str(lod0),
-                                str(work / level.lower()), LEVELS[level], CODEC, MODES[level], '--absolute-error'],
-                               cwd=optimizer, check=True, capture_output=True)
             def level_path(level):
-                error = LEVELS[level]
-                return lod0 if error is None else work / f'{level.lower()}.{round(float(error) * 1e6)}ppm.glb'
+                return lod0 if LEVELS[level] is None else work / f'{level.lower()}.glb'
             for level in missing:
-                # Never publish a level without the lightmap UV channel.
-                check_lod_uv2(level_path(level), level, expected, optimizer)
+                spec = LEVELS[level]
+                if spec is None:
+                    continue
+                cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(lod0), str(level_path(level)),
+                       f"--mode={spec['mode']}", f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
+                       f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
+                if expect_mm:
+                    cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+                subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
+                info = json.loads(level_path(level).with_suffix('.json').read_text())
+                # Short of the target, the reason stays in the result: 'error' = the shape / shading / UV budget is
+                # used up, 'topology' = protected UV2 borders, locked material borders or separate parts stop it.
+                reports[level] = {'share': info['share'], 'limit': info['limit'], 'units': info['units']['unit'],
+                                  'unit_source': info['units']['source']}
+            for level in missing:
+                # Never publish a bake level without the lightmap UV channel (editor levels do not use it).
+                if LEVELS[level] is None or LEVELS[level]['mode'] == 'bake':
+                    check_lod_uv2(level_path(level), level, expected, optimizer)
             for level in missing:
                 put_once(s3, target, keys[level], level_path(level), version)
-    return {'version': version, 'reused': [level for level in LEVELS if level not in missing],
+    return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()},
             'geometry': geometry_copies(s3, target, product, keys, version, optimizer, scratch)}
 
