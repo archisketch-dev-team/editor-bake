@@ -163,3 +163,35 @@ def test_new_levels_run_lod_v2_with_mode_units_and_keep_the_limit(monkeypatch, t
     assert checked == ['LOD0', 'LOD1', 'LOD2']                         # editor levels do not need UV2
     assert out['levels']['E2']['limit'] == 'topology' and out['levels']['LOD1']['units'] == 'mm'
     assert set(out['models']) == set(p.LEVELS)
+
+
+def test_levels_made_at_upload_under_the_modeling_are_copied_to_the_product():
+    """The upload worker stores LODs under modelings/<modelingId>/LOD/; a bake of a product using that modeling copies
+    them (same source, same version) instead of building them again."""
+    from botocore.exceptions import ClientError
+    import product_lod_s3 as m
+
+    class S3:
+        def __init__(self):
+            self.objs, self.copies = {}, []
+
+        def head_object(self, Bucket, Key):
+            if Key in self.objs:
+                return self.objs[Key]
+            raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
+
+        def copy_object(self, Bucket, Key, CopySource, MetadataDirective):
+            self.objs[Key] = dict(self.objs[CopySource['Key']])
+            self.copies.append((CopySource['Key'], Key))
+
+    s3 = S3()
+    keys = {level: f'modelings/P1/LOD/{level}/v.glb' for level in m.LEVELS}
+    for level in m.LEVELS:
+        s3.objs[f'modelings/M1/LOD/{level}/v.glb'] = {'ETag': '"x"'}
+    s3.objs[f'modelings/M1/LOD/LOD1/v.{m.GEO_STEP}.glb'] = {'ETag': '"g"'}
+    copied = m.adopt_modeling_levels(s3, 'bucket', 'P1', 'M1', keys, list(m.LEVELS))
+    assert copied == list(m.LEVELS)
+    assert all(keys[level] in s3.objs for level in m.LEVELS)
+    assert f'modelings/P1/LOD/LOD1/v.{m.GEO_STEP}.glb' in s3.objs
+    # nothing under the modeling: nothing copied, the bake builds as before
+    assert m.adopt_modeling_levels(S3(), 'bucket', 'P1', 'M1', keys, ['LOD1']) == []
