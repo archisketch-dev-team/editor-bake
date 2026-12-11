@@ -185,6 +185,10 @@ t_lod0=$(date +%s)
 if [ "$WRITE" = 1 ]; then
   lod_args=()
   if [ "$ENV_NAME" = prod ]; then lod_args=(--allow-prod-write); fi   # only queued prod jobs get here
+  # The bake only reuses product LODs; the LOD server (render-package-fast product_lod_worker.py) makes the missing ones
+  # in the background. Making them here held a dev bake 16 minutes for one model (2026-12-11).
+  # BAKE_PRODUCT_LOD_BUILD=1: make them here as before.
+  if [ "${BAKE_PRODUCT_LOD_BUILD:-0}" != 1 ]; then lod_args+=(--check-only); fi
   EB_BLENDER="${EB_BLENDER:-${eb_blender:-${BLENDER_BIN:-}}}" \
     python3 "$EB/pipeline/product_lod_s3.py" "$ENV_NAME" "$PRODUCT_SOURCES" "$ROOT/runs/$NAME.product-lods.json" "${lod_args[@]}"
 fi

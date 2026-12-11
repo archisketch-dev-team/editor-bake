@@ -223,7 +223,7 @@ def optimizer_version(optimizer):
     return digest.hexdigest()
 
 
-def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
+def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, build=True):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', product):
         raise ValueError('invalid product ID')
     # A source is the render asset URL, or {'url': ..., 'dimensions': {'width', 'height', 'depth'} in mm} so the LOD
@@ -261,6 +261,9 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch):
     failed_by_upload = modeling_id and head(s3, target, f'modelings/{modeling_id}/LOD/failed/{version}.json')
     if missing and (failed_by_upload or head(s3, target, failed_key) is not None):
         raise KnownFailure('LOD tool failed on this source before (cached)')
+    if missing and not build:
+        # --check-only (scene bake): never wait for a LOD here. The LOD server makes it (main() queues it).
+        raise NotBuiltHere(f'missing {missing}: queued for the LOD server')
     if missing and cached['LOD0'] is None:
         # Seconds instead of minutes: read only the source's glTF JSON and ask the LOD tool's own input rules first.
         # A source it cannot take is stored as failed before any download, glTF pack or Blender UV2 run.
@@ -390,6 +393,23 @@ class KnownFailure(ValueError):
     pass
 
 
+class NotBuiltHere(ValueError):
+    pass
+
+
+QUEUE_PREFIX = 'projects/_bake-assets/lod-queue/'   # read by render-package-fast modeling/util/product_lod_worker.py
+
+
+def queue_for_lod_server(s3, target, deployment, sources, chunk=20):
+    """Job files for the LOD server (same format as render-package-fast product_lod_after_upload.put_job)."""
+    import uuid
+    items = list(sources.items())
+    for first in range(0, len(items), chunk):
+        key = f'{QUEUE_PREFIX}{int(time.time() * 1000):015d}-{uuid.uuid4().hex[:8]}.json'
+        s3.put_object(Bucket=target, Key=key, ContentType='application/json',
+                      Body=json.dumps({'sources': dict(items[first:first + chunk]), 'deployment': deployment}).encode())
+
+
 def _store_failure(s3, target, failed_key, error):
     try:
         s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
@@ -496,6 +516,8 @@ def main():
     parser.add_argument('sources', type=Path, help='JSON mapping product ID to registered render asset URL')
     parser.add_argument('report', type=Path)
     parser.add_argument('--allow-prod-write', action='store_true')
+    parser.add_argument('--check-only', action='store_true',
+                        help='reuse existing LODs only; queue the missing ones for the LOD server instead of making them')
     args = parser.parse_args()
     if args.environment == 'prod' and not args.allow_prod_write:
         parser.error('production writes require --allow-prod-write')
@@ -506,13 +528,22 @@ def main():
     s3 = boto3.client('s3')   # low-level clients are thread safe
 
     def prepare(product, url):
-        return prepare_product(s3, BUCKETS[args.environment], product, url, optimizer, tool_version, args.report.parent)
+        return prepare_product(s3, BUCKETS[args.environment], product, url, optimizer, tool_version, args.report.parent,
+                               build=not args.check_only)
 
     workers = lod_workers()
     started = time.monotonic()
     total = len(sources)
     report('lod', total=total, completed=0)
     results = prepare_all(sources, prepare, workers, on_progress=lambda completed: report('lod', completed=completed))
+    if args.check_only:
+        queued = {p: sources[p] for p, item in results.items() if 'queued for the LOD server' in item.get('error', '')}
+        if queued:
+            try:
+                queue_for_lod_server(s3, BUCKETS[args.environment], args.environment, queued)
+                print(f'Product LOD: {len(queued)} missing, queued for the LOD server', flush=True)
+            except ClientError as exc:
+                print(f'Product LOD: missing ones not queued: {exc}', flush=True)
     args.report.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
     report('lod', state='done')
     print(f'Product LOD: {sum("models" in item for item in results.values())}/{len(sources)} ready '
