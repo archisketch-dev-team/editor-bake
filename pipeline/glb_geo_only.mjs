@@ -2,12 +2,16 @@
 // 투명 방식·양면)만 남긴다. 에디터는 이미 KTX2 에디터 모델(editorAsset)을 불러와 같은 이름의 재질을 갖고 있으므로,
 // LOD 를 쓸 때는 이 파일의 형상에 에디터 재질을 이름으로 붙인다. 텍스처를 두 번 받지 않고, PNG 대신 KTX2 가 그대로 쓰인다.
 //
-//   node pipeline/glb_geo_only.mjs <in.glb> <out.glb>     (EB_LOD_TOOL = glb-lod-optimizer 체크아웃, 그 안의 의존성을 쓴다)
+//   node pipeline/glb_geo_only.mjs <in.glb> <out.glb> [--no-quantize]   (EB_LOD_TOOL = glb-lod-optimizer 체크아웃, 그 안의 의존성을 쓴다)
+// --no-quantize: 형상은 실수 그대로 두고 텍스처만 뺀다. 제품 LOD1·LOD2 저장본(product_lod_s3.py)이 이것이다: 텍스처는 LOD0 의
+// 같은 이름 재질에서 가져다 쓰고, 라이트맵 UV2(TEXCOORD_1)는 정밀도를 잃지 않는다.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [input, output] = process.argv.slice(2);
-if (!input || !output) throw new Error('usage: glb_geo_only.mjs in.glb out.glb');
+const args = process.argv.slice(2);
+const noQuantize = args.includes('--no-quantize');
+const [input, output] = args.filter((a) => !a.startsWith('--'));
+if (!input || !output) throw new Error('usage: glb_geo_only.mjs in.glb out.glb [--no-quantize]');
 const tool = process.env.EB_LOD_TOOL;
 if (!tool) throw new Error('EB_LOD_TOOL is not set');
 const { createIO } = await import(pathToFileURL(path.join(tool, 'src/io.js')).href);
@@ -31,7 +35,10 @@ await doc.transform(prune({ propertyTypes: ['texture', 'sampler'] }));
 // - 이미 정수인 위치는 노드 보정이 겹칠 수 있어 그런 파일은 양자화하지 않는다(LOD 도구는 실수 위치만 내보낸다).
 // 베이크는 이 파일을 쓰지 않는다(라이트맵 UV2 는 원래 LOD 파일 그대로).
 const floatPositions = root.listMeshes().every((m) => m.listPrimitives().every((p) => p.getAttribute('POSITION')?.getComponentSize() === 4));
-if (floatPositions) await doc.transform(quantize({ quantizePosition: 14, quantizeNormal: 10, quantizeTexcoord: 12 }));
+// 읽는 쪽에 알린다: 이 파일에는 텍스처가 없고, 같은 이름의 재질 텍스처를 어디서 가져와야 하는지.
+//   --no-quantize(제품 LOD1·LOD2 저장본): 같은 버전의 LOD0 파일 / 형상 판: 에디터 모델(editorAsset)
+root.setExtras({ ...root.getExtras(), archisketch: { texturesFrom: noQuantize ? 'LOD0' : 'editorAsset', bindBy: 'materialName' } });
+if (floatPositions && !noQuantize) await doc.transform(quantize({ quantizePosition: 14, quantizeNormal: 10, quantizeTexcoord: 12 }));
 await io.write(output, doc);
 const n = root.listMeshes().reduce((s, m) => s + m.listPrimitives().length, 0);
 console.log(JSON.stringify({ materials: root.listMaterials().map((m) => m.getName()), primitives: n }));

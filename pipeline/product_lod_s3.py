@@ -29,7 +29,9 @@ SOURCE_HOSTS = {
 # LOD v2 (glb-lod-optimizer scripts/lod_v2.js, 2026-12-11): a triangle target AND a physical error cap in mm (the
 # model's units are detected, render models are mostly mm). The v1 levels ('0.0005' / '0.005' with --uv-lock) were
 # metres on mm models, i.e. 0.5 / 5 micrometres, and locked every UV2 seam: LOD1/LOD2 kept ~99% of the triangles.
-#   LOD1 / LOD2 share LOD0's UV2 and lightmap: UV2 island borders are protected, vertices are not moved. The editor
+#   LOD1 / LOD2 share LOD0's UV2 and lightmap: UV2 island borders are protected, vertices are not moved. They are
+#   stored WITHOUT textures (glb_geo_only.mjs --no-quantize): a reader takes the textures of LOD0's material of the
+#   same name. MODES 'lod-v2-notex' makes this a new version, so no textured LOD1 / LOD2 is mixed in. The editor
 #   and viewers use the same three files: separate editor levels (E1 / E2, no UV2) were dropped to keep the stored
 #   data small (2026-12-11, at most LOD0-LOD2 per model).
 # normal_gain: weight of the shading error; higher keeps the shading closer at the cost of fewer removed triangles
@@ -37,7 +39,7 @@ SOURCE_HOSTS = {
 LEVELS = {'LOD0': None,
           'LOD1': {'mode': 'bake', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
           'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100}}
-MODES = 'lod-v2'
+MODES = 'lod-v2-notex'
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent
 # uv2-v2: a fragmented UV2 (glb_uv2.mjs 'fragmented') is re-unwrapped on welded topology (product_uv2.py
@@ -435,6 +437,12 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
                 cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
             subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
             info = json.loads(level_path(level).with_suffix('.json').read_text())
+            # Stored without textures: they are LOD0's, under the same material names (2026-12-11: a 30 MB sofa
+            # stored its textures three times). Geometry and the lightmap UV2 stay full precision.
+            textured = level_path(level).with_name(f'{level.lower()}.textured.glb')
+            level_path(level).replace(textured)
+            subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(textured), str(level_path(level)), '--no-quantize'],
+                           env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
             # Short of the target, the reason stays in the result: 'error' = the shape / shading / UV budget is
             # used up, 'topology' = protected UV2 borders, locked material borders or separate parts stop it.
             reports[level] = {'share': info['share'], 'limit': info['limit'], 'units': info['units']['unit'],
