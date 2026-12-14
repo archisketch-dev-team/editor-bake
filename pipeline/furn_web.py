@@ -500,6 +500,11 @@ def surface_shader(mat):
     outs = [n for n in nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output] or \
            [n for n in nodes if n.type == 'OUTPUT_MATERIAL']
     first = outs[0].inputs['Surface'].links[0].from_node if outs and outs[0].inputs['Surface'].is_linked else None
+    # rpf make_sketchup_material puts a pass-through 'Z-Fighting' group between the Principled node and the
+    # output (render/domain/furniture/parts.py); read the shader feeding it.
+    while first is not None and first.type == 'GROUP' and first.node_tree is not None \
+            and first.node_tree.name.startswith('Z-Fighting') and first.inputs and first.inputs[0].is_linked:
+        first = first.inputs[0].links[0].from_node
     if first is not None and _known_shader(first):
         return first
     # prefer the engine group (the converted material), then a Principled BSDF
