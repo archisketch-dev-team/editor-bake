@@ -304,6 +304,11 @@ class Evaluator:
             channel = list(node.outputs).index(out)
             if channel < 3:
                 return as_color(self.socket(node.inputs[0]))[..., channel:channel + 1]
+        if t == 'ATTRIBUTE':
+            # The glTF importer multiplies a mesh COLOR_0 into Base Color (Attribute -> Mix MULTIPLY). The web
+            # material has no vertex colour, so read it as white: the result is the material's own colour factor
+            # (dev eP2KVvaCQby1g1DKysxBsw 2026-12-14, car COLOR_0 all 1.0, black plastic / chrome came out grey 0.8).
+            return np.ones((1, 1, 3 if out.type == 'RGBA' else 1), np.float32)
         if t in ('RGB', 'VALUE'):
             v = out.default_value
             return np.array(list(v)[:3] if hasattr(v, '__len__') else [v], np.float32).reshape(1, 1, -1)
