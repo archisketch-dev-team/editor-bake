@@ -117,6 +117,22 @@ def run(cmd):
     return r
 
 
+def toktx(enc, dst, src):
+    """Encode one KTX2. BasisU ETC1S can abort on some images (toktx 4.4.2:
+    `early_out_err >= 0` assertion, a 2816x1536 car texture on dev 2026-12-14);
+    those are written as UASTC, which the viewer's KTX2Loader also reads."""
+    cmd = [TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0']
+    try:
+        return run([*cmd, *enc, str(dst), str(src)])
+    except RuntimeError as error:
+        if 'etc1s' not in enc:
+            raise
+        print('WEB_OPT etc1s failed, UASTC fallback', dst.name, str(error).splitlines()[-1][-160:], flush=True)
+        STATS['etc1s_fallback'] = STATS.get('etc1s_fallback', 0) + 1
+        return run([*cmd, '--encode', 'uastc', '--uastc_quality', '2', '--zcmp', '18',
+                    '--assign_oetf', 'srgb', str(dst), str(src)])
+
+
 # ---- geometry ----
 src = WEB / man['furniture_high']['model']
 GP = [GLTFPACK, '-kn', '-km', '-ke', '-kv', '-vtf', '-vpf', '-vp', '16', '-cc']   # keep names / materials / unused UV2, float UVs
@@ -298,17 +314,17 @@ def encode(rel):
         # Change only the lossless wrapper for lightmaps. Material cache keys and UASTC blocks stay the same.
         zstd_level = '3' if kind[rel] in ('lightmap', 'combined') else '18'
         enc = ['--encode', 'uastc', '--uastc_quality', '2', '--zcmp', zstd_level, '--assign_oetf', 'linear']
-    run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc, str(out), str(tmp)])
+    toktx(enc, out, tmp)
     if kind[rel] == 'combined':
         mw, mh = Image.open(tmp).size
         k = min(1.0, COMB_MOBILE_PX / max(mw, mh))
         if k < 1.0:
             Image.open(tmp).resize((int(mw * k) // 4 * 4, int(mh * k) // 4 * 4), Image.LANCZOS).save(tmp)
-            run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc, str(mob), str(tmp)])
+            toktx(enc, mob, tmp)
         elif ENC_FAST:
             shutil.copyfile(out, mob)      # same pixels, same settings: the encoder would write the same file
         else:
-            run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc, str(mob), str(tmp)])
+            toktx(enc, mob, tmp)
     elif kind[rel] != 'lightmap':
         # mobile: material textures at most 512 px (_m.ktx2), lightmaps stay 1K
         mw, mh = Image.open(tmp).size
@@ -319,8 +335,7 @@ def encode(rel):
         if k >= 1.0 and ENC_FAST:
             shutil.copyfile(out, mob)
         else:
-            run([TOKTX, '--t2', '--genmipmap', *MIP_FILTER, '--lower_left_maps_to_s0t0', *enc,
-                 str(srcp.with_name(srcp.stem + '_m.ktx2')), str(tmp)])
+            toktx(enc, srcp.with_name(srcp.stem + '_m.ktx2'), tmp)
     tmp.unlink()
     if key:
         sd = STORE / key[:2] / key
