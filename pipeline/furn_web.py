@@ -478,17 +478,53 @@ def split_opaque_faces(me, mat_index, starts, orig, high, solid=0.98):
         print(f'[opaque split] {h.get("name")}: {len(opaque)} of {len(faces)} faces opaque', flush=True)
 
 
+# Materials whose surface could not be read: they bake / show untextured grey (0.8). Kept in the manifest
+# (furniture_high.material_warnings) so a missing texture can be traced from the bake result alone.
+MATERIAL_WARNINGS = []
+
+
+def _known_shader(n):
+    if n.type == 'BSDF_PRINCIPLED':
+        return True
+    if n.type != 'GROUP' or n.node_tree is None:
+        return False
+    return (n.node_tree.name.split('.')[0] in ('GLTF_NODE', 'Render_structure', 'Render', 'Texture_Shader')
+            or any(k in n.inputs for k in GROUP_COLOUR))
+
+
+def surface_shader(mat):
+    """The shader node feeding the active Material Output, or - when that link is missing or ends in a node
+    this exporter does not read - the material's own GLTF_NODE / Principled node (dev eP2KVvaCQby1g1DKysxBsw
+    2026-12-14: a glTF car, 52 of its 53 materials came out grey 0.8 without textures). None when neither."""
+    nodes = mat.node_tree.nodes
+    outs = [n for n in nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output] or \
+           [n for n in nodes if n.type == 'OUTPUT_MATERIAL']
+    first = outs[0].inputs['Surface'].links[0].from_node if outs and outs[0].inputs['Surface'].is_linked else None
+    if first is not None and _known_shader(first):
+        return first
+    # prefer the engine group (the converted material), then a Principled BSDF
+    found = next((n for n in nodes if n.type == 'GROUP' and _known_shader(n)), None) or \
+        next((n for n in nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    MATERIAL_WARNINGS.append({
+        'material': mat.name,
+        'surface': None if first is None else
+        f"{first.type}:{first.node_tree.name if first.type == 'GROUP' and first.node_tree else first.name}",
+        'outputs': len(outs), 'nodes': sorted({n.type for n in nodes}),
+        'used': None if found is None else found.type})
+    print('FURN_WEB material fallback', json.dumps(MATERIAL_WARNINGS[-1]), flush=True)
+    return found
+
+
 def high_material(mat):
     """glTF-style parameters of a GLTF_NODE / Principled material for the web high mode."""
     info = {'name': mat.name if mat else None, 'color': None, 'color_factor': [.8, .8, .8], 'normal': None,
             'rome': None, 'rough': .5, 'metal': 0.0, 'alpha_tex': None, 'alpha_ch': 'a', 'alpha': 1.0,
             'emit': None, 'emit_color': [0, 0, 0], 'emit_strength': 0.0, 'mapping': None, 'blend': False}
-    if mat is None or not mat.use_nodes:
+    if mat is None or not mat.use_nodes or mat.node_tree is None:
         return info
-    outs = [n for n in mat.node_tree.nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output]
-    if not outs or not outs[0].inputs['Surface'].is_linked:
+    sh = surface_shader(mat)
+    if sh is None:
         return info
-    sh = outs[0].inputs['Surface'].links[0].from_node
     if sh.type == 'GROUP' and sh.node_tree and sh.node_tree.name.split('.')[0] == 'GLTF_NODE':
         di, rome, nm, ap, em, es = (sh.inputs[k] for k in ('DI', 'ROME', 'NM', 'AP', 'EM', 'Emission Strength'))
         rough_s = metal_s = rome
@@ -958,6 +994,8 @@ if HIGH:
     # low (one baked sheet) is dropped: high is the furniture model.
     manifest.pop('furniture', None)
     manifest['furniture_high'] = {'model': glb.name, 'meshes': sorted(meshes, key=lambda m: m['name'])}
+    if MATERIAL_WARNINGS:
+        manifest['furniture_high']['material_warnings'] = MATERIAL_WARNINGS
     if inst_manifest:
         manifest['furniture_inst'] = inst_manifest
     else:
