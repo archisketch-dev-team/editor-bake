@@ -9,7 +9,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const tool = process.env.EB_LOD_TOOL || path.join(process.env.HOME, '.local/webopt/glb-lod-optimizer');
-const { MeshoptSimplifier } = await import(pathToFileURL(path.join(tool, 'node_modules/meshoptimizer/index.module.js')).href);
+// meshoptimizer <= 0.2x ships index.module.js, 1.x only index.js (glb-lod-optimizer #8 moved to 1.3.0).
+const mo = path.join(tool, 'node_modules/meshoptimizer');
+const entry = ['index.module.js', 'index.js'].map((f) => path.join(mo, f)).find((f) => fs.existsSync(f));
+if (!entry) throw new Error(`meshoptimizer not found under ${mo}`);
+const { MeshoptSimplifier } = await import(pathToFileURL(entry).href);
 await MeshoptSimplifier.ready;
 
 const buf = fs.readFileSync(process.argv[2]);
