@@ -164,7 +164,7 @@ def has_empty_scene(doc):
 
 def pack_source(source, glb, optimizer):
     """One GLB with one buffer, cleaned of what the glTF validator in geometry_glb.js rejects although
-    the model itself is fine (prod 2026-11-30): scenes without nodes (Bolide Table, OLLI chairs:
+    the model itself is fine (prod 2026-11-30): CMYK JPEG textures become sRGB (2026-12-17), scenes without nodes (Bolide Table, OLLI chairs:
     scenes [0 nodes, 1 node, 0 nodes], EMPTY_ENTITY) are removed, zero or non-unit normals (YUCCATREE,
     ACCESSOR_VECTOR3_NON_UNIT) are replaced by a face normal or normalised."""
     subprocess.run(['node', '--input-type=module', '-e', '''
@@ -180,6 +180,15 @@ if (kept.length) {
   const current = root.getDefaultScene();
   for (const scene of scenes) if (!kept.includes(scene)) scene.dispose();
   root.setDefaultScene(current && kept.includes(current) ? current : kept[0]);
+}
+// CMYK JPEG textures (prod 2026-12-17: modelings ce43398d..., 7dcc1e02..., 150 px swatches) fail the validator
+// (IMAGE_DATA_INVALID "Invalid number of JPEG color channels"); browsers show them, so they become sRGB JPEGs.
+const sharp = (await import('sharp')).default;
+for (const texture of root.listTextures()) {
+  const image = texture.getImage();
+  if (texture.getMimeType() !== 'image/jpeg' || !image) continue;
+  if ((await sharp(image).metadata()).space !== 'cmyk') continue;
+  texture.setImage(new Uint8Array(await sharp(image).toColourspace('srgb').jpeg({quality: 95}).toBuffer()));
 }
 // Unit normals: a zero normal (YUCCATREE, 2026-11-30) fails the validator (ACCESSOR_VECTOR3_NON_UNIT).
 // It gets the normal of a triangle that uses the vertex, else +Z; other vectors are normalised.
