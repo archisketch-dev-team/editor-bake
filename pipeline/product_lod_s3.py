@@ -36,9 +36,14 @@ SOURCE_HOSTS = {
 #   data small (2026-12-11, at most LOD0-LOD2 per model).
 # normal_gain: weight of the shading error; higher keeps the shading closer at the cost of fewer removed triangles
 # (chair 026a: 300 -> LOD1 37% at 5.5 deg p99; 100 -> LOD2 22%).
+# drop_mm / drop_rel (lod_v2.js --drop-small-mm / --drop-small-rel, 2026-12-18): parts smaller than drop_mm and than
+# drop_rel of the model diagonal (bolts, screws, washers) are left out of LOD1 / LOD2, unless they are more than 3% of
+# the model surface (bead chandeliers). A 28 mm handle stays (2026-12-11 chair 026a).
 LEVELS = {'LOD0': None,
-          'LOD1': {'mode': 'bake', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300},
-          'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100}}
+          'LOD1': {'mode': 'bake', 'ratio': 0.35, 'error_mm': 2, 'normal_tol': 0.3, 'normal_gain': 300,
+                   'drop_mm': 15, 'drop_rel': 0.02},
+          'LOD2': {'mode': 'bake', 'ratio': 0.10, 'error_mm': 6, 'normal_tol': 0.3, 'normal_gain': 100,
+                   'drop_mm': 25, 'drop_rel': 0.03}}
 MODES = 'lod-v2-notex'
 CODEC = '--codec=meshopt'
 HERE = Path(__file__).resolve().parent
@@ -223,6 +228,15 @@ await io.write(process.argv[2], doc);
 ''', str(source), str(glb)], cwd=optimizer, check=True, capture_output=True)
 
 
+def lod0_tool_version(optimizer):
+    """What LOD0 is made with (pack, UV2 check and Blender unwrap), not lod_v2.js: a change of the LOD1/LOD2 tool must
+    not throw away every stored LOD0 and run the Blender UV2 again (2026-12-18). Missing files count as empty."""
+    digest = hashlib.sha256()
+    for path in (HERE / 'glb_uv2.mjs', HERE / 'product_uv2.py', optimizer / 'src/io.js', optimizer / 'package-lock.json'):
+        digest.update(hashlib.sha256(path.read_bytes() if path.is_file() else b'').digest())
+    return digest.hexdigest()
+
+
 def optimizer_version(optimizer):
     files = sorted((optimizer / 'src').glob('*.js'))
     files += [optimizer / 'scripts/geometry_glb.js', optimizer / 'scripts/lod_v2.js', optimizer / 'package-lock.json']
@@ -255,7 +269,12 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
     # Registered render folders are versioned. The source key and ETag invalidate the set on updates.
     version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
                                         tool_version, LEVELS, MODES, CODEC, UV2_STEP]).encode()).hexdigest()
-    keys = {level: f'modelings/{product}/LOD/{level}/{version}.glb' for level in LEVELS}
+    # LOD0 has its own version (source + LOD0 tools), so a LOD1/LOD2 change reuses it: _make_levels then builds only
+    # the other levels from the stored LOD0, which also keeps the lightmap UV2 they share.
+    lod0 = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
+                                      lod0_tool_version(optimizer), UV2_STEP, 'LOD0']).encode()).hexdigest()
+    keys = {level: f'modelings/{product}/LOD/{level}/{lod0 if LEVELS[level] is None else version}.glb'
+            for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
     missing = [level for level, obj in cached.items() if obj is None]
     if missing and modeling_id:
@@ -497,6 +516,8 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
             cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(lod0), str(level_path(level)),
                    f"--mode={spec['mode']}", f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
                    f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
+            if spec.get('drop_mm'):
+                cmd += [f"--drop-small-mm={spec['drop_mm']}", f"--drop-small-rel={spec['drop_rel']}"]
             if expect_mm:
                 cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
             subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
@@ -511,6 +532,8 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
             # used up, 'topology' = protected UV2 borders, locked material borders or separate parts stop it.
             reports[level] = {'share': info['share'], 'limit': info['limit'], 'units': info['units']['unit'],
                               'unit_source': info['units']['source']}
+            if info.get('dropped', {}).get('parts'):
+                reports[level]['dropped'] = {k: info['dropped'][k] for k in ('parts', 'triangles', 'limitMm')}
         for level in missing:
             # Never publish a bake level without the lightmap UV channel (editor levels do not use it).
             if LEVELS[level] is None or LEVELS[level]['mode'] == 'bake':
