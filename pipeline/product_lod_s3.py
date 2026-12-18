@@ -111,8 +111,8 @@ def source_asset(url):
     source = urlsplit(url)
     key = unquote(source.path).lstrip('/')
     if (source.scheme != 'https' or source.netloc not in SOURCE_HOSTS
-            or PurePosixPath(key).suffix.lower() not in {'.glb', '.gltf'}):
-        raise ValueError('registered source must be a GLB or glTF on the furniture CDN')
+            or PurePosixPath(key).suffix.lower() not in {'.glb', '.gltf', '.json'}):
+        raise ValueError('registered source must be a GLB, glTF or three.js JSON on the furniture CDN')
     return SOURCE_HOSTS[source.netloc], key
 
 
@@ -126,6 +126,23 @@ def stage_source(s3, bucket, key, revision, work, optimizer):
     with closing(response['Body']) as body, original.open('wb') as output:
         for chunk in body.iter_chunks(chunk_size=1024 * 1024):
             output.write(chunk)
+    if suffix == '.json':
+        # An old three.js JSON model (three_legacy_glb.py): its maps lie next to it, by plain file name.
+        from three_legacy_glb import convert, ungzip
+        folder = PurePosixPath(key).parent
+
+        def read(name):
+            local = PurePosixPath(name)
+            if len(local.parts) != 1 or local.name in {'', '.', '..'} or '\\' in name:
+                raise ValueError(f'texture {name!r} is not next to the model')
+            response = s3.get_object(Bucket=bucket, Key=str(folder / local))
+            with closing(response['Body']) as body:
+                return body.read()
+        converted = work / 'converted.glb'
+        converted.write_bytes(convert(json.loads(ungzip(original.read_bytes())), read=read))
+        glb = work / 'source.glb'
+        pack_source(converted, glb, optimizer)
+        return glb
     if suffix == '.glb':
         if not has_empty_scene(json.loads(glb_json_chunk(original))):
             return original
@@ -237,6 +254,10 @@ def lod0_tool_version(optimizer):
     return digest.hexdigest()
 
 
+def legacy_tool_version():
+    return hashlib.sha256((HERE / 'three_legacy_glb.py').read_bytes()).hexdigest()
+
+
 def optimizer_version(optimizer):
     files = sorted((optimizer / 'src').glob('*.js'))
     files += [optimizer / 'scripts/geometry_glb.js', optimizer / 'scripts/lod_v2.js', optimizer / 'package-lock.json']
@@ -261,18 +282,25 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
         if not (isinstance(modeling_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', modeling_id)) \
                 or modeling_id == product:
             modeling_id = None
+        # 'source': the file to build from when the renderAsset itself cannot be read (an old product whose
+        # renderAsset is a missing three.js JSON, its editorAsset the real one). The index stays under 'url'.
+        build_from = url.get('source') or url['url']
         url = url['url']
-    source, key = source_asset(url)
+    else:
+        build_from = url
+    source, key = source_asset(build_from)
     revision = head(s3, source, key)
     if revision is None:
         raise FileNotFoundError('registered source is missing from S3')
     # Registered render folders are versioned. The source key and ETag invalidate the set on updates.
+    # A three.js JSON source also depends on its converter (only then: no GLB / glTF LOD is made again for it).
+    legacy = [legacy_tool_version()] if PurePosixPath(key).suffix.lower() == '.json' else []
     version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
-                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP]).encode()).hexdigest()
+                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP] + legacy).encode()).hexdigest()
     # LOD0 has its own version (source + LOD0 tools), so a LOD1/LOD2 change reuses it: _make_levels then builds only
     # the other levels from the stored LOD0, which also keeps the lightmap UV2 they share.
     lod0 = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
-                                      lod0_tool_version(optimizer), UV2_STEP, 'LOD0']).encode()).hexdigest()
+                                      lod0_tool_version(optimizer), UV2_STEP, 'LOD0'] + legacy).encode()).hexdigest()
     keys = {level: f'modelings/{product}/LOD/{level}/{lod0 if LEVELS[level] is None else version}.glb'
             for level in LEVELS}
     cached = {level: head(s3, target, name) for level, name in keys.items()}
@@ -483,6 +511,8 @@ def tool_rejects(doc, uv2_by_blender):
 def precheck_source(s3, bucket, key, revision):
     """'' when the LOD tool can take the source, else the reason. Never fails the product on its own: an unread
     JSON returns '' and the normal path decides."""
+    if PurePosixPath(key).suffix.lower() == '.json':
+        return ''   # three.js JSON: converted to indexed triangles first (three_legacy_glb.py)
     try:
         doc = source_json(s3, bucket, key, revision)
     except Exception:   # noqa: BLE001 - only a shortcut: an unread source takes the normal path
