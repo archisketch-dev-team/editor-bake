@@ -52,6 +52,14 @@ HERE = Path(__file__).resolve().parent
 UV2_STEP = 'uv2-v2'
 # Format of the geometry-only copy (glb_geo_only.mjs). A new format gets a new name, so old copies are never reused.
 GEO_STEP = 'geo1'
+# The editor's geometry levels are made from the EDITOR model itself (editorAsset), not from the render model:
+# the editor puts its own materials on a level by material name, and the two models are separate files that can
+# differ (prod 2026-12-18, a cabinet: render model of 2022, editor model made in 2026-03 from a 2024 re-upload;
+# the editor's white material went on a grey part, and the cabinet turned white when it was not selected).
+# Made from the editor model, a level has the editor's materials, same names, same order. A level that keeps more
+# than EDITOR_KEEP_SHARE of the triangles is not stored (the lightweight editor models are often near their floor).
+EDITOR_GEO_STEP = 'ed1'
+EDITOR_KEEP_SHARE = 0.75
 
 
 def uv2_report(glb, optimizer):
@@ -274,7 +282,7 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
     # tool checks the model's units against the product size instead of guessing them from the extent.
     # 'modelingId': the upload worker makes the LODs right after an upload, before it knows any product (a modeling is
     # shared by the products that use it), under modelings/<modelingId>/LOD/. A bake then copies them to its product.
-    expect_mm, modeling_id = None, None
+    expect_mm, modeling_id, editor_url = None, None, None
     if isinstance(url, dict):
         dims = url.get('dimensions') or {}
         expect_mm = [float(dims[k]) for k in ('width', 'height', 'depth') if float(dims.get(k) or 0) > 0] or None
@@ -285,6 +293,8 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
         # 'source': the file to build from when the renderAsset itself cannot be read (an old product whose
         # renderAsset is a missing three.js JSON, its editorAsset the real one). The index stays under 'url'.
         build_from = url.get('source') or url['url']
+        # 'editorAsset': the model the editor shows; its geometry levels are made from it (editor_geometry)
+        editor_url = url.get('editorAsset') if isinstance(url.get('editorAsset'), str) else None
         url = url['url']
     else:
         build_from = url
@@ -336,8 +346,14 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
             if not out_of_memory(exc):
                 _store_failure(s3, target, failed_key, describe(exc))
             raise
-    geometry = geometry_copies(s3, target, product, keys, version, optimizer, scratch)
-    write_index(s3, target, product, url, revision, version, keys, geometry)
+    if editor_url and build:
+        geometry, geometry_source = editor_geometry(s3, target, product, editor_url, optimizer, tool_version, scratch,
+                                                    expect_mm), editor_url
+    else:
+        geometry, geometry_source = kept_editor_geometry(s3, target, product, url)
+        if geometry_source is None:
+            geometry = geometry_copies(s3, target, product, keys, version, optimizer, scratch)
+    write_index(s3, target, product, url, revision, version, keys, geometry, geometry_source)
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()}, 'geometry': geometry}
 
@@ -351,7 +367,7 @@ def source_index_name(url):
 INDEX_SCHEMA = 1
 
 
-def write_index(s3, target, product, url, revision, version, keys, geometry):
+def write_index(s3, target, product, url, revision, version, keys, geometry, geometry_source=None):
     """modelings/<product>/LOD/index.json: the current LOD set of this product (or modeling), for readers that cannot
     compute the version (editor, viewers): the source it was made from and the public URL of every level.
     A reader uses it only while 'source' equals the product's current renderAsset; LOD1 / LOD2 carry no textures and
@@ -365,6 +381,11 @@ def write_index(s3, target, product, url, revision, version, keys, geometry):
             'geometry': {level: base + key.split(f's3://{target}/', 1)[1] for level, key in (geometry or {}).items()},
             'textures': {'LOD0': 'embedded', 'LOD1': 'LOD0', 'LOD2': 'LOD0', 'geometry': 'editorAsset'},
             'bindBy': ['materialIndex', 'materialName', 'primitiveIndex', 'firstMaterial']}
+    if geometry_source:
+        # 'geometry' was made from this editor model: a reader uses it only while its editorAsset is this URL, and
+        # then binds by material name (the same names, the same order)
+        body['geometrySource'] = geometry_source
+        body['bindBy'] = ['materialName', 'materialIndex']
     # The CDN keeps JSON 3 days (max-age=259200), so a reader looks up the index of its renderAsset URL:
     # by-source/<first 20 hex of sha256(renderAsset URL)>.json. index.json is the latest, for people.
     data = json.dumps(body, indent=1).encode()
@@ -374,6 +395,127 @@ def write_index(s3, target, product, url, revision, version, keys, geometry):
                           CacheControl='no-cache', Body=data)
     except ClientError as exc:
         print(f'Product LOD index not written: {product}: {exc}', flush=True)
+
+
+def kept_editor_geometry(s3, target, product, url):
+    """(geometry, geometrySource) of the current index when it was made from an editor model, else ({}, None).
+    A scene bake (no editorAsset in its sources) then keeps the editor levels the LOD server made."""
+    host = CDN_HOSTS.get(target)
+    try:
+        response = s3.get_object(Bucket=target, Key=f'modelings/{product}/LOD/by-source/{source_index_name(url)}.json')
+        with closing(response['Body']) as body:
+            index = json.loads(body.read())
+    except Exception:   # noqa: BLE001 - no index yet, or unreadable: the render levels' copies are used
+        return {}, None
+    source = index.get('geometrySource')
+    if not (isinstance(source, str) and source and host):
+        return {}, None
+    prefix = f'https://{host}/'
+    geometry = {level: f's3://{target}/{u[len(prefix):]}' for level, u in (index.get('geometry') or {}).items()
+                if isinstance(u, str) and u.startswith(prefix)}
+    return geometry, source
+
+
+def strip_textures(doc):
+    """The glTF JSON without images, textures and material extensions (they hold textures too): the geometry levels
+    carry material names and values only, the editor keeps its own KTX2 textures."""
+    for material in doc.get('materials', []):
+        pbr = material.get('pbrMetallicRoughness') or {}
+        for name in ('baseColorTexture', 'metallicRoughnessTexture'):
+            pbr.pop(name, None)
+        for name in ('normalTexture', 'occlusionTexture', 'emissiveTexture', 'extensions'):
+            material.pop(name, None)
+    for name in ('images', 'textures', 'samplers'):
+        doc.pop(name, None)
+    for name in ('extensionsUsed', 'extensionsRequired'):
+        if name in doc:
+            doc[name] = [e for e in doc[name] if not e.startswith(('KHR_texture_', 'KHR_materials_', 'EXT_texture_'))]
+            if not doc[name]:
+                doc.pop(name)
+    return doc
+
+
+def stage_editor_model(s3, bucket, key, work):
+    """The editor model as a local GLB / glTF without textures (a glTF's buffers next to it)."""
+    if PurePosixPath(key).suffix.lower() == '.glb':
+        path = work / 'editor.glb'
+        s3.download_file(bucket, key, str(path))
+        return path
+    response = s3.get_object(Bucket=bucket, Key=key)
+    with closing(response['Body']) as body:
+        doc = strip_textures(json.loads(body.read()))
+    folder = PurePosixPath(key).parent
+    for buffer in doc.get('buffers', []):
+        uri = buffer.get('uri')
+        if not uri or uri.startswith('data:'):
+            continue
+        name = unquote(uri)
+        if PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts:
+            raise ValueError(f'editor model buffer outside its folder: {uri}')
+        local = work / name
+        local.parent.mkdir(parents=True, exist_ok=True)
+        s3.download_file(bucket, str(folder / name), str(local))
+    path = work / 'editor.gltf'
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, scratch, expect_mm):
+    """{level: s3 URL} of the geometry levels made from the editor model (EDITOR_GEO_STEP). Best effort: any
+    failure returns what is stored, and the editor then draws its own model. Which levels were worth storing is kept
+    in modelings/<product>/LOD/editor/<version>.json, so a model is decimated once per version."""
+    try:
+        bucket, key = source_asset(editor_url)
+        if PurePosixPath(key).suffix.lower() not in {'.glb', '.gltf'}:
+            return {}   # an old three.js JSON editor model: no editor levels
+        revision = head(s3, bucket, key)
+        if revision is None:
+            return {}
+        version = hashlib.sha256(json.dumps([bucket, key, revision['ETag'], revision.get('VersionId'), tool_version,
+                                             LEVELS, EDITOR_KEEP_SHARE, EDITOR_GEO_STEP]).encode()).hexdigest()
+        marker = f'modelings/{product}/LOD/editor/{version}.json'
+        if head(s3, target, marker) is not None:
+            response = s3.get_object(Bucket=target, Key=marker)
+            with closing(response['Body']) as body:
+                kept = json.loads(body.read()).get('levels') or {}
+            return {level: f's3://{target}/{name}' for level, name in kept.items() if name}
+        kept = {}
+        env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
+        with tempfile.TemporaryDirectory(prefix='product-lod-editor-', dir=scratch) as tmp:
+            work = Path(tmp).resolve()
+            model = stage_editor_model(s3, bucket, key, work)
+            full = work / 'editor0.glb'   # float GLB for lod_v2.js (it reads GLB only)
+            subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(model), str(full), '--no-quantize'],
+                           env=env, check=True, capture_output=True)
+            for level, spec in LEVELS.items():
+                if spec is None:
+                    continue   # LOD0 is the editor model itself
+                made, geo = work / f'{level.lower()}.glb', work / f'{level.lower()}.{EDITOR_GEO_STEP}.glb'
+                cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(full), str(made), '--mode=editor',
+                       f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
+                       f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
+                if spec.get('drop_mm'):
+                    cmd += [f"--drop-small-mm={spec['drop_mm']}", f"--drop-small-rel={spec['drop_rel']}"]
+                if expect_mm:
+                    cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+                subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
+                share = json.loads(made.with_suffix('.json').read_text())['share']
+                if share > EDITOR_KEEP_SHARE:
+                    kept[level] = None   # hardly lighter than the editor model: not worth a download
+                    continue
+                subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(made), str(geo)],
+                               env=env, check=True, capture_output=True)
+                name = f'modelings/{product}/LOD/{level}/{version}.{EDITOR_GEO_STEP}.glb'
+                put_once(s3, target, name, geo, version)
+                kept[level] = name
+        s3.put_object(Bucket=target, Key=marker, ContentType='application/json',
+                      Body=json.dumps({'source': editor_url, 'levels': kept}).encode())
+        return {level: f's3://{target}/{name}' for level, name in kept.items() if name}
+    except Exception as exc:   # noqa: BLE001 - optional: the render levels and the bake never depend on it
+        detail = getattr(exc, 'stderr', None)
+        detail = detail.decode(errors='replace').strip().splitlines()[:2] if detail else repr(exc)
+        print(f'Product LOD editor geometry skipped: {product}: {detail}', flush=True)
+        return {}
 
 
 def adopt_modeling_levels(s3, target, product, modeling_id, keys, missing):
