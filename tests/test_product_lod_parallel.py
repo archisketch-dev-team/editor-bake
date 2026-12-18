@@ -229,3 +229,121 @@ def test_check_only_never_builds(monkeypatch, tmp_path):
     except p.NotBuiltHere as exc:
         assert 'queued for the LOD server' in str(exc)
     assert calls == []
+
+
+EDITOR = 'https://resources.archisketch.com/product/P1/1/3d-KTX2-1/P1.gltf'
+
+
+class _EditorS3(_FakeS3):
+    """Render levels stored, an editor glTF with one buffer and a KTX2 texture; records puts with their bodies."""
+
+    def __init__(self, marker=None):
+        super().__init__()
+        self.marker, self.bodies, self.downloads = marker, {}, []
+
+    def head_object(self, Bucket, Key):
+        if '/LOD/editor/' in Key and self.marker is None:
+            raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+        return super().head_object(Bucket, Key)
+
+    def get_object(self, Bucket, Key, **kw):
+        import io
+        if '/LOD/editor/' in Key:
+            return {'Body': io.BytesIO(json.dumps(self.marker).encode())}
+        if Key.endswith('.gltf'):
+            doc = {'asset': {'version': '2.0'}, 'buffers': [{'uri': 'P1.bin', 'byteLength': 3}],
+                   'images': [{'uri': 'wood.ktx2'}], 'textures': [{'extensions': {'KHR_texture_basisu': {'source': 0}}}],
+                   'materials': [{'name': 'Wood', 'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}}}],
+                   'extensionsUsed': ['KHR_draco_mesh_compression', 'KHR_texture_basisu']}
+            return {'Body': io.BytesIO(json.dumps(doc).encode())}
+        raise p.ClientError({'Error': {'Code': 'NoSuchKey'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'GetObject')
+
+    def download_file(self, bucket, key, path):
+        self.downloads.append(key)
+        Path(path).write_bytes(b'bin')
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.puts.append(Key)
+        self.bodies[Key] = Body if isinstance(Body, bytes) else b''
+
+
+def _editor_tools(shares, calls):
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        out = Path(cmd[3])
+        out.write_bytes(b'glb')
+        if cmd[1].endswith('lod_v2.js'):
+            level = out.stem.upper()
+            out.with_suffix('.json').write_text(json.dumps({'share': shares[level]}))
+    return run
+
+
+def test_editor_levels_are_made_from_the_editor_model(monkeypatch, tmp_path):
+    """prod 2026-12-18 (a white cabinet): the editor's geometry levels come from editorAsset, not the render model."""
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', _editor_tools({'LOD1': 0.4, 'LOD2': 0.9}, calls))
+    s3 = _EditorS3()
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'editorAsset': EDITOR}
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', src, tmp_path, 'tool', tmp_path)
+    # the editor model (its buffer, not its KTX2 texture) is read, decimated with --mode=editor
+    assert s3.downloads == ['product/P1/1/3d-KTX2-1/P1.bin']
+    lod = [c for c in calls if c[1].endswith('lod_v2.js')]
+    assert len(lod) == 2 and all('--mode=editor' in c for c in lod)
+    assert not any(f'.{p.GEO_STEP}.glb' in k for k in s3.puts)          # no copy of the render levels
+    # LOD2 kept 90% of the triangles: not stored; LOD1 is
+    assert set(out['geometry']) == {'LOD1'} and out['geometry']['LOD1'].endswith(f'.{p.EDITOR_GEO_STEP}.glb')
+    marker = next(k for k in s3.puts if '/LOD/editor/' in k)
+    assert json.loads(s3.bodies[marker])['levels']['LOD2'] is None
+    index = json.loads(s3.bodies['modelings/P1/LOD/index.json'])
+    assert index['geometrySource'] == EDITOR and index['bindBy'][0] == 'materialName'
+    assert set(index['geometry']) == {'LOD1'}
+
+
+def test_editor_levels_are_made_once_per_editor_model(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', _editor_tools({}, calls))
+    s3 = _EditorS3(marker={'levels': {'LOD1': 'modelings/P1/LOD/LOD1/v.ed1.glb', 'LOD2': None}})
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'editorAsset': EDITOR}
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', src, tmp_path, 'tool', tmp_path)
+    assert calls == [] and out['geometry'] == {'LOD1': 's3://archisketch-resources/modelings/P1/LOD/LOD1/v.ed1.glb'}
+
+
+def test_editor_model_failure_leaves_no_editor_levels(monkeypatch, tmp_path):
+    def run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b'draco')
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    s3 = _EditorS3()
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'editorAsset': EDITOR}
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', src, tmp_path, 'tool', tmp_path)
+    assert out['geometry'] == {} and not any('/LOD/editor/' in k for k in s3.puts)
+    # the index still says which editor model it is for: the editor then draws its own model, not a render level
+    assert json.loads(s3.bodies['modelings/P1/LOD/index.json'])['geometrySource'] == EDITOR
+
+
+def test_strip_textures_keeps_material_names_and_values():
+    doc = {'images': [{}], 'textures': [{}], 'samplers': [{}],
+           'materials': [{'name': 'Wood', 'normalTexture': {'index': 0},
+                          'extensions': {'KHR_materials_transmission': {'transmissionTexture': {'index': 0}}},
+                          'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'roughnessFactor': 0.4}}],
+           'extensionsUsed': ['KHR_draco_mesh_compression', 'KHR_texture_basisu', 'KHR_materials_transmission'],
+           'extensionsRequired': ['KHR_texture_basisu']}
+    out = p.strip_textures(doc)
+    assert out['materials'] == [{'name': 'Wood', 'pbrMetallicRoughness': {'roughnessFactor': 0.4}}]
+    assert out['extensionsUsed'] == ['KHR_draco_mesh_compression'] and 'extensionsRequired' not in out
+    assert not {'images', 'textures', 'samplers'} & set(out)
+
+
+def test_a_scene_bake_keeps_the_editor_levels_of_the_index(monkeypatch, tmp_path):
+    """The bake's sources have no editorAsset: it must not replace the LOD server's editor levels by render copies."""
+    import io
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', lambda cmd, **kw: calls.append(cmd))
+    s3 = _FakeS3()
+    url = 'https://resources.archisketch.com/render/a/b.glb'
+    index = {'geometrySource': EDITOR, 'geometry': {'LOD1': 'https://resources.archisketch.com/modelings/P1/LOD/LOD1/v.ed1.glb'}}
+    s3.get_object = lambda Bucket, Key, **kw: {'Body': io.BytesIO(json.dumps(index).encode())}
+    written = {}
+    s3.put_object = lambda Bucket, Key, Body, **kw: written.__setitem__(Key, json.loads(Body))
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', url, tmp_path, 'tool', tmp_path, build=False)
+    assert calls == [] and out['geometry'] == {'LOD1': 's3://archisketch-resources/modelings/P1/LOD/LOD1/v.ed1.glb'}
+    assert written['modelings/P1/LOD/index.json']['geometrySource'] == EDITOR
