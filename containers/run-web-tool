@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tool_root="$(dirname "$(readlink -f "$0")")"
+case "${0##*/}" in
+  gltfpack) binary="$tool_root/gltfpack.bin" ;;
+  toktx) binary="$tool_root/ktx/bin/toktx.bin" ;;
+  *) exit 64 ;;
+esac
+exec "$tool_root/runtime/ld-linux-x86-64.so.2" \
+  --library-path "$tool_root/runtime:$tool_root/ktx/lib" "$binary" "$@"
