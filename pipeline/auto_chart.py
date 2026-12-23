@@ -24,39 +24,53 @@ CREASE_ANGLE = math.radians(50)
 
 
 def grow_charts(bm):
+    """Chart number per face, and the count. Plain floats and one neighbour list: numpy calls on 3 numbers at a time
+    took 49 s of the LOD server's 300 s on a 3.1M-triangle product; this gives the same charts 4 times sooner."""
     bm.faces.ensure_lookup_table()
+    bm.edges.index_update()
     n = len(bm.faces)
-    nrm = np.array([f.normal for f in bm.faces], np.float64)
-    area = np.array([f.calc_area() for f in bm.faces])
-    chart = -np.ones(n, np.int64)
+    nrm = [tuple(f.normal) for f in bm.faces]
+    area = [f.calc_area() for f in bm.faces]
+    # The face across each edge, per face in its own edge order; -1 at a border or where more than two faces meet.
+    size = [len(f.edges) for f in bm.faces]
+    face = np.repeat(np.arange(n), size)
+    edge = np.fromiter((e.index for f in bm.faces for e in f.edges), np.int64, len(face))
+    uses = np.bincount(edge, minlength=len(bm.edges))
+    both = np.bincount(edge, weights=face, minlength=len(bm.edges)).astype(np.int64)
+    across = np.where(uses[edge] == 2, both[edge] - face, -1).tolist()
+    start = np.concatenate([[0], np.cumsum(size)]).astype(np.int64).tolist()
+    chart = [-1] * n
     cos_c, cos_k = math.cos(CHART_ANGLE), math.cos(CREASE_ANGLE)
-    order = np.argsort(-area)
     c = 0
-    for seed in order:
+    for seed in np.argsort(-np.array(area)).tolist():
         if chart[seed] >= 0:
             continue
         chart[seed] = c
-        acc = nrm[seed] * area[seed]
+        x, y, z = nrm[seed]
+        w = area[seed]
+        ax, ay, az = x * w, y * w, z * w
         q = deque([seed])
         while q:
             i = q.popleft()
-            f = bm.faces[i]
-            mean = acc / (np.linalg.norm(acc) + 1e-12)
-            for e in f.edges:
-                if len(e.link_faces) != 2:
+            d = math.sqrt(ax * ax + ay * ay + az * az) + 1e-12
+            mx, my, mz = ax / d, ay / d, az / d
+            ix, iy, iz = nrm[i]
+            for j in across[start[i]:start[i + 1]]:
+                if j < 0 or chart[j] >= 0:
                     continue
-                g = e.link_faces[0] if e.link_faces[1] is f else e.link_faces[1]
-                j = g.index
-                if chart[j] >= 0:
-                    continue
+                x, y, z = nrm[j]
+                m = x * mx + y * my + z * mz
                 # abs(): winding may be inconsistent (mirrored parts, per-face flips),
                 # which split dense cloth into 20k charts with a signed test
-                if abs(nrm[j] @ mean) > cos_c and abs(nrm[j] @ nrm[i]) > cos_k:
+                if abs(m) > cos_c and abs(x * ix + y * iy + z * iz) > cos_k:
                     chart[j] = c
-                    acc = acc + nrm[j] * area[j] * (1.0 if nrm[j] @ mean >= 0 else -1.0)
+                    w = area[j] if m >= 0 else -area[j]
+                    ax += x * w
+                    ay += y * w
+                    az += z * w
                     q.append(j)
         c += 1
-    return chart, c
+    return np.array(chart, np.int64), c
 
 
 def _inside_unit(obj, uv_name, tol=1e-3):
@@ -67,6 +81,35 @@ def _inside_unit(obj, uv_name, tol=1e-3):
         return True
     uv = np.array([lp[layer].uv[:] for f in bm.faces for lp in f.loops], np.float32)
     return not uv.size or (uv.min() >= -tol and uv.max() <= 1 + tol)
+
+
+# A pixel margin too wide for the charts leaves no room for the charts themselves. A catalog model of 195,000 triangles
+# with split faces has 55,850 charts: on a 1024 px square each has a cell of 4.3 px, half of it a 2 px margin.
+# UVPackmaster then searched for over 9 minutes and never answered (prod 2026-12-23: 13 products over the LOD server's
+# time limit; a wider margin texture did not make it reliable), and Blender's packer answered in a second with 3% of
+# the square filled. So with more charts than fit, the margin is counted on a larger texture (MARGIN_CELL margins to a
+# cell) and Blender packs: 3-4 s, 42-45% filled. Up to 4,096 charts at 1024 px and 2 px nothing changes.
+# Only for a catalog model (EB_UV_NOMINAL_TEX=1, product_lod_s3.py): its texture size is nominal, no lightmap has one yet.
+# A bake passes its real texture size and keeps its margin. (By environment, not by an argument in product_uv2.py: that
+# file is part of every stored LOD0's version, and a change there makes the whole catalog's LODs again.)
+MARGIN_CELL = 8
+HULL_FACES = 1_000_000
+NOMINAL_TEX = os.environ.get('EB_UV_NOMINAL_TEX') == '1'
+
+
+def margin_tex(charts, tex_px, margin_px):
+    """The texture size to count the pixel margin on: tex_px, or larger when there are too many charts for it."""
+    return max(int(tex_px), math.ceil(MARGIN_CELL * margin_px * math.sqrt(charts)))
+
+
+def _count_islands(me, uv_name, tex_px, margin_px):
+    """Islands of layer uv_name (object mode); just the face count when even that many charts fit."""
+    n = len(me.polygons)
+    if margin_tex(n, tex_px, margin_px) <= int(tex_px):
+        return n
+    from bpy_extras.mesh_utils import mesh_linked_uv_islands
+    me.uv_layers.active = me.uv_layers[uv_name]
+    return len(mesh_linked_uv_islands(me))
 
 
 def unwrap(obj, uv_name, tex_px, margin_px=2):
@@ -87,7 +130,7 @@ def unwrap(obj, uv_name, tex_px, margin_px=2):
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.unwrap(method='CONFORMAL', fill_holes=True, correct_aspect=True, margin=0.0)
-    packed = _pack_edit(obj, uv_name, tex_px, margin_px)
+    packed = _pack_edit(obj, uv_name, tex_px, margin_px, count)
     bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.mesh.mark_seam(clear=True)
     bpy.ops.object.mode_set(mode='OBJECT')
@@ -101,13 +144,14 @@ def repack(obj, uv_name, tex_px, margin_px=2):
     valid (render-package-fast modeling/bake/pbr.py), so it often uses only 24-55% of the square. A lightmap
     needs the whole square: same island shapes, scales averaged, UVPackmaster pack with a pixel margin.
     """
+    charts = _count_islands(obj.data, uv_name, tex_px, margin_px) if NOMINAL_TEX else 0
     bpy.ops.object.select_all(action='DESELECT')
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
     obj.data.uv_layers.active = obj.data.uv_layers[uv_name]
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
-    packed = _pack_edit(obj, uv_name, tex_px, margin_px)
+    packed = _pack_edit(obj, uv_name, tex_px, margin_px, charts)
     bpy.ops.object.mode_set(mode='OBJECT')
     return {'packer': packed}
 
@@ -298,11 +342,22 @@ def xatlas_improve(obj, uv_name, tex_px, fill):
     return info
 
 
-def _pack_edit(obj, uv_name, tex_px, margin_px):
-    """Average island scales and pack all islands of the active layer into 0-1 (edit mode, all selected)."""
+def _blender_pack(tex_px, margin_px, shape='CONCAVE'):
+    bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method=shape,
+                            margin_method='FRACTION', margin=margin_px / max(64, tex_px))
+
+
+def _pack_edit(obj, uv_name, tex_px, margin_px, charts=0):
+    """Average island scales and pack all islands of the active layer into 0-1 (edit mode, all selected).
+    charts: how many islands there are (margin_tex; 0: not counted)."""
     bpy.context.scene.tool_settings.use_uv_select_sync = False
     bpy.ops.uv.select_all(action='SELECT')
     bpy.ops.uv.average_islands_scale()
+    wide = margin_tex(charts, tex_px, margin_px)
+    if NOMINAL_TEX and wide > int(tex_px):
+        # Exact outlines fill 1-7% more of the square, but on 3.1M triangles they took over 100 s; hulls took 12 s.
+        _blender_pack(wide, margin_px, 'CONVEX' if len(obj.data.polygons) > HULL_FACES else 'CONCAVE')
+        return 'blender (many charts)' + (' (fitted)' if _fit_unit(obj, uv_name) else '')
     if UV_PACKER in ('glim', 'xatlas'):
         try:
             bpy.ops.object.mode_set(mode='OBJECT')
@@ -334,8 +389,7 @@ def _pack_edit(obj, uv_name, tex_px, margin_px):
             raise RuntimeError(r)
     except Exception as ex:   # engine missing / failed: Blender's packer
         print('AUTO_CHART uvpm failed, blender pack:', ex, flush=True)
-        bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
-                                margin_method='FRACTION', margin=margin_px / max(64, tex_px))
+        _blender_pack(tex_px, margin_px)
         packed = 'blender'
     if packed == 'uvpm' and not _inside_unit(obj, uv_name):
         # UVPackmaster returned FINISHED but left the charts unpacked (sofa ad10cf6c, 1081 charts,
@@ -343,8 +397,7 @@ def _pack_edit(obj, uv_name, tex_px, margin_px):
         # most faces onto the square's border: the lightmap came out as stretched stripes.
         print('AUTO_CHART uvpm left charts outside 0-1, blender pack', flush=True)
         bpy.ops.uv.select_all(action='SELECT')
-        bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
-                                margin_method='FRACTION', margin=margin_px / max(64, tex_px))
+        _blender_pack(tex_px, margin_px)
         packed = 'blender (uvpm unpacked)'
     if _fit_unit(obj, uv_name):
         packed += ' (fitted)'

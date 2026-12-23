@@ -347,3 +347,15 @@ def test_a_scene_bake_keeps_the_editor_levels_of_the_index(monkeypatch, tmp_path
     out = p.prepare_product(s3, 'archisketch-resources', 'P1', url, tmp_path, 'tool', tmp_path, build=False)
     assert calls == [] and out['geometry'] == {'LOD1': 's3://archisketch-resources/modelings/P1/LOD/LOD1/v.ed1.glb'}
     assert written['modelings/P1/LOD/index.json']['geometrySource'] == EDITOR
+
+
+def test_uv2_step_tells_blender_the_texture_size_is_nominal(monkeypatch, tmp_path):
+    """auto_chart lets the margin give way only then: without the flag a model of 55,850 charts never finished packing."""
+    reports = iter([{'primitives': 1, 'missing': 1, 'outOfRange': 0},
+                    {'primitives': 1, 'missing': 0, 'outOfRange': 0}])
+    envs = []
+    monkeypatch.setenv('EB_BLENDER', 'blender')
+    monkeypatch.setattr(p, 'uv2_report', lambda glb, optimizer: next(reports))
+    monkeypatch.setattr(p.subprocess, 'run', lambda cmd, env=None, **kw: envs.append((cmd[0], env)))
+    p.ensure_uv2(tmp_path / 'in.glb', tmp_path, tmp_path)
+    assert [env['EB_UV_NOMINAL_TEX'] for cmd, env in envs if cmd == 'blender'] == ['1']
