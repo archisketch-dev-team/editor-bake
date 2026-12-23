@@ -82,7 +82,9 @@ def ensure_uv2(glb, work, optimizer):
     blender = os.environ.get('EB_BLENDER')
     if not blender:
         raise ValueError('source has no TEXCOORD_1 and EB_BLENDER is not set')
-    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer), 'EB_UV2_RECHART': '1' if rechart else '0'}
+    # EB_UV_NOMINAL_TEX: a model with too many charts for the margin packs in seconds (auto_chart.margin_tex)
+    env = {**os.environ, 'EB_LOD_TOOL': str(optimizer), 'EB_UV2_RECHART': '1' if rechart else '0',
+           'EB_UV_NOMINAL_TEX': '1'}
     plain, made = work / 'uv2-in.glb', work / 'uv2-out.glb'
     subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'plain', str(glb), str(plain)], env=env,
                    check=True, capture_output=True)
