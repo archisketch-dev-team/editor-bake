@@ -414,10 +414,10 @@ def _fit_unit(obj, uv_name):
     layer = bm.loops.layers.uv.get(uv_name)
     if layer is None:
         return False
-    loops = [lp for f in bm.faces for lp in f.loops]
-    if not loops:
+    # Read as a stream: with lists of all corners, 5.8M triangles peaked at 12.2 GiB (9.7 now); the LOD server has 12.
+    uv = np.fromiter((v for f in bm.faces for lp in f.loops for v in lp[layer].uv), np.float64).reshape(-1, 2)
+    if not len(uv):
         return False
-    uv = np.array([lp[layer].uv[:] for lp in loops], np.float64)
     bad = ~np.isfinite(uv)
     if bad.any():           # a degenerate face can come back as NaN; the check counts it as out of range
         uv[bad] = 0.0
@@ -428,7 +428,7 @@ def _fit_unit(obj, uv_name):
     scale = (1.0 - 2 * pad) / max(float((hi - lo).max()), 1e-12)
     scale = min(scale, 1.0)
     fitted = (uv - lo) * scale + pad
-    for lp, value in zip(loops, fitted):
+    for lp, value in zip((lp for f in bm.faces for lp in f.loops), fitted):
         lp[layer].uv = value
     bmesh.update_edit_mesh(obj.data)
     return True
