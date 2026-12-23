@@ -5,6 +5,7 @@
 2. The same through repack() (a copied UV0).
 3. A model with few charts takes the packer it always had, with its margin untouched.
 4. grow_charts gives the same charts as its first, slow version (bumpy surface, flipped faces, an edge of three faces).
+5. Fitting the layout into 0-1 reads the UVs as a stream (lists of all corners: 2.5 GiB more on 5.8M triangles).
 
 Run: blender -b --factory-startup --python-exit-code 1 --python tests/blender_many_charts.py
 """
@@ -12,6 +13,7 @@ import math
 import os
 import sys
 import time
+import tracemalloc
 from collections import deque
 from pathlib import Path
 
@@ -55,6 +57,19 @@ for name, make in (('unwrap', auto_chart.unwrap), ('repack', auto_chart.repack))
     assert auto_chart.inside_unit_object(many, UV, tol=1e-4)
     assert fill > 0.35, fill
     assert took < 30, took
+
+uv = np.empty(len(many.data.loops) * 2, np.float32)
+many.data.uv_layers[UV].data.foreach_get('uv', uv)
+many.data.uv_layers[UV].data.foreach_set('uv', uv * 1.01)     # a little out of the square
+bpy.ops.object.mode_set(mode='EDIT')
+tracemalloc.start()
+fitted = auto_chart._fit_unit(many, UV)
+per_corner = tracemalloc.get_traced_memory()[1] / len(many.data.loops)
+tracemalloc.stop()
+bpy.ops.object.mode_set(mode='OBJECT')
+print(f'fit {fitted} {per_corner:.0f} bytes a corner')
+assert fitted and auto_chart.inside_unit_object(many, UV, tol=1e-6)
+assert per_corner < 100, per_corner
 
 few = loose_quads(100)
 info = auto_chart.unwrap(few, UV, 1024, margin_px=2)
