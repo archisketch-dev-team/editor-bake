@@ -4,14 +4,18 @@
    with a useful share of the square filled. The old margin left 3% or an endless UVPackmaster search.
 2. The same through repack() (a copied UV0).
 3. A model with few charts takes the packer it always had, with its margin untouched.
+4. grow_charts gives the same charts as its first, slow version (bumpy surface, flipped faces, an edge of three faces).
 
 Run: blender -b --factory-startup --python-exit-code 1 --python tests/blender_many_charts.py
 """
+import math
 import os
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
+import bmesh
 import bpy
 import numpy as np
 
@@ -56,9 +60,51 @@ few = loose_quads(100)
 info = auto_chart.unwrap(few, UV, 1024, margin_px=2)
 assert 'many charts' not in info['packer'] and info['charts'] == 100, info
 auto_chart.NOMINAL_TEX = False      # a bake: the margin is kept whatever the chart count
-auto_chart._blender_pack = lambda tex, margin: seen.append((tex, margin))
+auto_chart._blender_pack = lambda tex, margin, shape='CONCAVE': seen.append((tex, margin))
 auto_chart._enable_uvpm = lambda: (_ for _ in ()).throw(RuntimeError('test: no engine'))
 seen = []
 auto_chart.unwrap(many, UV, 1024, margin_px=2)
 assert seen == [(1024, 2)], seen
+
+
+def slow_charts(bm):
+    """grow_charts as it was until 2026-12-23."""
+    nrm = np.array([f.normal for f in bm.faces], np.float64)
+    area = np.array([f.calc_area() for f in bm.faces])
+    chart, c = -np.ones(len(nrm), np.int64), 0
+    cos_c, cos_k = math.cos(auto_chart.CHART_ANGLE), math.cos(auto_chart.CREASE_ANGLE)
+    for seed in np.argsort(-area):
+        if chart[seed] >= 0:
+            continue
+        chart[seed], acc, q = c, nrm[seed] * area[seed], deque([seed])
+        while q:
+            i = q.popleft()
+            f, mean = bm.faces[i], acc / (np.linalg.norm(acc) + 1e-12)
+            for e in f.edges:
+                if len(e.link_faces) != 2:
+                    continue
+                j = (e.link_faces[0] if e.link_faces[1] is f else e.link_faces[1]).index
+                if chart[j] < 0 and abs(nrm[j] @ mean) > cos_c and abs(nrm[j] @ nrm[i]) > cos_k:
+                    chart[j], acc = c, acc + nrm[j] * area[j] * (1.0 if nrm[j] @ mean >= 0 else -1.0)
+                    q.append(j)
+        c += 1
+    return chart, c
+
+
+bm = bmesh.new()
+bmesh.ops.create_icosphere(bm, subdivisions=6, radius=1)
+rng = np.random.default_rng(2)
+for v in bm.verts:
+    v.co *= 1 + 0.02 * rng.random()
+bm.faces.ensure_lookup_table()
+bmesh.ops.reverse_faces(bm, faces=[bm.faces[i] for i in rng.choice(len(bm.faces), 500, replace=False)])
+bm.faces.ensure_lookup_table()
+edge = bm.faces[0].edges[0]
+bm.faces.new([*edge.verts, bm.verts.new((2, 2, 2))])
+bm.normal_update()
+bm.faces.index_update()
+bm.faces.ensure_lookup_table()
+want, got = slow_charts(bm), auto_chart.grow_charts(bm)
+print('charts', want[1], got[1], 'faces', len(bm.faces))
+assert want[1] == got[1] > 50 and (want[0] == got[0]).all()
 print('MANY CHARTS OK')

@@ -24,39 +24,53 @@ CREASE_ANGLE = math.radians(50)
 
 
 def grow_charts(bm):
+    """Chart number per face, and the count. Plain floats and one neighbour list: numpy calls on 3 numbers at a time
+    took 49 s of the LOD server's 300 s on a 3.1M-triangle product; this gives the same charts 4 times sooner."""
     bm.faces.ensure_lookup_table()
+    bm.edges.index_update()
     n = len(bm.faces)
-    nrm = np.array([f.normal for f in bm.faces], np.float64)
-    area = np.array([f.calc_area() for f in bm.faces])
-    chart = -np.ones(n, np.int64)
+    nrm = [tuple(f.normal) for f in bm.faces]
+    area = [f.calc_area() for f in bm.faces]
+    # The face across each edge, per face in its own edge order; -1 at a border or where more than two faces meet.
+    size = [len(f.edges) for f in bm.faces]
+    face = np.repeat(np.arange(n), size)
+    edge = np.fromiter((e.index for f in bm.faces for e in f.edges), np.int64, len(face))
+    uses = np.bincount(edge, minlength=len(bm.edges))
+    both = np.bincount(edge, weights=face, minlength=len(bm.edges)).astype(np.int64)
+    across = np.where(uses[edge] == 2, both[edge] - face, -1).tolist()
+    start = np.concatenate([[0], np.cumsum(size)]).astype(np.int64).tolist()
+    chart = [-1] * n
     cos_c, cos_k = math.cos(CHART_ANGLE), math.cos(CREASE_ANGLE)
-    order = np.argsort(-area)
     c = 0
-    for seed in order:
+    for seed in np.argsort(-np.array(area)).tolist():
         if chart[seed] >= 0:
             continue
         chart[seed] = c
-        acc = nrm[seed] * area[seed]
+        x, y, z = nrm[seed]
+        w = area[seed]
+        ax, ay, az = x * w, y * w, z * w
         q = deque([seed])
         while q:
             i = q.popleft()
-            f = bm.faces[i]
-            mean = acc / (np.linalg.norm(acc) + 1e-12)
-            for e in f.edges:
-                if len(e.link_faces) != 2:
+            d = math.sqrt(ax * ax + ay * ay + az * az) + 1e-12
+            mx, my, mz = ax / d, ay / d, az / d
+            ix, iy, iz = nrm[i]
+            for j in across[start[i]:start[i + 1]]:
+                if j < 0 or chart[j] >= 0:
                     continue
-                g = e.link_faces[0] if e.link_faces[1] is f else e.link_faces[1]
-                j = g.index
-                if chart[j] >= 0:
-                    continue
+                x, y, z = nrm[j]
+                m = x * mx + y * my + z * mz
                 # abs(): winding may be inconsistent (mirrored parts, per-face flips),
                 # which split dense cloth into 20k charts with a signed test
-                if abs(nrm[j] @ mean) > cos_c and abs(nrm[j] @ nrm[i]) > cos_k:
+                if abs(m) > cos_c and abs(x * ix + y * iy + z * iz) > cos_k:
                     chart[j] = c
-                    acc = acc + nrm[j] * area[j] * (1.0 if nrm[j] @ mean >= 0 else -1.0)
+                    w = area[j] if m >= 0 else -area[j]
+                    ax += x * w
+                    ay += y * w
+                    az += z * w
                     q.append(j)
         c += 1
-    return chart, c
+    return np.array(chart, np.int64), c
 
 
 def _inside_unit(obj, uv_name, tol=1e-3):
@@ -79,6 +93,7 @@ def _inside_unit(obj, uv_name, tol=1e-3):
 # A bake passes its real texture size and keeps its margin. (By environment, not by an argument in product_uv2.py: that
 # file is part of every stored LOD0's version, and a change there makes the whole catalog's LODs again.)
 MARGIN_CELL = 8
+HULL_FACES = 1_000_000
 NOMINAL_TEX = os.environ.get('EB_UV_NOMINAL_TEX') == '1'
 
 
@@ -327,8 +342,8 @@ def xatlas_improve(obj, uv_name, tex_px, fill):
     return info
 
 
-def _blender_pack(tex_px, margin_px):
-    bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method='CONCAVE',
+def _blender_pack(tex_px, margin_px, shape='CONCAVE'):
+    bpy.ops.uv.pack_islands(rotate=True, scale=True, shape_method=shape,
                             margin_method='FRACTION', margin=margin_px / max(64, tex_px))
 
 
@@ -340,7 +355,8 @@ def _pack_edit(obj, uv_name, tex_px, margin_px, charts=0):
     bpy.ops.uv.average_islands_scale()
     wide = margin_tex(charts, tex_px, margin_px)
     if NOMINAL_TEX and wide > int(tex_px):
-        _blender_pack(wide, margin_px)
+        # Exact outlines fill 1-7% more of the square, but on 3.1M triangles they took over 100 s; hulls took 12 s.
+        _blender_pack(wide, margin_px, 'CONVEX' if len(obj.data.polygons) > HULL_FACES else 'CONCAVE')
         return 'blender (many charts)' + (' (fitted)' if _fit_unit(obj, uv_name) else '')
     if UV_PACKER in ('glim', 'xatlas'):
         try:
