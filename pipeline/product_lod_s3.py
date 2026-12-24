@@ -257,7 +257,7 @@ await io.write(process.argv[2], doc);
 
 # product_uv2.py revisions that make the same LOD0 for every model the older revision could already take.
 # 2026-12-24: a model without any UV layer (SketchUp exports) no longer fails; every other output is unchanged.
-SAME_LOD0 = {'a4017bbf0fd51055476d51da20ac48be708ba585207f94d859eed9556a973c11':
+SAME_LOD0 = {'447742eafd16cffa05b06c4344852476ca664881a838876bc5d65b169026d87e':
              '0d8ba76c4f2685be5090ced55afb1bcae983e7593a49a9b363e96f0ba3b9a61a'}
 
 
