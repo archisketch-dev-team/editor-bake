@@ -21,6 +21,7 @@ const io = await createIO();
 const doc = await io.read(input);
 const root = doc.getRoot();
 for (const m of root.listMaterials()) {
+  m.setExtras({});  // GLB 재질에 따로 들어 있는 원본 이미지도 형상 파일에서 뺀다.
   m.setBaseColorTexture(null).setNormalTexture(null).setOcclusionTexture(null)
     .setEmissiveTexture(null).setMetallicRoughnessTexture(null);
   for (const ext of m.listExtensions()) ext.dispose();   // 투과·클리어코트 등 확장도 텍스처를 들고 있어 뺀다(에디터 재질이 대신한다)
