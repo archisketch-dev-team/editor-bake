@@ -1,0 +1,413 @@
+import json
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
+
+import product_lod_s3 as p  # noqa: E402
+
+GB = 1 << 30
+
+
+def test_workers_follow_memory_cpu_and_cap(monkeypatch):
+    monkeypatch.delenv('EB_LOD_WORKERS', raising=False)
+    monkeypatch.delenv('EB_LOD_JOB_GB', raising=False)
+    assert p.lod_workers(free=20 * GB, cpus=6) == 3      # cap 3
+    assert p.lod_workers(free=9 * GB, cpus=6) == 2       # 9 GB / 4 GB per product
+    assert p.lod_workers(free=3 * GB, cpus=6) == 1       # never below 1
+    assert p.lod_workers(free=20 * GB, cpus=2) == 1      # half the CPUs
+    assert p.lod_workers(free=None, cpus=8) == 1         # unknown memory: one at a time
+    monkeypatch.setenv('EB_LOD_WORKERS', '1')
+    assert p.lod_workers(free=64 * GB, cpus=16) == 1
+
+
+def test_runs_at_most_workers_at_a_time_and_keeps_order():
+    running, peak, lock = [0], [0], threading.Lock()
+
+    def prepare(product, url):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.05)
+        with lock:
+            running[0] -= 1
+        return {'models': {'LOD0': url}}
+
+    sources = {f'P{i}': f'u{i}' for i in range(8)}
+    results = p.prepare_all(sources, prepare, workers=3)
+    assert peak[0] <= 3 and peak[0] > 1
+    assert list(results) == list(sources)
+    assert all('models' in r for r in results.values())
+
+
+def test_memory_kill_is_retried_alone_other_errors_are_final():
+    calls = []
+
+    def prepare(product, url):
+        calls.append(product)
+        if product == 'BIG' and calls.count('BIG') == 1:
+            raise subprocess.CalledProcessError(-signal.SIGKILL, ['blender'], stderr=b'')
+        if product == 'BAD':
+            raise ValueError('Invalid source GLB')
+        return {'models': {}}
+
+    results = p.prepare_all({'A': 'a', 'BIG': 'b', 'BAD': 'c'}, prepare, workers=2)
+    assert results['BIG'] == {'models': {}}          # second try, alone
+    assert calls.count('BIG') == 2
+    assert results['BAD'] == {'error': 'Invalid source GLB'}
+    assert calls.count('BAD') == 1
+    assert list(results) == ['A', 'BIG', 'BAD']
+
+
+def test_single_worker_does_not_retry():
+    def prepare(product, url):
+        raise subprocess.CalledProcessError(137, ['node'], stderr=b'Killed')
+    assert p.prepare_all({'A': 'a'}, prepare, workers=1) == {'A': {'error': 'Killed'}}
+
+
+class _FakeS3:
+    """Levels already stored, geometry copies missing; records uploads."""
+
+    def __init__(self, geo_head_code='404', download_error=None):
+        self.puts, self.geo_head_code, self.download_error = [], geo_head_code, download_error
+
+    def head_object(self, Bucket, Key):
+        if Key.endswith(f'.{p.GEO_STEP}.glb'):
+            code = self.geo_head_code(Key) if callable(self.geo_head_code) else self.geo_head_code
+            raise p.ClientError({'Error': {'Code': code}, 'ResponseMetadata': {'HTTPStatusCode': int(code)}}, 'HeadObject')
+        return {'ETag': '"e"', 'VersionId': 'v'}
+
+    def download_file(self, bucket, key, path):
+        if self.download_error:
+            raise self.download_error
+        Path(path).write_bytes(b'glb')
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.puts.append(Key)
+
+
+def test_geometry_copy_for_cached_levels_is_best_effort(monkeypatch, tmp_path):
+    def run(cmd, **kwargs):
+        assert cmd[1].endswith('glb_geo_only.mjs'), cmd   # cached levels are not rebuilt
+        if 'lod2.glb' in cmd[2]:
+            raise subprocess.CalledProcessError(1, cmd, stderr=b'broken')
+        Path(cmd[3]).write_bytes(b'geo')
+
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    s3 = _FakeS3()
+    url = 'https://resources.archisketch.com/render/a/b.glb'
+    out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
+    assert out['reused'] == list(p.LEVELS)
+    assert set(out['models']) == set(p.LEVELS)
+    assert set(out['geometry']) == set(p.LEVELS) - {'LOD2'}      # the failed level is dropped, nothing else
+    assert all(k.endswith(f'.{p.GEO_STEP}.glb') for k in s3.puts) and len(s3.puts) == len(p.LEVELS) - 1
+
+
+def test_geometry_copy_s3_errors_never_stop_the_levels(monkeypatch, tmp_path):
+    from botocore.exceptions import EndpointConnectionError
+
+    def run(cmd, **kwargs):
+        Path(cmd[3]).write_bytes(b'geo')
+
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    url = 'https://resources.archisketch.com/render/a/b.glb'
+    # HEAD of one copy refused (403): only that level is dropped
+    s3 = _FakeS3(geo_head_code=lambda key: '403' if '/LOD1/' in key else '404')
+    out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
+    assert set(out['models']) == set(p.LEVELS) and set(out['geometry']) == set(p.LEVELS) - {'LOD1'}
+    # network error while fetching the stored level: no copies, the levels stay
+    s3 = _FakeS3(download_error=EndpointConnectionError(endpoint_url='https://s3'))
+    out = p.prepare_product(s3, 'bucket', 'P1', url, tmp_path, 'tool', tmp_path)
+    assert set(out['models']) == set(p.LEVELS) and out['geometry'] == {} and s3.puts == []
+
+
+class _EmptyS3(_FakeS3):
+    """Nothing stored yet: every level is built."""
+
+    def head_object(self, Bucket, Key):
+        if Key.startswith('render/'):
+            return {'ETag': '"e"', 'VersionId': 'v'}
+        raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+
+
+def test_new_levels_run_lod_v2_with_mode_units_and_keep_the_limit(monkeypatch, tmp_path):
+    calls, checked = [], []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1].endswith('lod_v2.js'):
+            out = Path(cmd[3]); out.write_bytes(b'lod')
+            limit = 'topology' if 'lod2.glb' in cmd[3] else None
+            out.with_suffix('.json').write_text(json.dumps({'share': 0.3, 'limit': limit,
+                                                            'units': {'unit': 'mm', 'source': 'dimensions'}}))
+        elif cmd[1].endswith('glb_geo_only.mjs'):
+            Path(cmd[3]).write_bytes(b'geo')
+
+    lod0 = tmp_path / 'src.glb'; lod0.write_bytes(b'glb')
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    monkeypatch.setattr(p, 'stage_source', lambda *a: lod0)
+    monkeypatch.setattr(p, 'ensure_uv2', lambda glb, work, optimizer: glb)
+    monkeypatch.setattr(p, 'uv2_report', lambda glb, optimizer: {'primitives': 3})
+    monkeypatch.setattr(p, 'check_lod_uv2', lambda path, level, expected, optimizer: checked.append(level))
+    s3 = _EmptyS3()
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'dimensions': {'width': 600, 'height': 1214, 'depth': 0}}
+    out = p.prepare_product(s3, 'bucket', 'P1', src, tmp_path, 'tool', tmp_path)
+    lod = [c for c in calls if c[1].endswith('lod_v2.js')]
+    assert [Path(c[3]).stem for c in lod] == ['lod1', 'lod2']          # LOD0-LOD2 only
+    assert all('--expect-mm=600.0,1214.0' in c for c in lod)          # 0 is not a dimension
+    assert {c[4] for c in lod} == {'--mode=bake'}
+    assert checked == ['LOD0', 'LOD1', 'LOD2']
+    assert out['levels']['LOD2']['limit'] == 'topology' and out['levels']['LOD1']['units'] == 'mm'
+    assert set(out['models']) == set(p.LEVELS)
+
+
+def test_levels_made_at_upload_under_the_modeling_are_copied_to_the_product():
+    """The upload worker stores LODs under modelings/<modelingId>/LOD/; a bake of a product using that modeling copies
+    them (same source, same version) instead of building them again."""
+    from botocore.exceptions import ClientError
+    import product_lod_s3 as m
+
+    class S3:
+        def __init__(self):
+            self.objs, self.copies = {}, []
+
+        def head_object(self, Bucket, Key):
+            if Key in self.objs:
+                return self.objs[Key]
+            raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
+
+        def copy_object(self, Bucket, Key, CopySource, MetadataDirective):
+            self.objs[Key] = dict(self.objs[CopySource['Key']])
+            self.copies.append((CopySource['Key'], Key))
+
+    s3 = S3()
+    keys = {level: f'modelings/P1/LOD/{level}/v.glb' for level in m.LEVELS}
+    for level in m.LEVELS:
+        s3.objs[f'modelings/M1/LOD/{level}/v.glb'] = {'ETag': '"x"'}
+    s3.objs[f'modelings/M1/LOD/LOD1/v.{m.GEO_STEP}.glb'] = {'ETag': '"g"'}
+    copied = m.adopt_modeling_levels(s3, 'bucket', 'P1', 'M1', keys, list(m.LEVELS))
+    assert copied == list(m.LEVELS)
+    assert all(keys[level] in s3.objs for level in m.LEVELS)
+    assert f'modelings/P1/LOD/LOD1/v.{m.GEO_STEP}.glb' in s3.objs
+    # nothing under the modeling: nothing copied, the bake builds as before
+    assert m.adopt_modeling_levels(S3(), 'bucket', 'P1', 'M1', keys, ['LOD1']) == []
+
+
+def test_index_is_written_under_the_source_url_hash():
+    import product_lod_s3 as m
+    puts = {}
+
+    class S3:
+        def put_object(self, Bucket, Key, **kw):
+            puts[Key] = json.loads(kw['Body'])
+
+    url = 'https://dev-resources.archisketch.com/modelings/M1/RENDER/1/M1.glb'
+    keys = {l: f'modelings/M1/LOD/{l}/v.glb' for l in m.LEVELS}
+    m.write_index(S3(), 'dev-archisketch-resources', 'M1', url, {'ETag': '"e"'}, 'v', keys,
+                  {'LOD1': 's3://dev-archisketch-resources/modelings/M1/LOD/LOD1/v.geo1.glb'})
+    name = __import__('hashlib').sha256(url.encode()).hexdigest()[:20]
+    idx = puts[f'modelings/M1/LOD/by-source/{name}.json']
+    assert idx == puts['modelings/M1/LOD/index.json']
+    assert idx['source'] == url and idx['levels']['LOD2'] == 'https://dev-resources.archisketch.com/modelings/M1/LOD/LOD2/v.glb'
+    assert idx['textures']['LOD1'] == 'LOD0' and idx['geometry']['LOD1'].endswith('v.geo1.glb')
+    assert set(idx['levels']) == {'LOD0', 'LOD1', 'LOD2'}
+
+
+def test_check_only_never_builds(monkeypatch, tmp_path):
+    """A scene bake (--check-only) reuses stored LODs and leaves the missing ones to the LOD server."""
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(p, 'stage_source', lambda *a: calls.append('stage'))
+    src = 'https://resources.archisketch.com/render/a/b.glb'
+    try:
+        p.prepare_product(_EmptyS3(), 'bucket', 'P1', src, tmp_path, 'tool', tmp_path, build=False)
+        raise AssertionError('expected NotBuiltHere')
+    except p.NotBuiltHere as exc:
+        assert 'queued for the LOD server' in str(exc)
+    assert calls == []
+
+
+EDITOR = 'https://resources.archisketch.com/product/P1/1/3d-KTX2-1/P1.gltf'
+
+
+class _EditorS3(_FakeS3):
+    """Render levels stored, an editor glTF with one buffer and a KTX2 texture; records puts with their bodies."""
+
+    def __init__(self, marker=None):
+        super().__init__()
+        self.marker, self.bodies, self.downloads = marker, {}, []
+
+    def head_object(self, Bucket, Key):
+        if '/LOD/editor/' in Key and self.marker is None:
+            raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+        return super().head_object(Bucket, Key)
+
+    def get_object(self, Bucket, Key, **kw):
+        import io
+        if '/LOD/editor/' in Key:
+            return {'Body': io.BytesIO(json.dumps(self.marker).encode())}
+        if Key.endswith('.gltf'):
+            doc = {'asset': {'version': '2.0'}, 'buffers': [{'uri': 'P1.bin', 'byteLength': 3}],
+                   'images': [{'uri': 'wood.ktx2'}], 'textures': [{'extensions': {'KHR_texture_basisu': {'source': 0}}}],
+                   'materials': [{'name': 'Wood', 'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}}}],
+                   'extensionsUsed': ['KHR_draco_mesh_compression', 'KHR_texture_basisu']}
+            return {'Body': io.BytesIO(json.dumps(doc).encode())}
+        raise p.ClientError({'Error': {'Code': 'NoSuchKey'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'GetObject')
+
+    def download_file(self, bucket, key, path):
+        self.downloads.append(key)
+        Path(path).write_bytes(b'bin')
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.puts.append(Key)
+        self.bodies[Key] = Body if isinstance(Body, bytes) else b''
+
+
+def _editor_tools(shares, calls):
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        out = Path(cmd[3])
+        out.write_bytes(b'glb')
+        if cmd[1].endswith('lod_v2.js'):
+            level = out.stem.upper()
+            out.with_suffix('.json').write_text(json.dumps({'share': shares[level]}))
+    return run
+
+
+def test_editor_levels_are_made_from_the_editor_model(monkeypatch, tmp_path):
+    """prod 2026-12-18 (a white cabinet): the editor's geometry levels come from editorAsset, not the render model."""
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', _editor_tools({'LOD1': 0.4, 'LOD2': 0.9}, calls))
+    s3 = _EditorS3()
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'editorAsset': EDITOR}
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', src, tmp_path, 'tool', tmp_path)
+    # the editor model (its buffer, not its KTX2 texture) is read, decimated with --mode=editor
+    assert s3.downloads == ['product/P1/1/3d-KTX2-1/P1.bin']
+    lod = [c for c in calls if c[1].endswith('lod_v2.js')]
+    assert len(lod) == 2 and all('--mode=editor' in c for c in lod)
+    assert not any(f'.{p.GEO_STEP}.glb' in k for k in s3.puts)          # no copy of the render levels
+    # LOD2 kept 90% of the triangles: not stored; LOD1 is
+    assert set(out['geometry']) == {'LOD1'} and out['geometry']['LOD1'].endswith(f'.{p.EDITOR_GEO_STEP}.glb')
+    marker = next(k for k in s3.puts if '/LOD/editor/' in k)
+    assert json.loads(s3.bodies[marker])['levels']['LOD2'] is None
+    index = json.loads(s3.bodies['modelings/P1/LOD/index.json'])
+    assert index['geometrySource'] == EDITOR and index['bindBy'][0] == 'materialName'
+    assert set(index['geometry']) == {'LOD1'}
+
+
+def test_editor_levels_are_made_once_per_editor_model(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', _editor_tools({}, calls))
+    s3 = _EditorS3(marker={'levels': {'LOD1': 'modelings/P1/LOD/LOD1/v.ed1.glb', 'LOD2': None}})
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'editorAsset': EDITOR}
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', src, tmp_path, 'tool', tmp_path)
+    assert calls == [] and out['geometry'] == {'LOD1': 's3://archisketch-resources/modelings/P1/LOD/LOD1/v.ed1.glb'}
+
+
+def test_editor_model_failure_leaves_no_editor_levels(monkeypatch, tmp_path):
+    def run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b'draco')
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    s3 = _EditorS3()
+    src = {'url': 'https://resources.archisketch.com/render/a/b.glb', 'editorAsset': EDITOR}
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', src, tmp_path, 'tool', tmp_path)
+    assert out['geometry'] == {} and not any('/LOD/editor/' in k for k in s3.puts)
+    # the index still says which editor model it is for: the editor then draws its own model, not a render level
+    assert json.loads(s3.bodies['modelings/P1/LOD/index.json'])['geometrySource'] == EDITOR
+
+
+def test_strip_textures_keeps_material_names_and_values():
+    doc = {'images': [{}], 'textures': [{}], 'samplers': [{}],
+           'materials': [{'name': 'Wood', 'normalTexture': {'index': 0},
+                          'extras': {'colorImage': {'url': 'data:image/png;base64,AAAA'}},
+                          'extensions': {'KHR_materials_transmission': {'transmissionTexture': {'index': 0}}},
+                          'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'roughnessFactor': 0.4}}],
+           'extensionsUsed': ['KHR_draco_mesh_compression', 'KHR_texture_basisu', 'KHR_materials_transmission'],
+           'extensionsRequired': ['KHR_texture_basisu']}
+    out = p.strip_textures(doc)
+    assert out['materials'] == [{'name': 'Wood', 'pbrMetallicRoughness': {'roughnessFactor': 0.4}}]
+    assert out['extensionsUsed'] == ['KHR_draco_mesh_compression'] and 'extensionsRequired' not in out
+    assert not {'images', 'textures', 'samplers'} & set(out)
+
+
+def test_a_scene_bake_keeps_the_editor_levels_of_the_index(monkeypatch, tmp_path):
+    """The bake's sources have no editorAsset: it must not replace the LOD server's editor levels by render copies."""
+    import io
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', lambda cmd, **kw: calls.append(cmd))
+    s3 = _FakeS3()
+    url = 'https://resources.archisketch.com/render/a/b.glb'
+    index = {'geometrySource': EDITOR, 'geometry': {'LOD1': 'https://resources.archisketch.com/modelings/P1/LOD/LOD1/v.ed1.glb'}}
+    s3.get_object = lambda Bucket, Key, **kw: {'Body': io.BytesIO(json.dumps(index).encode())}
+    written = {}
+    s3.put_object = lambda Bucket, Key, Body, **kw: written.__setitem__(Key, json.loads(Body))
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', url, tmp_path, 'tool', tmp_path, build=False)
+    assert calls == [] and out['geometry'] == {'LOD1': 's3://archisketch-resources/modelings/P1/LOD/LOD1/v.ed1.glb'}
+    assert written['modelings/P1/LOD/index.json']['geometrySource'] == EDITOR
+
+
+def test_uv2_step_tells_blender_the_texture_size_is_nominal(monkeypatch, tmp_path):
+    """auto_chart lets the margin give way only then: without the flag a model of 55,850 charts never finished packing."""
+    reports = iter([{'primitives': 1, 'missing': 1, 'outOfRange': 0},
+                    {'primitives': 1, 'missing': 0, 'outOfRange': 0}])
+    envs = []
+    monkeypatch.setenv('EB_BLENDER', 'blender')
+    monkeypatch.setattr(p, 'uv2_report', lambda glb, optimizer: next(reports))
+    monkeypatch.setattr(p.subprocess, 'run', lambda cmd, env=None, **kw: envs.append((cmd[0], env)))
+    p.ensure_uv2(tmp_path / 'in.glb', tmp_path, tmp_path)
+    assert [env['EB_UV_NOMINAL_TEX'] for cmd, env in envs if cmd == 'blender'] == ['1']
+
+
+OLD_UV2_FAILURE = '''Traceback (most recent call last):
+  File "/app/third_party/editor-bake/pipeline/product_uv2.py", line 105, in <module>
+    main()
+    ~~~~^^'''
+
+
+class _FailedS3(_EmptyS3):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def head_object(self, Bucket, Key):
+        if '/LOD/failed/' in Key:
+            return {'ETag': '"f"'}
+        return super().head_object(Bucket, Key)
+
+    def get_object(self, Bucket, Key, **kw):
+        import io
+        return {'Body': io.BytesIO(json.dumps({'error': self.error}).encode())}
+
+
+def test_a_stored_failure_is_final_except_the_fixed_missing_uv_one():
+    key = 'modelings/P1/LOD/failed/v.json'
+    assert not p.known_failure(_EmptyS3(), 'bucket', key)
+    assert not p.known_failure(_FailedS3(OLD_UV2_FAILURE), 'bucket', key)
+    # what a worker with this fix stores for any other Blender error, and what the LOD tool stores
+    assert p.known_failure(_FailedS3('    main()\n    ~~~~^^\nRuntimeError: out of space'), 'bucket', key)
+    assert p.known_failure(_FailedS3('precheck: no triangles'), 'bucket', key)
+    assert p.known_failure(_FailedS3(None), 'bucket', key)
+
+
+def test_a_python_error_is_described_by_its_last_lines():
+    trace = OLD_UV2_FAILURE + '\n  File "product_uv2.py", line 71, in main\n    uv2 = mesh.uv_layers[1].name\nIndexError: out of range'
+    assert p.describe(subprocess.CalledProcessError(1, ['blender'], stderr=trace.encode())).endswith('IndexError: out of range')
+    assert p.describe(subprocess.CalledProcessError(1, ['node'], stderr=b'a\nb\nc\nd\ne')) == 'a\nb\nc\nd'
+
+
+def test_a_same_output_revision_keeps_the_stored_lod0(monkeypatch, tmp_path):
+    """product_uv2.py is part of the LOD0 name: a fix for models that only failed must not make every LOD0 again."""
+    import hashlib
+    monkeypatch.setattr(p, 'HERE', tmp_path)
+    monkeypatch.setattr(p, 'SAME_LOD0', {hashlib.sha256(b'fixed').hexdigest(): hashlib.sha256(b'old').hexdigest()})
+
+    def version(content):
+        (tmp_path / 'product_uv2.py').write_bytes(content)
+        return p.lod0_tool_version(tmp_path)
+
+    assert version(b'fixed') == version(b'old')
+    assert version(b'other') != version(b'old')

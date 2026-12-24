@@ -1,0 +1,11 @@
+{
+  "_note": "Viewer values baked into the one-sheet shade map (user, 2026-11-12). Light: multiply, strength 1.2. Shadow: multiply, strength 6.0, mix 0.65. Contact AO: strength 3.0, mix 0.35. Edge highlight 1.0.",
+  "light_mix": 1.2,
+  "light_sat": 1.0,
+  "shadow_str": 6.0,
+  "shadow_mix": 0.65,
+  "ao_str": 3.0,
+  "ao_mix": 0.35,
+  "edge_gain": 1.0,
+  "scale": 2.5
+}
