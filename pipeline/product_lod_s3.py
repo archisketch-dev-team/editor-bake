@@ -58,7 +58,7 @@ GEO_STEP = 'geo1'
 # the editor's white material went on a grey part, and the cabinet turned white when it was not selected).
 # Made from the editor model, a level has the editor's materials, same names, same order. A level that keeps more
 # than EDITOR_KEEP_SHARE of the triangles is not stored (the lightweight editor models are often near their floor).
-EDITOR_GEO_STEP = 'ed1'
+EDITOR_GEO_STEP = 'ed2'
 EDITOR_KEEP_SHARE = 0.75
 
 
@@ -432,7 +432,8 @@ def strip_textures(doc):
         pbr = material.get('pbrMetallicRoughness') or {}
         for name in ('baseColorTexture', 'metallicRoughnessTexture'):
             pbr.pop(name, None)
-        for name in ('normalTexture', 'occlusionTexture', 'emissiveTexture', 'extensions'):
+        # Authoring metadata can contain a second copy of the image as a data URI.
+        for name in ('normalTexture', 'occlusionTexture', 'emissiveTexture', 'extensions', 'extras'):
             material.pop(name, None)
     for name in ('images', 'textures', 'samplers'):
         doc.pop(name, None)

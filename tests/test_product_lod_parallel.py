@@ -323,6 +323,7 @@ def test_editor_model_failure_leaves_no_editor_levels(monkeypatch, tmp_path):
 def test_strip_textures_keeps_material_names_and_values():
     doc = {'images': [{}], 'textures': [{}], 'samplers': [{}],
            'materials': [{'name': 'Wood', 'normalTexture': {'index': 0},
+                          'extras': {'colorImage': {'url': 'data:image/png;base64,AAAA'}},
                           'extensions': {'KHR_materials_transmission': {'transmissionTexture': {'index': 0}}},
                           'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'roughnessFactor': 0.4}}],
            'extensionsUsed': ['KHR_draco_mesh_compression', 'KHR_texture_basisu', 'KHR_materials_transmission'],
