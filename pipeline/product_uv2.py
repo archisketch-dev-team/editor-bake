@@ -64,6 +64,10 @@ def main():
         if len(mesh.uv_layers) >= 2 and not RECHART:
             skipped += 1
             continue
+        if not mesh.uv_layers:
+            # Keep UV0 as TEXCOORD_0. RECHART: all zero, not one triangle per face, which would split every vertex
+            # and stop the LOD tool early (a 15,364 triangle model: LOD0 24,789 -> 9,625 vertices).
+            mesh.uv_layers.new(name='UVMap', do_init=not RECHART)
         if RECHART:
             v0, v1 = weld_keep_normals(obj)
             if len(mesh.uv_layers) < 2:
@@ -76,8 +80,6 @@ def main():
             made += 1
             print('PRODUCT_UV2', name, info, flush=True)
             continue
-        if not mesh.uv_layers:
-            mesh.uv_layers.new(name='UVMap')   # keep UV0 as TEXCOORD_0
         uv0 = mesh.uv_layers[0].name
         clean, oob, overlap = auto_chart.render_uv_check(obj, uv0)
         mesh.uv_layers.new(name=UV2)
