@@ -64,6 +64,8 @@ def main():
         if len(mesh.uv_layers) >= 2 and not RECHART:
             skipped += 1
             continue
+        if not mesh.uv_layers:
+            mesh.uv_layers.new(name='UVMap')   # keep UV0 as TEXCOORD_0
         if RECHART:
             v0, v1 = weld_keep_normals(obj)
             if len(mesh.uv_layers) < 2:
@@ -76,8 +78,6 @@ def main():
             made += 1
             print('PRODUCT_UV2', name, info, flush=True)
             continue
-        if not mesh.uv_layers:
-            mesh.uv_layers.new(name='UVMap')   # keep UV0 as TEXCOORD_0
         uv0 = mesh.uv_layers[0].name
         clean, oob, overlap = auto_chart.render_uv_check(obj, uv0)
         mesh.uv_layers.new(name=UV2)

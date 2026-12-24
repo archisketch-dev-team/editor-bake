@@ -359,3 +359,54 @@ def test_uv2_step_tells_blender_the_texture_size_is_nominal(monkeypatch, tmp_pat
     monkeypatch.setattr(p.subprocess, 'run', lambda cmd, env=None, **kw: envs.append((cmd[0], env)))
     p.ensure_uv2(tmp_path / 'in.glb', tmp_path, tmp_path)
     assert [env['EB_UV_NOMINAL_TEX'] for cmd, env in envs if cmd == 'blender'] == ['1']
+
+
+OLD_UV2_FAILURE = '''Traceback (most recent call last):
+  File "/app/third_party/editor-bake/pipeline/product_uv2.py", line 105, in <module>
+    main()
+    ~~~~^^'''
+
+
+class _FailedS3(_EmptyS3):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def head_object(self, Bucket, Key):
+        if '/LOD/failed/' in Key:
+            return {'ETag': '"f"'}
+        return super().head_object(Bucket, Key)
+
+    def get_object(self, Bucket, Key, **kw):
+        import io
+        return {'Body': io.BytesIO(json.dumps({'error': self.error}).encode())}
+
+
+def test_a_stored_failure_is_final_except_the_fixed_missing_uv_one():
+    key = 'modelings/P1/LOD/failed/v.json'
+    assert not p.known_failure(_EmptyS3(), 'bucket', key)
+    assert not p.known_failure(_FailedS3(OLD_UV2_FAILURE), 'bucket', key)
+    # what a worker with this fix stores for any other Blender error, and what the LOD tool stores
+    assert p.known_failure(_FailedS3('    main()\n    ~~~~^^\nRuntimeError: out of space'), 'bucket', key)
+    assert p.known_failure(_FailedS3('precheck: no triangles'), 'bucket', key)
+    assert p.known_failure(_FailedS3(None), 'bucket', key)
+
+
+def test_a_python_error_is_described_by_its_last_lines():
+    trace = OLD_UV2_FAILURE + '\n  File "product_uv2.py", line 71, in main\n    uv2 = mesh.uv_layers[1].name\nIndexError: out of range'
+    assert p.describe(subprocess.CalledProcessError(1, ['blender'], stderr=trace.encode())).endswith('IndexError: out of range')
+    assert p.describe(subprocess.CalledProcessError(1, ['node'], stderr=b'a\nb\nc\nd\ne')) == 'a\nb\nc\nd'
+
+
+def test_a_same_output_revision_keeps_the_stored_lod0(monkeypatch, tmp_path):
+    """product_uv2.py is part of the LOD0 name: a fix for models that only failed must not make every LOD0 again."""
+    import hashlib
+    monkeypatch.setattr(p, 'HERE', tmp_path)
+    monkeypatch.setattr(p, 'SAME_LOD0', {hashlib.sha256(b'fixed').hexdigest(): hashlib.sha256(b'old').hexdigest()})
+
+    def version(content):
+        (tmp_path / 'product_uv2.py').write_bytes(content)
+        return p.lod0_tool_version(tmp_path)
+
+    assert version(b'fixed') == version(b'old')
+    assert version(b'other') != version(b'old')

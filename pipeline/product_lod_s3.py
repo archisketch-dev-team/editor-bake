@@ -255,12 +255,19 @@ await io.write(process.argv[2], doc);
 ''', str(source), str(glb)], cwd=optimizer, check=True, capture_output=True)
 
 
+# product_uv2.py revisions that make the same LOD0 for every model the older revision could already take.
+# 2026-12-24: a model without any UV layer (SketchUp exports) no longer fails; every other output is unchanged.
+SAME_LOD0 = {'a4017bbf0fd51055476d51da20ac48be708ba585207f94d859eed9556a973c11':
+             '0d8ba76c4f2685be5090ced55afb1bcae983e7593a49a9b363e96f0ba3b9a61a'}
+
+
 def lod0_tool_version(optimizer):
     """What LOD0 is made with (pack, UV2 check and Blender unwrap), not lod_v2.js: a change of the LOD1/LOD2 tool must
     not throw away every stored LOD0 and run the Blender UV2 again (2026-12-18). Missing files count as empty."""
     digest = hashlib.sha256()
     for path in (HERE / 'glb_uv2.mjs', HERE / 'product_uv2.py', optimizer / 'src/io.js', optimizer / 'package-lock.json'):
-        digest.update(hashlib.sha256(path.read_bytes() if path.is_file() else b'').digest())
+        value = hashlib.sha256(path.read_bytes() if path.is_file() else b'').hexdigest()
+        digest.update(bytes.fromhex(SAME_LOD0.get(value, value)))
     return digest.hexdigest()
 
 
@@ -326,8 +333,8 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
     # prod Aupe1U1UQF 2026-12-11, 3 products, 330 s of the product LOD step for 0 new LODs. The failure is stored
     # for this exact source + tool version; a new upload or a tool change makes a new version and tries again.
     failed_key = f'modelings/{product}/LOD/failed/{version}.json'
-    failed_by_upload = modeling_id and head(s3, target, f'modelings/{modeling_id}/LOD/failed/{version}.json')
-    if missing and (failed_by_upload or head(s3, target, failed_key) is not None):
+    if missing and (known_failure(s3, target, failed_key) or
+                    (modeling_id and known_failure(s3, target, f'modelings/{modeling_id}/LOD/failed/{version}.json'))):
         raise KnownFailure('LOD tool failed on this source before (cached)')
     if missing and not build:
         # --check-only (scene bake): never wait for a LOD here. The LOD server makes it (main() queues it).
@@ -610,6 +617,19 @@ def queue_for_lod_server(s3, target, deployment, sources, chunk=20):
                       Body=json.dumps({'sources': dict(items[first:first + chunk]), 'deployment': deployment}).encode())
 
 
+def known_failure(s3, target, key):
+    """A failure stored for this source and tool version, except the one of a model without any UV layer: older
+    workers kept only the first four traceback lines of it, and product_uv2.py takes such a model now."""
+    if head(s3, target, key) is None:
+        return False
+    try:
+        with closing(s3.get_object(Bucket=target, Key=key)['Body']) as body:
+            lines = json.load(body)['error'].splitlines()
+    except (ClientError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+    return not (len(lines) == 4 and lines[0].startswith('Traceback ') and 'product_uv2.py", line 105, in <module>' in lines[1])
+
+
 def _store_failure(s3, target, failed_key, error):
     try:
         s3.put_object(Bucket=target, Key=failed_key, ContentType='application/json',
@@ -825,7 +845,9 @@ def describe(exc):
     if isinstance(exc, ClientError):
         return exc.response['Error']['Code']
     if isinstance(exc, subprocess.CalledProcessError):
-        lines = (exc.stderr or b'').decode(errors='replace').strip().splitlines()[:4]
+        lines = (exc.stderr or b'').decode(errors='replace').strip().splitlines()
+        # A Python traceback says what went wrong on its last lines.
+        lines = lines[-4:] if lines and lines[0].startswith('Traceback ') else lines[:4]
         return '\n'.join(lines) or f'LOD tool exited {exc.returncode}'
     return str(exc)
 
