@@ -711,3 +711,45 @@ def test_a_heavy_input_leaves_no_gap_in_the_uv_sets(tmp_path):
     data = out.read_bytes()
     made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
     assert sorted(made['meshes'][0]['primitives'][0]['attributes']) == ['POSITION', 'TEXCOORD_0']
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_editor_input_loses_only_the_third_uv_set_and_up(tmp_path):
+    """Two UV sets: the file is not touched. Three or four: the first two stay."""
+    def glb(sets):
+        blob = struct.pack('<9f6f3I', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 1, 2)
+        attributes = {'POSITION': 0, **{f'TEXCOORD_{i}': 1 for i in range(sets)}}
+        doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+               'meshes': [{'primitives': [{'attributes': attributes, 'indices': 2}]}],
+               'buffers': [{'byteLength': len(blob)}],
+               'bufferViews': [{'buffer': 0, 'byteOffset': 0, 'byteLength': 36}, {'buffer': 0, 'byteOffset': 36, 'byteLength': 24},
+                               {'buffer': 0, 'byteOffset': 60, 'byteLength': 12}],
+               'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0],
+                              'max': [1, 1, 0]}, {'bufferView': 1, 'componentType': 5126, 'count': 3, 'type': 'VEC2'},
+                             {'bufferView': 2, 'componentType': 5125, 'count': 3, 'type': 'SCALAR'}]}
+        text = json.dumps(doc).encode()
+        text += b' ' * (-len(text) % 4)
+        path = tmp_path / f'{sets}.glb'
+        path.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                         + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+        return path
+
+    def two_uvs(path):
+        tool = os.environ['EB_LOD_TOOL']
+        subprocess.run(['node', str(p.HERE / 'glb_two_uvs.mjs'), str(path), str(path)], check=True, capture_output=True,
+                       env={**os.environ, 'EB_LOD_TOOL': tool})
+
+    def attributes(path):
+        data = path.read_bytes()
+        made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+        return sorted(made['meshes'][0]['primitives'][0]['attributes'])
+
+    for sets in (1, 2):
+        path = glb(sets)
+        before = path.read_bytes()
+        two_uvs(path)
+        assert path.read_bytes() == before
+    for sets in (3, 4):
+        path = glb(sets)
+        two_uvs(path)
+        assert attributes(path) == ['POSITION', 'TEXCOORD_0', 'TEXCOORD_1']

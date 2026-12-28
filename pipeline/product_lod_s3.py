@@ -698,6 +698,9 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
             full = work / 'editor0.glb'   # float GLB for lod_v2.js (it reads GLB only)
             subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(model), str(full), '--no-quantize'],
                            env=env, check=True, capture_output=True)
+            # A third UV set and up would leave a gap once lod_v2.js drops TEXCOORD_1 (glb_two_uvs.mjs, in place).
+            subprocess.run(['node', str(HERE / 'glb_two_uvs.mjs'), str(full), str(full)], env=env, check=True,
+                           capture_output=True)
             for level, spec in LEVELS.items():
                 if spec is None and not heavy:
                     continue   # LOD0 is the editor model itself
