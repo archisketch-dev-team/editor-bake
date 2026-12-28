@@ -20,6 +20,8 @@ const { prune, quantize } = await import(pathToFileURL(path.join(tool, 'node_mod
 const io = await createIO();
 const doc = await io.read(input);
 const root = doc.getRoot();
+// 빈 장면은 glTF 규칙 위반이라 lod_v2.js 가 파일 전체를 거절한다(운영 2026-12-28 의자: 에디터 LOD 가 하나도 안 만들어졌다).
+for (const s of root.listScenes()) if (!s.listChildren().length) s.dispose();
 for (const m of root.listMaterials()) {
   m.setExtras({});  // GLB 재질에 따로 들어 있는 원본 이미지도 형상 파일에서 뺀다.
   m.setBaseColorTexture(null).setNormalTexture(null).setOcclusionTexture(null)

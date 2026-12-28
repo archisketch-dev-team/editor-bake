@@ -445,12 +445,18 @@ class _HeavyS3(_EditorS3):
         return {'Body': io.BytesIO(json.dumps(doc).encode())}
 
 
-def _heavy_tools(share, calls, fail=None):
+def _heavy_tools(share, calls, fail=None, forced=None):
     def run(cmd, **kwargs):
         calls.append(cmd)
         if fail and cmd[1].endswith('lod_v2.js') and Path(cmd[3]).stem == fail[0]:
             raise subprocess.CalledProcessError(fail[1], cmd, stderr=b'no')
-        if cmd[1].endswith('lod_v2.js'):
+        if cmd[1].endswith('glb_force_lod0.mjs') and not forced:
+            raise subprocess.CalledProcessError(3, cmd, stderr=b'the UV is an atlas')
+        if cmd[1].endswith('glb_force_lod0.mjs'):
+            Path(cmd[3]).write_bytes(b'forced')
+            Path(cmd[3]).with_suffix('.json').write_text(
+                json.dumps({'share': forced / 249978, 'before': 249978, 'after': forced, 'limit': None}))
+        elif cmd[1].endswith('lod_v2.js'):
             Path(cmd[3]).write_bytes(b'glb')
             Path(cmd[3]).with_suffix('.json').write_text(
                 json.dumps({'share': share, 'before': 240000, 'after': int(240000 * share), 'limit': None}))
@@ -459,9 +465,9 @@ def _heavy_tools(share, calls, fail=None):
     return run
 
 
-def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None):
+def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None, forced=None):
     calls = []
-    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls, fail))
+    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls, fail, forced))
     monkeypatch.setattr(p, 'stage_source', lambda *a: tmp_path / 'source.glb')
     out = p.prepare_product(s3, 'archisketch-resources', 'P1', {'url': HEAVY_URL, 'editorAsset': HEAVY_EDITOR},
                             tmp_path, 'tool', tmp_path)
@@ -479,7 +485,7 @@ def test_a_heavy_model_gets_a_reduced_lod0_for_the_renderer_and_the_editor(monke
         assert '--ratio=0.5000' in cmd and '--error-mm=1' in cmd and not any('--drop' in c for c in cmd)
     assert any('--codec=none' in c for c in lod0)      # Blender reads the render copy
     assert set(out['geometry']) == {'LOD0', 'LOD1', 'LOD2'} and set(index['geometry']) == set(out['geometry'])
-    assert index['triangles'] == p.HEAVY_TRIANGLES
+    assert index['triangles'] == p.HEAVY_TRIANGLES and index['heavyStep'] == p.HEAVY_FORCE
     # made once per source
     again = _HeavyS3(p.HEAVY_TRIANGLES, copied=True)
     _, calls, _ = _prepare_heavy(monkeypatch, tmp_path, again)
@@ -490,14 +496,32 @@ def test_a_model_below_the_limit_keeps_its_uploaded_lod0(monkeypatch, tmp_path):
     s3 = _HeavyS3(p.HEAVY_TRIANGLES - 2)
     out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3)
     assert not any('/RENDER0/' in k for k in s3.puts) and set(out['geometry']) == {'LOD1', 'LOD2'}
-    assert index['triangles'] == p.HEAVY_TRIANGLES - 2
+    assert index['triangles'] == p.HEAVY_TRIANGLES - 2 and 'heavyStep' not in index
 
 
 def test_a_heavy_model_that_cannot_lose_triangles_keeps_the_uploaded_one(monkeypatch, tmp_path):
-    """A photo scan over many materials keeps 90%: no copy, and the index says it was looked at."""
+    """Nothing gets it under the limit: no copy, and the index says it was looked at."""
     s3 = _HeavyS3(249978)
-    out, _, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.9)
+    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.9)
     assert not any('/RENDER0/' in k for k in s3.puts) and out['geometry'] == {} and index['triangles'] == 249978
+    tried = [c for c in calls if 'heavy0' in Path(c[3]).stem and 'mjs' not in c[1]]
+    assert [next(a for a in c if a.startswith('--error-mm')) for c in tried] == ['--error-mm=1', '--error-mm=2',
+                                                                                 '--error-mm=3']
+
+
+def test_a_heavy_model_with_a_broken_uv_is_forced_under_the_limit(monkeypatch, tmp_path):
+    """prod 2026-12-28, a chair: one UV island per triangle, 2% removed. Reduced by shape, it is stored for the renderer
+    and the editor although it keeps more than EDITOR_KEEP_SHARE."""
+    s3 = _HeavyS3(249978)
+    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.98, forced=192870)
+    copy = p.render_copy_key(HEAVY_URL, '"e"')
+    assert copy in s3.puts and 'LOD0' in out['geometry'] and index['heavyStep'] == p.HEAVY_FORCE
+    forced = [c for c in calls if c[1].endswith('glb_force_lod0.mjs')]
+    assert len(forced) == 2 and all('--max=199999' in c for c in forced)
+    assert ['--errors-mm=2,3' in c for c in forced] == ['--by-material' in c for c in forced]
+    assert ['--by-material' in c for c in forced].count(True) == 1           # the editor model came without textures
+    levels = [c for c in calls if c[1].endswith('lod_v2.js')]                # LOD1 / LOD2 are made from the joined LOD0
+    assert [Path(c[2]).name for c in levels] == ['lod0.glb', 'lod0.glb']
 
 
 def test_a_failed_editor_lod0_keeps_lod1_and_lod2(monkeypatch, tmp_path):
@@ -535,3 +559,20 @@ def test_render_copy_key_follows_the_registered_url_and_file():
                 'https://resources.archisketch.com/modelings/M1/EDITOR/17/M1.gltf',
                 'https://resources.archisketch.com/modelings/M1/RENDER/17/M1.json'):
         assert p.render_copy_key(url, '"e"') is None
+
+
+def test_loose_triangles_are_never_reduced(monkeypatch, tmp_path):
+    """glb_force_lod0.mjs exit 4: lod_v2.js would shrink every loose triangle and leave holes."""
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1].endswith('glb_force_lod0.mjs'):
+            raise subprocess.CalledProcessError(4, cmd, stderr=b'loose triangles')
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    try:
+        p.reduce_heavy(tmp_path / 'a.glb', tmp_path / 'heavy0.glb', 249978, tmp_path, None, '--codec=none', True)
+        raise AssertionError('expected a refusal')
+    except subprocess.CalledProcessError as exc:
+        assert exc.returncode == 4
+    assert not any(c[1].endswith('lod_v2.js') for c in calls)
