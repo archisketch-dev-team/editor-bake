@@ -213,9 +213,10 @@ for (const mesh of meshes) {
   const made = dress(m, r.tri), buffer = doc.getRoot().listBuffers()[0];
   m.prims.forEach((p, pi) => {
     let o = made[pi];
-    // A material left with a few triangles at most (a tiny part) stays as uploaded: Blender's UV2 step welds and drops
-    // such leftovers, and the level would lose a primitive.
-    if (o.I.length < 3 * MIN_KEPT) return;
+    // LOD1 / LOD2: a material left with a few triangles at most (a tiny part) stays as uploaded, Blender's UV2 step
+    // welds and drops such leftovers and the level would lose a primitive.
+    if (COPIES_ONLY && o.I.length < 3 * MIN_KEPT) return;
+    if (!o.I.length) return p.setIndices(doc.createAccessor().setType('SCALAR').setBuffer(buffer).setArray(p.getIndices().getArray().slice(0, 3)));   // keep the material's place
     const set = (sem, type, a) => p.setAttribute(sem, doc.createAccessor().setType(type).setBuffer(buffer).setArray(Float32Array.from(a)));
     set('POSITION', 'VEC3', o.P); set('NORMAL', 'VEC3', o.N); set('TEXCOORD_0', 'VEC2', o.U); p.setAttribute('TANGENT', null);
     p.setIndices(doc.createAccessor().setType('SCALAR').setBuffer(buffer).setArray(o.P.length / 3 > 65535 ? Uint32Array.from(o.I) : Uint16Array.from(o.I)));

@@ -782,12 +782,11 @@ def test_a_heavy_level_replaces_the_file_only_when_the_model_is_the_tools_kind(m
     assert '--target=87500' in calls[0] and '--by-material' in calls[0]
 
 
-def test_only_a_heavy_model_gets_new_level_names_and_lod0_keeps_its_name(monkeypatch, tmp_path):
-    def names(triangles, levels):
+def test_reducing_by_shape_changes_no_stored_name(monkeypatch, tmp_path):
+    """Thousands of heavy models keep their result: they must not be made again (production names)."""
+    def names(levels):
         monkeypatch.setattr(p, 'HEAVY_LEVELS', levels)
-        out, _, _ = _prepare_heavy(monkeypatch, tmp_path, _HeavyS3(triangles))
-        return out['models']
-    other = {'LOD1': (0.3, '2'), 'LOD2': (0.1, '6')}
-    heavy, changed = names(249978, p.HEAVY_LEVELS), names(249978, other)
-    assert heavy['LOD0'] == changed['LOD0'] and heavy['LOD1'] != changed['LOD1'] and heavy['LOD2'] != changed['LOD2']
-    assert names(1000, p.HEAVY_LEVELS) == names(1000, other)
+        out, _, index = _prepare_heavy(monkeypatch, tmp_path, _HeavyS3(249978))
+        return out['models'], out['geometry'], index['heavyStep']
+    assert names(p.HEAVY_LEVELS) == names({'LOD1': (0.3, '2'), 'LOD2': (0.1, '6')})
+    assert p.HEAVY_FORCE == 'f1'
