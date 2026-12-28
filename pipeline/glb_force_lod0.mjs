@@ -24,7 +24,8 @@ if (!tool) throw new Error('EB_LOD_TOOL is not set');
 const load = (p) => import(pathToFileURL(path.join(tool, p)).href);
 const need = createRequire(path.join(tool, 'package.json'));
 const {MeshoptSimplifier: S} = await import(pathToFileURL(need.resolve('meshoptimizer')).href);
-const {prune} = await import(pathToFileURL(need.resolve('@gltf-transform/functions')).href);
+// The ESM file, as src/io.js loads it: the CommonJS one has its own Root class and prune() then removes nothing.
+const {prune} = await load('node_modules/@gltf-transform/functions/dist/index.js');
 const {readDocument, createIO, clearCompression} = await load('src/io.js');
 const {validateFormat} = await load('src/validate.js');
 const {detectUnits, unitsPerMmByMesh} = await load('src/units.js');

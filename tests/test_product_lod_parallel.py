@@ -1,10 +1,15 @@
 import json
+import os
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline'))
 
@@ -576,3 +581,40 @@ def test_loose_triangles_are_never_reduced(monkeypatch, tmp_path):
     except subprocess.CalledProcessError as exc:
         assert exc.returncode == 4
     assert not any(c[1].endswith('lod_v2.js') for c in calls)
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_a_forced_model_carries_no_unused_data(tmp_path):
+    """2026-12-28: the source's vertices stayed in the file, 43 MB instead of 17 MB."""
+    n, pos, nor, uv = 60, [], [], []
+    for x in range(n):
+        for y in range(n):
+            for tri in (((0, 0), (1, 0), (1, 1)), ((0, 0), (1, 1), (0, 1))):
+                shift = len(pos) % 7   # every triangle is its own UV island of a repeating texture
+                for dx, dy in tri:
+                    pos += [(x + dx) / n, 0.0, -(y + dy) / n]
+                    nor += [0.0, 1.0, 0.0]
+                    uv += [dx + shift, dy + 2.0 * (x % 5)]
+    count = len(pos) // 3
+    blob = struct.pack(f'<{len(pos) + len(nor) + len(uv)}f', *pos, *nor, *uv) + struct.pack(f'<{count}I', *range(count))
+    sizes = [count * 12, count * 12, count * 8, count * 4]
+    doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+           'materials': [{'name': 'm'}], 'buffers': [{'byteLength': len(blob)}],
+           'meshes': [{'primitives': [{'attributes': {'POSITION': 0, 'NORMAL': 1, 'TEXCOORD_0': 2}, 'indices': 3,
+                                       'material': 0}]}],
+           'bufferViews': [{'buffer': 0, 'byteOffset': sum(sizes[:i]), 'byteLength': s} for i, s in enumerate(sizes)],
+           'accessors': [{'bufferView': i, 'componentType': 5125 if i == 3 else 5126, 'count': count, 'type': t}
+                         for i, t in enumerate(('VEC3', 'VEC3', 'VEC2', 'SCALAR'))]}
+    doc['accessors'][0].update(min=[0, 0, -1], max=[1, 0, 0])
+    text = json.dumps(doc).encode()
+    text += b' ' * (-len(text) % 4)
+    source, out = tmp_path / 'in.glb', tmp_path / 'out.glb'
+    source.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                       + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+    subprocess.run(['node', str(Path(p.__file__).parent / 'glb_force_lod0.mjs'), str(source), str(out), '--target=1000',
+                    '--max=5000'], check=True, capture_output=True, timeout=60)
+    data = out.read_bytes()
+    made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+    used = {a for m in made['meshes'] for q in m['primitives'] for a in (*q['attributes'].values(), q['indices'])}
+    assert used == set(range(len(made['accessors'])))
+    assert len(data) < source.stat().st_size / 2
