@@ -63,14 +63,20 @@ EDITOR_KEEP_SHARE = 0.75
 # A model of HEAVY_TRIANGLES or more gets a REDUCED LOD0 (2026-12-28), one copy for the renderer and one for the
 # editor: down to HEAVY_TARGET triangles, never more than error_mm off the shape, no part dropped. The catalog LOD0
 # above stays the uploaded mesh (LOD1 / LOD2 and the lightmap UV2 are made from it, and a scene bake reduces its heavy
-# meshes itself). A copy that keeps more than EDITOR_KEEP_SHARE is not stored and the uploaded model is used: a photo
-# scan whose triangles are scattered over many materials cannot lose more without mixing their textures.
+# meshes itself). A copy still over HEAVY_TRIANGLES is forced under it (user decision 2026-12-28, see reduce_heavy);
+# one that stays over it and keeps more than EDITOR_KEEP_SHARE is not stored and the uploaded model is used.
 HEAVY_TRIANGLES = 200_000
 HEAVY_TARGET = 100_000
 HEAVY_LOD0 = {'mode': 'bake', 'error_mm': 1, 'normal_tol': 0.3, 'normal_gain': 300}
 # Part of the render copy's name. A change of how it is made needs a new value here AND in render-package-fast
 # common/util/blend_asset_source.py HEAVY_STEP.
 HEAVY_STEP = 'h1'
+# How a model over the limit is forced under it. Only adds copies where there was none, so the copies' names keep
+# HEAVY_STEP; it is part of the editor levels' version and of the index ('heavyStep'), and render-package-fast
+# modeling/util/product_lod_after_upload.py HEAVY_FORCE queues heavy models whose index has another value once more.
+HEAVY_FORCE = 'f1'
+HEAVY_FORCE_MM = (2, 3)      # larger error caps of lod_v2.js, one after the other, while the model stays over the limit
+HEAVY_DROP_MM = 15           # forced only: a loose part under this size (screw, washer) may go
 
 
 def uv2_report(glb, optimizer):
@@ -414,6 +420,8 @@ def write_index(s3, target, product, url, revision, version, keys, geometry, geo
         # Triangles of the source. Its presence tells the queue writer (render-package-fast has_index) that the
         # reduced LOD0 of a heavy model was looked at.
         body['triangles'] = count
+        if count >= HEAVY_TRIANGLES:
+            body['heavyStep'] = HEAVY_FORCE
     # The CDN keeps JSON 3 days (max-age=259200), so a reader looks up the index of its renderAsset URL:
     # by-source/<first 20 hex of sha256(renderAsset URL)>.json. index.json is the latest, for people.
     data = json.dumps(body, indent=1).encode()
@@ -472,11 +480,13 @@ def source_triangles(s3, bucket, key, revision):
         return None
 
 
-def heavy_command(optimizer, source, made, triangles, expect_mm, codec):
+def heavy_command(optimizer, source, made, triangles, expect_mm, codec, error_mm=HEAVY_LOD0['error_mm']):
     """lod_v2.js for the reduced LOD0 of a heavy model."""
     cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(source), str(made), f"--mode={HEAVY_LOD0['mode']}",
-           f'--ratio={HEAVY_TARGET / triangles:.4f}', f"--error-mm={HEAVY_LOD0['error_mm']}",
+           f'--ratio={HEAVY_TARGET / triangles:.4f}', f'--error-mm={error_mm}',
            f"--normal-tol={HEAVY_LOD0['normal_tol']}", f"--normal-gain={HEAVY_LOD0['normal_gain']}", codec]
+    if error_mm != HEAVY_LOD0['error_mm']:
+        cmd += [f'--drop-small-mm={HEAVY_DROP_MM}', '--drop-small-rel=0.05']
     if expect_mm:
         cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
     return cmd
@@ -521,16 +531,46 @@ await io.write(process.argv[2], doc);
 
 
 def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured):
-    """Write the reduced LOD0 of a heavy model to `made`; returns the report of lod_v2.js."""
+    """Write the reduced LOD0 of a heavy model to `made`; returns the report of the tool that made it ('forced' True
+    for step 1).
+
+    1. glb_force_lod0.mjs, only for a repeating texture whose UV has one island per triangle: joined, reduced by shape,
+       UV laid again. It must come first: lod_v2.js removes almost nothing of such a model (prod 2026-12-28, a chair:
+       249,978 -> 243,926), and where it does (the editor model of the same chair) it shrinks loose triangles and
+       tears holes into the surface.
+    2. Every other model: lod_v2.js within 1 mm, UV and normals kept, then with a larger error while it stays over
+       HEAVY_TRIANGLES. None gets it under the limit: the last result."""
     prepared = made.with_name(f'{made.stem}.in.glb')
     heavy_input(source, prepared, optimizer, textured)
-    cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(prepared), str(made), f"--mode={HEAVY_LOD0['mode']}",
-           f'--ratio={HEAVY_TARGET / triangles:.4f}', f"--error-mm={HEAVY_LOD0['error_mm']}",
-           f"--normal-tol={HEAVY_LOD0['normal_tol']}", f"--normal-gain={HEAVY_LOD0['normal_gain']}", codec]
+
+    def run(cmd):
+        subprocess.run(cmd, cwd=optimizer, env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True,
+                       capture_output=True)
+        return json.loads(made.with_suffix('.json').read_text())
+
+    by_shape = ['node', str(HERE / 'glb_force_lod0.mjs'), str(prepared), str(made), f'--target={HEAVY_TARGET}',
+                f'--max={HEAVY_TRIANGLES - 1}', f'--drop-mm={HEAVY_DROP_MM}']
     if expect_mm:
-        cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
-    subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
-    return json.loads(made.with_suffix('.json').read_text())
+        by_shape.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+    if not textured:
+        # The editor's copy may be rougher than the renderer's (user decision 2026-12-28): the chair 99,575 triangles
+        # instead of 192,811, and half the download.
+        by_shape += ['--by-material', '--errors-mm=2,3', '--crease=80']
+    try:
+        return {**run(by_shape), 'forced': True}
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 3:   # 3: not this kind of model. 4: loose triangles, nothing may reduce it
+            raise
+    for error_mm in (HEAVY_LOD0['error_mm'], *HEAVY_FORCE_MM):
+        info = run(heavy_command(optimizer, prepared, made, triangles, expect_mm, codec, error_mm))
+        if info['after'] < HEAVY_TRIANGLES:
+            break
+    return info
+
+
+def worth_storing(info):
+    """A reduced LOD0 that is clearly lighter, or that came under the limit."""
+    return info['share'] <= EDITOR_KEEP_SHARE or info['after'] < HEAVY_TRIANGLES
 
 
 def heavy_render_copy(s3, target, url, build_from, source, key, revision, optimizer, scratch, expect_mm):
@@ -554,7 +594,7 @@ def heavy_render_copy(s3, target, url, build_from, source, key, revision, optimi
                                 expect_mm, '--codec=none', textured=True)
             print(f"Product LOD0 of a heavy model: {info['before']} -> {info['after']} triangles "
                   f"({info['limit'] or 'target reached'})", flush=True)
-            if info['share'] <= EDITOR_KEEP_SHARE:
+            if worth_storing(info):
                 put_once(s3, target, name, made, HEAVY_STEP)
         return triangles
     except Exception as exc:   # noqa: BLE001 - optional
@@ -624,7 +664,7 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
         heavy = triangles >= HEAVY_TRIANGLES   # only these get a new version: other models keep their stored levels
         version = hashlib.sha256(json.dumps([bucket, key, revision['ETag'], revision.get('VersionId'), tool_version,
                                              LEVELS, EDITOR_KEEP_SHARE, EDITOR_GEO_STEP]
-                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP] if heavy else [])).encode()).hexdigest()
+                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP, HEAVY_FORCE] if heavy else [])).encode()).hexdigest()
         marker = f'modelings/{product}/LOD/editor/{version}.json'
         if head(s3, target, marker) is not None:
             response = s3.get_object(Bucket=target, Key=marker)
@@ -645,7 +685,10 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
                 made, geo = work / f'{level.lower()}.glb', work / f'{level.lower()}.{EDITOR_GEO_STEP}.glb'
                 if spec is None:
                     try:
-                        share = reduce_heavy(full, made, triangles, optimizer, expect_mm, CODEC, textured=False)['share']
+                        info = reduce_heavy(full, made, triangles, optimizer, expect_mm, CODEC, textured=False)
+                        worth = worth_storing(info)
+                        if info.get('forced'):
+                            full = made   # LOD1 / LOD2 of the uploaded triangles, each loose, would tear
                     except (subprocess.CalledProcessError, OSError, MemoryError) as exc:
                         # The editor then shows its own model up close; LOD1 / LOD2 must not be lost with it.
                         print(f'Product LOD editor LOD0 skipped: {product}: {describe(exc)}', flush=True)
@@ -660,8 +703,8 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
                     if expect_mm:
                         cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
                     subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
-                    share = json.loads(made.with_suffix('.json').read_text())['share']
-                if share > EDITOR_KEEP_SHARE:
+                    worth = json.loads(made.with_suffix('.json').read_text())['share'] <= EDITOR_KEEP_SHARE
+                if not worth:
                     kept[level] = None   # hardly lighter than the editor model: not worth a download
                     continue
                 subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(made), str(geo)],
