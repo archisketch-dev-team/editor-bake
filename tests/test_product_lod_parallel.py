@@ -342,12 +342,15 @@ def test_a_scene_bake_keeps_the_editor_levels_of_the_index(monkeypatch, tmp_path
     s3 = _FakeS3()
     url = 'https://resources.archisketch.com/render/a/b.glb'
     index = {'geometrySource': EDITOR, 'geometry': {'LOD1': 'https://resources.archisketch.com/modelings/P1/LOD/LOD1/v.ed1.glb'}}
-    s3.get_object = lambda Bucket, Key, **kw: {'Body': io.BytesIO(json.dumps(index).encode())}
+    index['triangles'] = 249978
+    stored = f'modelings/P1/LOD/by-source/{p.source_index_name(url)}'
+    s3.get_object = lambda Bucket, Key, **kw: {'Body': io.BytesIO(json.dumps(index).encode() if Key == stored else b'')}
     written = {}
     s3.put_object = lambda Bucket, Key, Body, **kw: written.__setitem__(Key, json.loads(Body))
     out = p.prepare_product(s3, 'archisketch-resources', 'P1', url, tmp_path, 'tool', tmp_path, build=False)
     assert calls == [] and out['geometry'] == {'LOD1': 's3://archisketch-resources/modelings/P1/LOD/LOD1/v.ed1.glb'}
     assert written['modelings/P1/LOD/index.json']['geometrySource'] == EDITOR
+    assert written['modelings/P1/LOD/index.json']['triangles'] == 249978
 
 
 def test_uv2_step_tells_blender_the_texture_size_is_nominal(monkeypatch, tmp_path):
@@ -411,3 +414,109 @@ def test_a_same_output_revision_keeps_the_stored_lod0(monkeypatch, tmp_path):
 
     assert version(b'fixed') == version(b'old')
     assert version(b'other') != version(b'old')
+
+
+HEAVY_URL = 'https://resources.archisketch.com/modelings/M1/RENDER/17/M1.gltf'
+HEAVY_EDITOR = 'https://resources.archisketch.com/modelings/M1/EDITOR/17/M1.gltf'
+
+
+class _HeavyS3(_EditorS3):
+    """Render levels stored; the render and editor glTF have `triangles` triangles in two meshes."""
+
+    def __init__(self, triangles, copy_version=None):
+        super().__init__()
+        self.triangles, self.copy_version, self.meta = triangles, copy_version, {}
+
+    def head_object(self, Bucket, Key):
+        if '/LOD/RENDER0/' in Key:
+            if self.copy_version is None:
+                raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+            return {'ETag': '"c"', 'Metadata': {'source-version': self.copy_version}}
+        return super().head_object(Bucket, Key)
+
+    def get_object(self, Bucket, Key, **kw):
+        import io
+        if not Key.endswith('.gltf'):
+            return super().get_object(Bucket, Key, **kw)
+        half = self.triangles // 2
+        doc = {'asset': {'version': '2.0'},
+               'accessors': [{'count': half * 3}, {'count': (self.triangles - half) * 3}, {'count': 9}],
+               'meshes': [{'primitives': [{'attributes': {'POSITION': 2}, 'indices': 0}]},
+                          {'primitives': [{'attributes': {'POSITION': 1}},                       # no indices
+                                          {'attributes': {'POSITION': 1}, 'mode': 1}]}]}         # lines do not count
+        return {'Body': io.BytesIO(json.dumps(doc).encode())}
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        super().put_object(Bucket, Key, Body, **kwargs)
+        self.meta[Key] = kwargs.get('Metadata')
+
+
+def _heavy_tools(share, calls):
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1].endswith('lod_v2.js'):
+            Path(cmd[3]).write_bytes(b'glb')
+            Path(cmd[3]).with_suffix('.json').write_text(
+                json.dumps({'share': share, 'before': 240000, 'after': int(240000 * share), 'limit': None}))
+        elif cmd[1].endswith('glb_geo_only.mjs'):
+            Path(cmd[3]).write_bytes(b'geo')
+    return run
+
+
+def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4):
+    calls = []
+    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls))
+    monkeypatch.setattr(p, 'stage_source', lambda *a: tmp_path / 'source.glb')
+    out = p.prepare_product(s3, 'archisketch-resources', 'P1', {'url': HEAVY_URL, 'editorAsset': HEAVY_EDITOR},
+                            tmp_path, 'tool', tmp_path)
+    return out, calls, json.loads(s3.bodies['modelings/P1/LOD/index.json'])
+
+
+def test_a_heavy_model_gets_a_reduced_lod0_for_the_renderer_and_the_editor(monkeypatch, tmp_path):
+    s3 = _HeavyS3(p.HEAVY_TRIANGLES)
+    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3)
+    copy = p.render_copy_key(HEAVY_URL)
+    assert copy.startswith('modelings/M1/LOD/RENDER0/') and copy.endswith('/M1.glb') and copy in s3.puts
+    lod0 = [c for c in calls if c[1].endswith('lod_v2.js') and Path(c[3]).stem in ('heavy0', 'lod0')]
+    assert len(lod0) == 2
+    for cmd in lod0:   # half of 200,000, within 1 mm, no part dropped
+        assert '--ratio=0.5000' in cmd and '--error-mm=1' in cmd and not any('--drop' in c for c in cmd)
+    assert any('--codec=none' in c for c in lod0)      # Blender reads the render copy
+    assert set(out['geometry']) == {'LOD0', 'LOD1', 'LOD2'} and set(index['geometry']) == set(out['geometry'])
+    assert index['triangles'] == p.HEAVY_TRIANGLES
+    # made once per source and tool version
+    again = _HeavyS3(p.HEAVY_TRIANGLES, copy_version=s3.meta[copy]['source-version'])
+    _, calls, _ = _prepare_heavy(monkeypatch, tmp_path, again)
+    assert copy not in again.puts and not any(Path(c[3]).stem == 'heavy0' for c in calls)
+
+
+def test_a_model_below_the_limit_keeps_its_uploaded_lod0(monkeypatch, tmp_path):
+    s3 = _HeavyS3(p.HEAVY_TRIANGLES - 2)
+    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3)
+    assert not any('/RENDER0/' in k for k in s3.puts) and set(out['geometry']) == {'LOD1', 'LOD2'}
+    assert index['triangles'] == p.HEAVY_TRIANGLES - 2
+
+
+def test_a_heavy_model_that_cannot_lose_triangles_keeps_the_uploaded_one(monkeypatch, tmp_path):
+    """A photo scan over many materials keeps 90%: no copy, and the index says it was looked at."""
+    s3 = _HeavyS3(249978)
+    out, _, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.9)
+    assert not any('/RENDER0/' in k for k in s3.puts) and out['geometry'] == {} and index['triangles'] == 249978
+
+
+def test_a_failed_reduction_leaves_the_levels_and_is_tried_again(monkeypatch, tmp_path):
+    s3 = _HeavyS3(249978)
+    monkeypatch.setattr(p, 'heavy_command', lambda *a: (_ for _ in ()).throw(OSError('disk')))
+    out, _, index = _prepare_heavy(monkeypatch, tmp_path, s3)
+    assert set(out['models']) == set(p.LEVELS) and 'triangles' not in index
+
+
+def test_render_copy_key_follows_the_registered_url():
+    # the same value is checked in render-package-fast scripts/tests/test_blend_asset_source.py
+    assert p.render_copy_key(HEAVY_URL) == 'modelings/M1/LOD/RENDER0/249b63a10b7ec81266b4/M1.glb'
+    assert (p.render_copy_key('https://resources.archisketch.com/product/P1/v1/Render/P1.gltf')
+            == 'modelings/P1/LOD/PRODUCT0/af1d9b0231364d501b22/P1.glb')
+    for url in ('https://resources.archisketch.com/product/P1/v1/3d/P1.gltf',
+                'https://resources.archisketch.com/modelings/M1/EDITOR/17/M1.gltf',
+                'https://resources.archisketch.com/modelings/M1/RENDER/17/M1.json'):
+        assert p.render_copy_key(url) is None
