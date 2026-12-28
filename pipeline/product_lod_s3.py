@@ -513,7 +513,7 @@ def heavy_input(source, prepared, optimizer, textured):
     """The model lod_v2.js reduces: every primitive indexed (it needs indices), and without the second UV when no
     texture reads it, because the borders of its islands may not be simplified (a UV2 of one island per face keeps
     every triangle). Images with the same bytes become one. textured=False: the editor model came without its textures; like its LOD1 / LOD2 it drops the
-    UV2, and the editor keeps its own model when a material reads one."""
+    UV2, and the editor keeps its own model when a material reads one. Returns the number of stacked copies removed."""
     subprocess.run(['node', '--input-type=module', '-e', '''
 import {createIO} from './src/io.js';
 import {weld, dedup} from '@gltf-transform/functions';
@@ -530,6 +530,15 @@ if (process.argv[3] !== 'textured' || !readsUv2(json.materials ?? [])) {
 }
 await io.write(process.argv[2], doc);
 ''', str(source), str(prepared), 'textured' if textured else 'plain'], cwd=optimizer, check=True, capture_output=True)
+    # 같은 면이 겹쳐 쌓인 모델은 겹 때문에 거의 줄지 않는다(2026-12-28 표본: 8,504 -> 7,434, 한 겹만 남기면 4,664).
+    # LOD1 / LOD2 처럼 한 겹만 남긴다.
+    single = prepared.with_name(f'{prepared.stem}.single.glb')
+    unstacked = subprocess.run(['node', str(HERE / 'glb_unstack.mjs'), str(prepared), str(single)],
+                               env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+    if not single.is_file():
+        return 0
+    os.replace(single, prepared)
+    return json.loads(unstacked.stdout.strip().splitlines()[-1])['removed']
 
 
 def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured):
@@ -543,12 +552,15 @@ def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured)
     2. Every other model: lod_v2.js within 1 mm, UV and normals kept, then with a larger error while it stays over
        HEAVY_TRIANGLES. None gets it under the limit: the last result."""
     prepared = made.with_name(f'{made.stem}.in.glb')
-    heavy_input(source, prepared, optimizer, textured)
+    removed = heavy_input(source, prepared, optimizer, textured)
 
     def run(cmd):
         subprocess.run(cmd, cwd=optimizer, env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True,
                        capture_output=True)
-        return json.loads(made.with_suffix('.json').read_text())
+        info = json.loads(made.with_suffix('.json').read_text())
+        if removed:   # 올린 모델에 견준 값으로 적는다. 겹을 지운 것도 줄인 것이다
+            info.update(before=triangles, share=info['after'] / triangles)
+        return info
 
     by_shape = ['node', str(HERE / 'glb_force_lod0.mjs'), str(prepared), str(made), f'--target={HEAVY_TARGET}',
                 f'--max={HEAVY_TRIANGLES - 1}', f'--drop-mm={HEAVY_DROP_MM}']
@@ -564,7 +576,8 @@ def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured)
         if exc.returncode != 3:   # 3: not this kind of model. 4: loose triangles, nothing may reduce it
             raise
     for error_mm in (HEAVY_LOD0['error_mm'], *HEAVY_FORCE_MM):
-        info = run(heavy_command(optimizer, prepared, made, triangles, expect_mm, codec, error_mm))
+        left = max(triangles - removed, HEAVY_TARGET)   # 겹을 지운 뒤의 수로 목표 비율을 잡는다
+        info = run(heavy_command(optimizer, prepared, made, left, expect_mm, codec, error_mm))
         if info['after'] < HEAVY_TRIANGLES:
             break
     return info

@@ -647,3 +647,43 @@ def test_a_heavy_input_stores_identical_images_once_and_keeps_the_materials(tmp_
     made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
     assert len(made['images']) == 1
     assert [m['name'] for m in made['materials']] == ['seat', 'back']
+
+
+def test_stacked_copies_count_as_removed_and_set_the_target(monkeypatch, tmp_path):
+    """300,000 triangles of which 100,000 are stacked copies: half of the 200,000 left, and the share is against 300,000."""
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1].endswith('glb_unstack.mjs'):
+            Path(cmd[3]).write_bytes(b'single')
+            return subprocess.CompletedProcess(cmd, 0, b'{"removed": 100000, "triangles": 300000}\n')
+        if cmd[1].endswith('glb_force_lod0.mjs'):
+            raise subprocess.CalledProcessError(3, cmd, stderr=b'the UV is an atlas')
+        if cmd[1].endswith('lod_v2.js'):
+            Path(cmd[3]).with_suffix('.json').write_text(
+                json.dumps({'share': 0.95, 'before': 200000, 'after': 190000, 'limit': None}))
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    info = p.reduce_heavy(tmp_path / 'a.glb', tmp_path / 'heavy0.glb', 300000, tmp_path, None, '--codec=none', True)
+    assert '--ratio=0.5000' in next(c for c in calls if c[1].endswith('lod_v2.js'))
+    assert info['before'] == 300000 and round(info['share'], 2) == 0.63 and p.worth_storing(info)
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_a_heavy_input_keeps_one_of_the_stacked_triangles(tmp_path):
+    blob = struct.pack('<9f6I', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2, 0, 1, 2)
+    doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+           'meshes': [{'primitives': [{'attributes': {'POSITION': 0}, 'indices': 1}]}],
+           'buffers': [{'byteLength': len(blob)}],
+           'bufferViews': [{'buffer': 0, 'byteOffset': 0, 'byteLength': 36}, {'buffer': 0, 'byteOffset': 36, 'byteLength': 24}],
+           'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0],
+                          'max': [1, 1, 0]}, {'bufferView': 1, 'componentType': 5125, 'count': 6, 'type': 'SCALAR'}]}
+    text = json.dumps(doc).encode()
+    text += b' ' * (-len(text) % 4)
+    source, out = tmp_path / 'in.glb', tmp_path / 'out.glb'
+    source.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                       + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+    assert p.heavy_input(source, out, Path(os.environ['EB_LOD_TOOL']), True) == 1
+    data = out.read_bytes()
+    made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+    assert made['accessors'][made['meshes'][0]['primitives'][0]['indices']]['count'] == 3
