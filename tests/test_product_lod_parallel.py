@@ -521,8 +521,11 @@ def test_a_heavy_model_with_a_broken_uv_is_forced_under_the_limit(monkeypatch, t
     out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.98, forced=192870)
     copy = p.render_copy_key(HEAVY_URL, '"e"')
     assert copy in s3.puts and 'LOD0' in out['geometry'] and index['heavyStep'] == p.HEAVY_FORCE
-    forced = [c for c in calls if c[1].endswith('glb_force_lod0.mjs')]
-    assert len(forced) == 2 and all('--max=199999' in c for c in forced)
+    shaped = [c for c in calls if c[1].endswith('glb_force_lod0.mjs')]
+    forced = [c for c in shaped if '--max=199999' in c]
+    assert len(forced) == 2
+    # lod_v2.js left 98% at LOD1 / LOD2 as well: reduced by shape to their own targets
+    assert sorted(c[5] for c in shaped if c not in forced and '--by-material' in c) == ['--max=49975', '--max=89242']
     assert ['--errors-mm=2,3' in c for c in forced] == ['--by-material' in c for c in forced]
     assert ['--by-material' in c for c in forced].count(True) == 1           # the editor model came without textures
     levels = [c for c in calls if c[1].endswith('lod_v2.js')]                # LOD1 / LOD2 are made from the joined LOD0
@@ -753,3 +756,23 @@ def test_editor_input_loses_only_the_third_uv_set_and_up(tmp_path):
         path = glb(sets)
         two_uvs(path)
         assert attributes(path) == ['POSITION', 'TEXCOORD_0', 'TEXCOORD_1']
+
+
+@pytest.mark.parametrize('code, expected', [(0, 0.35), (3, None), (4, None)])
+def test_a_heavy_level_replaces_the_file_only_when_the_model_is_the_tools_kind(monkeypatch, tmp_path, code, expected):
+    """A chair of 249,978 triangles kept 98% at LOD1 (2026-12-28): reduced by shape instead. Other models keep
+    what lod_v2.js made."""
+    made, calls = tmp_path / 'lod1.glb', []
+    made.write_bytes(b'lod_v2')
+
+    def run(cmd, **kwargs):
+        if cmd[1].endswith('glb_force_lod0.mjs'):
+            calls.append(cmd)
+            if code:
+                raise subprocess.CalledProcessError(code, cmd)
+            Path(cmd[3]).write_bytes(b'shaped')
+            Path(cmd[3]).with_suffix('.json').write_text(json.dumps({'after': 87500}))
+    monkeypatch.setattr(p.subprocess, 'run', run)
+    assert p.heavy_level(tmp_path / 'a.glb', made, 'LOD1', 250000, tmp_path, None, textured=False) == expected
+    assert made.read_bytes() == (b'lod_v2' if code else b'shaped')
+    assert '--target=87500' in calls[0] and '--by-material' in calls[0]

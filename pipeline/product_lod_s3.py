@@ -79,6 +79,12 @@ HEAVY_FORCE_MM = (2, 3)      # larger error caps of lod_v2.js, one after the oth
 HEAVY_DROP_MM = 15           # forced only: a loose part under this size (screw, washer) may go
 
 
+# LOD1 / LOD2 of a heavy model that lod_v2.js leaves over EDITOR_KEEP_SHARE (2026-12-28, a chair of 249,978
+# triangles: 98% / 97% left, 28 copies of one material mixed triangle by triangle, so every primitive is crumbs):
+# share of the source's triangles and error caps (mm) for glb_force_lod0.mjs, which reduces the surface as one.
+HEAVY_LEVELS = {'LOD1': (0.35, '2,3,4,6'), 'LOD2': (0.196, '6,10,15')}
+
+
 def uv2_report(glb, optimizer):
     env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
     out = subprocess.run(['node', str(HERE / 'glb_uv2.mjs'), 'check', str(glb)], env=env,
@@ -587,6 +593,31 @@ def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured)
     return info
 
 
+def heavy_level(source, made, level, triangles, optimizer, expect_mm, textured):
+    """Replace `made` (LOD1 / LOD2 of a heavy model that lod_v2.js could not reduce) by a level reduced by shape,
+    and return its share of `triangles`. None, `made` untouched, when the model is not the tool's kind (exit 3 / 4:
+    UV not broken per triangle, atlas, normal map, loose triangles)."""
+    share, errors = HEAVY_LEVELS[level]
+    prepared, shaped = (made.with_name(f'{made.stem}.{n}.glb') for n in ('in', 'shape'))
+    heavy_input(source, prepared, optimizer, textured)   # also drops a UV2 no texture reads
+    cmd = ['node', str(HERE / 'glb_force_lod0.mjs'), str(prepared), str(shaped), f'--target={int(triangles * share)}',
+           f'--max={int(triangles * share * 1.02)}', f'--errors-mm={errors}', f"--drop-mm={LEVELS[level]['drop_mm']}"]
+    if expect_mm:
+        cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+    if not textured:
+        cmd += ['--by-material', '--crease=80']
+    try:
+        subprocess.run(cmd, cwd=optimizer, env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True,
+                       capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode not in (3, 4):
+            raise
+        return None
+    info = json.loads(shaped.with_suffix('.json').read_text())
+    shaped.replace(made)
+    return info['after'] / triangles
+
+
 def worth_storing(info):
     """A reduced LOD0 that is clearly lighter, or that came under the limit."""
     return info['share'] <= EDITOR_KEEP_SHARE or info['after'] < HEAVY_TRIANGLES
@@ -683,7 +714,7 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
         heavy = triangles >= HEAVY_TRIANGLES   # only these get a new version: other models keep their stored levels
         version = hashlib.sha256(json.dumps([bucket, key, revision['ETag'], revision.get('VersionId'), tool_version,
                                              LEVELS, EDITOR_KEEP_SHARE, EDITOR_GEO_STEP]
-                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP, HEAVY_FORCE] if heavy else [])).encode()).hexdigest()
+                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP, HEAVY_FORCE, HEAVY_LEVELS] if heavy else [])).encode()).hexdigest()
         marker = f'modelings/{product}/LOD/editor/{version}.json'
         if head(s3, target, marker) is not None:
             response = s3.get_object(Bucket=target, Key=marker)
@@ -701,6 +732,7 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
             # A third UV set and up would leave a gap once lod_v2.js drops TEXCOORD_1 (glb_two_uvs.mjs, in place).
             subprocess.run(['node', str(HERE / 'glb_two_uvs.mjs'), str(full), str(full)], env=env, check=True,
                            capture_output=True)
+            uploaded = full
             for level, spec in LEVELS.items():
                 if spec is None and not heavy:
                     continue   # LOD0 is the editor model itself
@@ -726,6 +758,8 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
                         cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
                     subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
                     worth = json.loads(made.with_suffix('.json').read_text())['share'] <= EDITOR_KEEP_SHARE
+                    if heavy and not worth:
+                        worth = heavy_level(uploaded, made, level, triangles, optimizer, expect_mm, textured=False) is not None
                 if not worth:
                     kept[level] = None   # hardly lighter than the editor model: not worth a download
                     continue
@@ -941,6 +975,13 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
                 cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
             subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
             info = json.loads(level_path(level).with_suffix('.json').read_text())
+            if info['share'] > EDITOR_KEEP_SHARE and info.get('before', 0) >= HEAVY_TRIANGLES:
+                share = heavy_level(base, level_path(level), level, info['before'], optimizer, expect_mm, textured=True)
+                if share is not None:
+                    # A UV2 of its own: LOD0's is one island per triangle here, no level can keep it and get lighter.
+                    (folder := work / f'{level}-uv2').mkdir()   # not `work`: LOD0 may be its uv2-out.glb
+                    ensure_uv2(level_path(level), folder, optimizer).replace(level_path(level))
+                    info = {**info, 'share': round(share, 4), 'limit': None, 'dropped': {}}
             # Stored without textures: they are LOD0's, under the same material names (2026-12-11: a 30 MB sofa
             # stored its textures three times). Geometry and the lightmap UV2 stay full precision.
             textured = level_path(level).with_name(f'{level.lower()}.textured.glb')
