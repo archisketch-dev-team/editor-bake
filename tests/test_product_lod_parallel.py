@@ -470,8 +470,9 @@ def _heavy_tools(share, calls, fail=None, forced=None):
     return run
 
 
-def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None, forced=None):
+def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None, forced=None, reducible=False):
     calls = []
+    monkeypatch.setattr(p, 'shape_reducible', lambda *a: reducible)
     monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls, fail, forced))
     monkeypatch.setattr(p, 'stage_source', lambda *a: tmp_path / 'source.glb')
     out = p.prepare_product(s3, 'archisketch-resources', 'P1', {'url': HEAVY_URL, 'editorAsset': HEAVY_EDITOR},
@@ -518,7 +519,7 @@ def test_a_heavy_model_with_a_broken_uv_is_forced_under_the_limit(monkeypatch, t
     """prod 2026-12-28, a chair: one UV island per triangle, 2% removed. Reduced by shape, it is stored for the renderer
     and the editor although it keeps more than EDITOR_KEEP_SHARE."""
     s3 = _HeavyS3(249978)
-    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.98, forced=192870)
+    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.98, forced=192870, reducible=True)
     copy = p.render_copy_key(HEAVY_URL, '"e"')
     assert copy in s3.puts and 'LOD0' in out['geometry'] and index['heavyStep'] == p.HEAVY_FORCE
     shaped = [c for c in calls if c[1].endswith('glb_force_lod0.mjs')]
@@ -782,11 +783,30 @@ def test_a_heavy_level_replaces_the_file_only_when_the_model_is_the_tools_kind(m
     assert '--target=87500' in calls[0] and '--by-material' in calls[0]
 
 
-def test_reducing_by_shape_changes_no_stored_name(monkeypatch, tmp_path):
+def test_only_a_model_reduced_by_shape_gets_new_level_names(monkeypatch, tmp_path):
     """Thousands of heavy models keep their result: they must not be made again (production names)."""
-    def names(levels):
+    def names(levels, reducible):
         monkeypatch.setattr(p, 'HEAVY_LEVELS', levels)
-        out, _, index = _prepare_heavy(monkeypatch, tmp_path, _HeavyS3(249978))
-        return out['models'], out['geometry'], index['heavyStep']
-    assert names(p.HEAVY_LEVELS) == names({'LOD1': (0.3, '2'), 'LOD2': (0.1, '6')})
-    assert p.HEAVY_FORCE == 'f1'
+        out, _, index = _prepare_heavy(monkeypatch, tmp_path, _HeavyS3(249978), reducible=reducible)
+        assert index['heavyStep'] == 'f1'
+        return out['models'], out['geometry']
+    mine, other = p.HEAVY_LEVELS, {'LOD1': (0.3, '2'), 'LOD2': (0.1, '6')}
+    assert names(mine, False) == names(other, False)
+    (models, geometry), (models2, geometry2) = names(mine, True), names(other, True)
+    assert models['LOD0'] == models2['LOD0'] and geometry != geometry2
+    assert models['LOD1'] != models2['LOD1'] and models['LOD2'] != models2['LOD2']
+
+
+@pytest.mark.parametrize('change, expected', [({}, True), ({'vertices': 1}, False), ({'looks': 9}, False),
+                                              ({'normal': True}, False), ({'prims': 1}, False)])
+def test_the_names_change_only_for_copies_of_a_few_materials(monkeypatch, change, expected):
+    prims, corners = change.get('prims', 36), 3 * p.HEAVY_TRIANGLES
+    count = corners if 'vertices' not in change else corners // 3
+    accessors = [{'count': count // prims}, {'count': corners // prims}]
+    materials = [{'pbrMetallicRoughness': {'roughnessFactor': i % change.get('looks', 2)},
+                  **({'normalTexture': {}} if change.get('normal') else {})} for i in range(prims)]
+    doc = {'accessors': accessors, 'materials': materials,
+           'meshes': [{'primitives': [{'attributes': {'POSITION': 0}, 'indices': 1}] * prims}]}
+    monkeypatch.setattr(p, 'source_json', lambda *a: doc)
+    monkeypatch.setattr(p, 'triangle_count', lambda d: p.HEAVY_TRIANGLES)
+    assert p.shape_reducible(None, 'b', 'k', {}) is expected

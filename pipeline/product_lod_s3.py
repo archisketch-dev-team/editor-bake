@@ -82,8 +82,27 @@ HEAVY_DROP_MM = 15           # forced only: a loose part under this size (screw,
 # LOD1 / LOD2 of a heavy model that lod_v2.js leaves over EDITOR_KEEP_SHARE (2026-12-28, a chair of 249,978
 # triangles: 98% / 97% left, 28 copies of one material mixed triangle by triangle, so every primitive is crumbs):
 # share of the source's triangles and error caps (mm) for glb_force_lod0.mjs, which reduces the surface as one.
-# Not part of any stored name: only levels built from now on use it, so no stored model is made again.
+# Only a model shape_reducible() picks gets them, and only its names say so: every other stored name stays.
 HEAVY_LEVELS = {'LOD1': (0.35, '2,3,4,6'), 'LOD2': (0.24, '2.5,3,4,6,10')}   # 19.6% showed the black frame through the seat cords
+
+
+def shape_reducible(s3, bucket, key, revision):
+    """True when heavy_level may reduce this model, from its glTF JSON alone, so its LOD1 / LOD2 / editor names can
+    differ from those already stored: heavy, one vertex per corner (every triangle its own island), many copies of at
+    most 8 materials, no normal map. Unreadable = False: the names stay."""
+    try:
+        doc = source_json(s3, bucket, key, revision)
+        prims = [p for m in doc['meshes'] for p in m['primitives']]
+        counts = [doc['accessors'][p['attributes']['POSITION']]['count'] for p in prims]
+        triangles = triangle_count(doc)
+        materials = doc.get('materials', [])
+        looks = {json.dumps([m.get('pbrMetallicRoughness', {}).get(k) for k in
+                             ('baseColorFactor', 'metallicFactor', 'roughnessFactor')] + [m.get('alphaMode')])
+                 for m in materials}
+        return (triangles >= HEAVY_TRIANGLES and sum(counts) >= 2.9 * triangles and len(looks) <= 8
+                and len(looks) * 4 <= len(prims) and not any('normalTexture' in m for m in materials))
+    except Exception:   # noqa: BLE001 - only picks the models that are reduced by shape
+        return False
 
 
 def uv2_report(glb, optimizer):
@@ -339,7 +358,9 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
     # A three.js JSON source also depends on its converter (only then: no GLB / glTF LOD is made again for it).
     legacy = [legacy_tool_version()] if PurePosixPath(key).suffix.lower() == '.json' else []
     version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
-                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP] + legacy).encode()).hexdigest()
+                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP] + legacy
+                                       + ([HEAVY_LEVELS] if (by_shape := shape_reducible(s3, source, key, revision)) else [])
+                                       ).encode()).hexdigest()
     # LOD0 has its own version (source + LOD0 tools), so a LOD1/LOD2 change reuses it: _make_levels then builds only
     # the other levels from the stored LOD0, which also keeps the lightmap UV2 they share.
     lod0 = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
@@ -374,7 +395,7 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
     if missing:
         try:
             reports = _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch,
-                                   version, expect_mm)
+                                   version, expect_mm, by_shape)
         except (subprocess.CalledProcessError, ValueError) as exc:
             if not out_of_memory(exc):
                 _store_failure(s3, target, failed_key, describe(exc))
@@ -716,7 +737,9 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
         heavy = triangles >= HEAVY_TRIANGLES   # only these get a new version: other models keep their stored levels
         version = hashlib.sha256(json.dumps([bucket, key, revision['ETag'], revision.get('VersionId'), tool_version,
                                              LEVELS, EDITOR_KEEP_SHARE, EDITOR_GEO_STEP]
-                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP, HEAVY_FORCE] if heavy else [])).encode()).hexdigest()
+                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP, HEAVY_FORCE] if heavy else [])
+                                            + ([HEAVY_LEVELS] if (by_shape := shape_reducible(s3, bucket, key, revision)) else [])
+                                            ).encode()).hexdigest()
         marker = f'modelings/{product}/LOD/editor/{version}.json'
         if head(s3, target, marker) is not None:
             response = s3.get_object(Bucket=target, Key=marker)
@@ -760,7 +783,7 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
                         cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
                     subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
                     worth = json.loads(made.with_suffix('.json').read_text())['share'] <= EDITOR_KEEP_SHARE
-                    if heavy and not worth:
+                    if by_shape and not worth:
                         worth = heavy_level(uploaded, made, level, triangles, optimizer, expect_mm, textured=False) is not None
                 if not worth:
                     kept[level] = None   # hardly lighter than the editor model: not worth a download
@@ -942,7 +965,8 @@ def precheck_source(s3, bucket, key, revision):
     return tool_rejects(doc, uv2_by_blender)
 
 
-def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch, version, expect_mm):
+def _make_levels(s3, target, keys, cached, missing, source, key, revision, optimizer, scratch, version, expect_mm,
+                 by_shape=False):
     """Build and store the missing levels (LOD0 from the source, the others from LOD0 with lod_v2.js). Returns
     {level: share / limit / units} of the levels made here."""
     reports = {}
@@ -977,7 +1001,7 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
                 cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
             subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
             info = json.loads(level_path(level).with_suffix('.json').read_text())
-            if info['share'] > EDITOR_KEEP_SHARE and info.get('before', 0) >= HEAVY_TRIANGLES:
+            if by_shape and info['share'] > EDITOR_KEEP_SHARE:
                 share = heavy_level(base, level_path(level), level, info['before'], optimizer, expect_mm, textured=True)
                 if share is not None:
                     # A UV2 of its own: LOD0's is one island per triangle here, no level can keep it and get lighter.
