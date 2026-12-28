@@ -901,11 +901,18 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
         expected = uv2_report(lod0, optimizer)['primitives']
         def level_path(level):
             return lod0 if LEVELS[level] is None else work / f'{level.lower()}.glb'
+        # 같은 면이 겹쳐 쌓인 모델은 겹마다 다르게 줄어 조각 그늘이 생긴다: LOD1 / LOD2 는 한 겹만 남긴 사본에서 만든다
+        # (glb_unstack.mjs). LOD0 는 올린 그대로 둔다. 겹친 면이 없으면 LOD0 를 그대로 쓴다.
+        single = work / 'lod0.single.glb'
+        if any(LEVELS[level] is not None for level in missing):
+            subprocess.run(['node', str(HERE / 'glb_unstack.mjs'), str(lod0), str(single)],
+                           env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
+        base = single if single.is_file() else lod0
         for level in missing:
             spec = LEVELS[level]
             if spec is None:
                 continue
-            cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(lod0), str(level_path(level)),
+            cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(base), str(level_path(level)),
                    f"--mode={spec['mode']}", f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
                    f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
             if spec.get('drop_mm'):
