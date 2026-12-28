@@ -512,14 +512,16 @@ def render_copy_key(url, etag):
 def heavy_input(source, prepared, optimizer, textured):
     """The model lod_v2.js reduces: every primitive indexed (it needs indices), and without the second UV when no
     texture reads it, because the borders of its islands may not be simplified (a UV2 of one island per face keeps
-    every triangle). textured=False: the editor model came without its textures; like its LOD1 / LOD2 it drops the
+    every triangle). Images with the same bytes become one. textured=False: the editor model came without its textures; like its LOD1 / LOD2 it drops the
     UV2, and the editor keeps its own model when a material reads one."""
     subprocess.run(['node', '--input-type=module', '-e', '''
 import {createIO} from './src/io.js';
-import {weld} from '@gltf-transform/functions';
+import {weld, dedup} from '@gltf-transform/functions';
 const io = await createIO();
 const doc = await io.read(process.argv[1]);
 const root = doc.getRoot();
+// Byte-identical images are stored once. Materials stay: a material is changed by its name and place.
+await doc.transform(dedup({propertyTypes: ['Texture']}));
 if (root.listMeshes().some((m) => m.listPrimitives().some((p) => !p.getIndices()))) await doc.transform(weld());
 const json = (await io.writeJSON(doc)).json;
 const readsUv2 = (v) => v && typeof v === 'object' && (v.texCoord > 0 || Object.values(v).some(readsUv2));

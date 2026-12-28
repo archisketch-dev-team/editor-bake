@@ -618,3 +618,32 @@ def test_a_forced_model_carries_no_unused_data(tmp_path):
     used = {a for m in made['meshes'] for q in m['primitives'] for a in (*q['attributes'].values(), q['indices'])}
     assert used == set(range(len(made['accessors'])))
     assert len(data) < source.stat().st_size / 2
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_a_heavy_input_stores_identical_images_once_and_keeps_the_materials(tmp_path):
+    png = bytes.fromhex('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc0'
+                        '000003010100c9fe92ef0000000049454e44ae426082')
+    png += b'\0' * (-len(png) % 4)
+    blob = struct.pack('<9f3I', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2) + png + png
+    lengths = [36, 12, len(png), len(png)]
+    doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+           'images': [{'bufferView': 2, 'mimeType': 'image/png'}, {'bufferView': 3, 'mimeType': 'image/png'}],
+           'textures': [{'source': 0}, {'source': 1}],
+           'materials': [{'name': n, 'pbrMetallicRoughness': {'baseColorTexture': {'index': i}}}
+                         for i, n in enumerate(('seat', 'back'))],
+           'meshes': [{'primitives': [{'attributes': {'POSITION': 0}, 'indices': 1, 'material': i} for i in (0, 1)]}],
+           'buffers': [{'byteLength': len(blob)}],
+           'bufferViews': [{'buffer': 0, 'byteOffset': sum(lengths[:i]), 'byteLength': n} for i, n in enumerate(lengths)],
+           'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0],
+                          'max': [1, 1, 0]}, {'bufferView': 1, 'componentType': 5125, 'count': 3, 'type': 'SCALAR'}]}
+    text = json.dumps(doc).encode()
+    text += b' ' * (-len(text) % 4)
+    source, out = tmp_path / 'in.glb', tmp_path / 'out.glb'
+    source.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                       + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+    p.heavy_input(source, out, Path(os.environ['EB_LOD_TOOL']), True)
+    data = out.read_bytes()
+    made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+    assert len(made['images']) == 1
+    assert [m['name'] for m in made['materials']] == ['seat', 'back']
