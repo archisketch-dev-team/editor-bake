@@ -34,7 +34,8 @@ const [input, output, ...rest] = process.argv.slice(2);
 const opt = (k, d) => rest.find((a) => a.startsWith(`--${k}=`))?.split('=')[1] ?? d;
 const TARGET = Number(opt('target', 100000)), MAX = Number(opt('max', 200000));
 const ERRORS = opt('errors-mm', '0.5,1,2,3').split(',').map(Number);
-const WELD_MM = 0.05, DROP_MM = Number(opt('drop-mm', 15));
+const COPIES_ONLY = rest.includes('--copies-only');
+const WELD_MM = 0.05, DROP_MM = Number(opt('drop-mm', 15)), MIN_KEPT = 4;
 const CREASE = Math.cos(Number(opt('crease', 40)) * Math.PI / 180);
 const expectMm = opt('expect-mm')?.split(',').map(Number).filter((x) => x > 0);
 const refuse = (why, code = 3) => { console.error(why); process.exit(code); };
@@ -196,6 +197,13 @@ for (const mesh of meshes) {
   if (tris < 5000) continue;                       // a small mesh next to the heavy one stays
   if (loose > 0.5) refuse(`loose triangles that do not touch (${row.openEdges})`, 4);
   if (cut < 0.5) refuse(`UV is not broken (${row.brokenEdges})`);
+  // --copies-only (LOD1 / LOD2): only a surface made of copies of a few materials. A model of many different ones (a
+  // building, 116 looks) tears into big wrong-coloured triangles when the borders between them move (2026-12-28).
+  if (COPIES_ONLY) {
+    const values = new Set(m.prims.map((p) => { const x = p.getMaterial(); return x ? JSON.stringify([x.getBaseColorFactor(), x.getMetallicFactor(), x.getRoughnessFactor(), x.getAlphaMode()]) : ''; }));
+    row.looks = values.size;
+    if (cut < 0.9 || values.size * 4 > m.prims.length) refuse(`not copies of a few materials (${values.size} of ${m.prims.length}, ${row.brokenEdges})`);
+  }
   const torn = open(gather(mesh, 1e-6 * mm1)) > 0.5 ? 4 : 3;   // what lod_v2.js would see
   if (hi - lo <= 1.05) refuse('the UV is an atlas', torn);
   if (m.prims.some((p) => p.getMaterial()?.getNormalTexture() || p.listSemantics().some((s) => !['POSITION', 'NORMAL', 'TEXCOORD_0', 'TANGENT'].includes(s)))) refuse('normal map or extra attributes', torn);
@@ -205,6 +213,9 @@ for (const mesh of meshes) {
   const made = dress(m, r.tri), buffer = doc.getRoot().listBuffers()[0];
   m.prims.forEach((p, pi) => {
     let o = made[pi];
+    // LOD1 / LOD2: a material left with a few triangles at most (a tiny part) stays as uploaded, Blender's UV2 step
+    // welds and drops such leftovers and the level would lose a primitive.
+    if (COPIES_ONLY && o.I.length < 3 * MIN_KEPT) return;
     if (!o.I.length) return p.setIndices(doc.createAccessor().setType('SCALAR').setBuffer(buffer).setArray(p.getIndices().getArray().slice(0, 3)));   // keep the material's place
     const set = (sem, type, a) => p.setAttribute(sem, doc.createAccessor().setType(type).setBuffer(buffer).setArray(Float32Array.from(a)));
     set('POSITION', 'VEC3', o.P); set('NORMAL', 'VEC3', o.N); set('TEXCOORD_0', 'VEC2', o.U); p.setAttribute('TANGENT', null);
