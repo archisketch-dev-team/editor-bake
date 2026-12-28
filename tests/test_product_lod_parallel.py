@@ -423,15 +423,13 @@ HEAVY_EDITOR = 'https://resources.archisketch.com/modelings/M1/EDITOR/17/M1.gltf
 class _HeavyS3(_EditorS3):
     """Render levels stored; the render and editor glTF have `triangles` triangles in two meshes."""
 
-    def __init__(self, triangles, copy_version=None):
+    def __init__(self, triangles, copied=False):
         super().__init__()
-        self.triangles, self.copy_version, self.meta = triangles, copy_version, {}
+        self.triangles, self.copied = triangles, copied
 
     def head_object(self, Bucket, Key):
-        if '/LOD/RENDER0/' in Key:
-            if self.copy_version is None:
-                raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
-            return {'ETag': '"c"', 'Metadata': {'source-version': self.copy_version}}
+        if '/LOD/RENDER0/' in Key and not self.copied:
+            raise p.ClientError({'Error': {'Code': '404'}, 'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
         return super().head_object(Bucket, Key)
 
     def get_object(self, Bucket, Key, **kw):
@@ -446,14 +444,12 @@ class _HeavyS3(_EditorS3):
                                           {'attributes': {'POSITION': 1}, 'mode': 1}]}]}         # lines do not count
         return {'Body': io.BytesIO(json.dumps(doc).encode())}
 
-    def put_object(self, Bucket, Key, Body, **kwargs):
-        super().put_object(Bucket, Key, Body, **kwargs)
-        self.meta[Key] = kwargs.get('Metadata')
 
-
-def _heavy_tools(share, calls):
+def _heavy_tools(share, calls, fail=None):
     def run(cmd, **kwargs):
         calls.append(cmd)
+        if fail and cmd[1].endswith('lod_v2.js') and Path(cmd[3]).stem == fail[0]:
+            raise subprocess.CalledProcessError(fail[1], cmd, stderr=b'no')
         if cmd[1].endswith('lod_v2.js'):
             Path(cmd[3]).write_bytes(b'glb')
             Path(cmd[3]).with_suffix('.json').write_text(
@@ -463,9 +459,9 @@ def _heavy_tools(share, calls):
     return run
 
 
-def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4):
+def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None):
     calls = []
-    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls))
+    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls, fail))
     monkeypatch.setattr(p, 'stage_source', lambda *a: tmp_path / 'source.glb')
     out = p.prepare_product(s3, 'archisketch-resources', 'P1', {'url': HEAVY_URL, 'editorAsset': HEAVY_EDITOR},
                             tmp_path, 'tool', tmp_path)
@@ -475,7 +471,7 @@ def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4):
 def test_a_heavy_model_gets_a_reduced_lod0_for_the_renderer_and_the_editor(monkeypatch, tmp_path):
     s3 = _HeavyS3(p.HEAVY_TRIANGLES)
     out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3)
-    copy = p.render_copy_key(HEAVY_URL)
+    copy = p.render_copy_key(HEAVY_URL, '"e"')
     assert copy.startswith('modelings/M1/LOD/RENDER0/') and copy.endswith('/M1.glb') and copy in s3.puts
     lod0 = [c for c in calls if c[1].endswith('lod_v2.js') and Path(c[3]).stem in ('heavy0', 'lod0')]
     assert len(lod0) == 2
@@ -484,8 +480,8 @@ def test_a_heavy_model_gets_a_reduced_lod0_for_the_renderer_and_the_editor(monke
     assert any('--codec=none' in c for c in lod0)      # Blender reads the render copy
     assert set(out['geometry']) == {'LOD0', 'LOD1', 'LOD2'} and set(index['geometry']) == set(out['geometry'])
     assert index['triangles'] == p.HEAVY_TRIANGLES
-    # made once per source and tool version
-    again = _HeavyS3(p.HEAVY_TRIANGLES, copy_version=s3.meta[copy]['source-version'])
+    # made once per source
+    again = _HeavyS3(p.HEAVY_TRIANGLES, copied=True)
     _, calls, _ = _prepare_heavy(monkeypatch, tmp_path, again)
     assert copy not in again.puts and not any(Path(c[3]).stem == 'heavy0' for c in calls)
 
@@ -504,19 +500,38 @@ def test_a_heavy_model_that_cannot_lose_triangles_keeps_the_uploaded_one(monkeyp
     assert not any('/RENDER0/' in k for k in s3.puts) and out['geometry'] == {} and index['triangles'] == 249978
 
 
-def test_a_failed_reduction_leaves_the_levels_and_is_tried_again(monkeypatch, tmp_path):
+def test_a_failed_editor_lod0_keeps_lod1_and_lod2(monkeypatch, tmp_path):
+    for code, stored in ((1, True), (-signal.SIGKILL, False)):     # killed for memory: no marker, tried again later
+        s3 = _HeavyS3(249978)
+        out, _, index = _prepare_heavy(monkeypatch, tmp_path, s3, fail=('lod0', code))
+        assert set(out['geometry']) == set(index['geometry']) == {'LOD1', 'LOD2'}
+        assert any('/LOD/editor/' in k for k in s3.puts) is stored
+
+
+def test_a_failed_render_copy_is_final_unless_memory_or_s3_failed(monkeypatch, tmp_path):
     s3 = _HeavyS3(249978)
-    monkeypatch.setattr(p, 'heavy_command', lambda *a: (_ for _ in ()).throw(OSError('disk')))
-    out, _, index = _prepare_heavy(monkeypatch, tmp_path, s3)
-    assert set(out['models']) == set(p.LEVELS) and 'triangles' not in index
+    out, _, index = _prepare_heavy(monkeypatch, tmp_path, s3, fail=('heavy0', 1))
+    assert set(out['models']) == set(p.LEVELS) and index['triangles'] == 249978      # the tool cannot: not queued again
+    assert not any('/RENDER0/' in k for k in s3.puts)
+    try:
+        _prepare_heavy(monkeypatch, tmp_path, _HeavyS3(249978), fail=('heavy0', -signal.SIGKILL))
+        raise AssertionError('expected the memory kill')
+    except subprocess.CalledProcessError as exc:
+        assert p.out_of_memory(exc)                                                 # prepare_all runs it alone
+    s3 = _HeavyS3(249978)
+    monkeypatch.setattr(p, 'put_once', lambda s3, target, name, path, version: (_ for _ in ()).throw(
+        p.ClientError({'Error': {'Code': 'SlowDown'}}, 'PutObject')) if '/RENDER0/' in name else None)
+    _, _, index = _prepare_heavy(monkeypatch, tmp_path, s3)
+    assert 'triangles' not in index
 
 
-def test_render_copy_key_follows_the_registered_url():
-    # the same value is checked in render-package-fast scripts/tests/test_blend_asset_source.py
-    assert p.render_copy_key(HEAVY_URL) == 'modelings/M1/LOD/RENDER0/249b63a10b7ec81266b4/M1.glb'
-    assert (p.render_copy_key('https://resources.archisketch.com/product/P1/v1/Render/P1.gltf')
-            == 'modelings/P1/LOD/PRODUCT0/af1d9b0231364d501b22/P1.glb')
+def test_render_copy_key_follows_the_registered_url_and_file():
+    # the same values are checked in render-package-fast scripts/tests/test_blend_asset_source.py
+    assert p.render_copy_key(HEAVY_URL, '"e"') == 'modelings/M1/LOD/RENDER0/249b63a10b7ec81266b4/4f14ac8caa8e82ecf9c0/M1.glb'
+    assert (p.render_copy_key('https://resources.archisketch.com/product/P1/v1/Render/P1.gltf', '"e"')
+            == 'modelings/P1/LOD/PRODUCT0/af1d9b0231364d501b22/4f14ac8caa8e82ecf9c0/P1.glb')
+    assert p.render_copy_key(HEAVY_URL, '"e2"') != p.render_copy_key(HEAVY_URL, '"e"')
     for url in ('https://resources.archisketch.com/product/P1/v1/3d/P1.gltf',
                 'https://resources.archisketch.com/modelings/M1/EDITOR/17/M1.gltf',
                 'https://resources.archisketch.com/modelings/M1/RENDER/17/M1.json'):
-        assert p.render_copy_key(url) is None
+        assert p.render_copy_key(url, '"e"') is None
