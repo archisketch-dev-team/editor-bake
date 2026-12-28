@@ -687,3 +687,27 @@ def test_a_heavy_input_keeps_one_of_the_stacked_triangles(tmp_path):
     data = out.read_bytes()
     made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
     assert made['accessors'][made['meshes'][0]['primitives'][0]['indices']]['count'] == 3
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_a_heavy_input_leaves_no_gap_in_the_uv_sets(tmp_path):
+    """An uploaded model has three UV sets. Removing only the second leaves glTF that lod_v2.js refuses."""
+    blob = struct.pack('<9f6f3I', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 1, 2)
+    doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+           'meshes': [{'primitives': [{'attributes': {'POSITION': 0, 'TEXCOORD_0': 1, 'TEXCOORD_1': 1, 'TEXCOORD_2': 1},
+                                       'indices': 2}]}],
+           'buffers': [{'byteLength': len(blob)}],
+           'bufferViews': [{'buffer': 0, 'byteOffset': 0, 'byteLength': 36}, {'buffer': 0, 'byteOffset': 36, 'byteLength': 24},
+                           {'buffer': 0, 'byteOffset': 60, 'byteLength': 12}],
+           'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0],
+                          'max': [1, 1, 0]}, {'bufferView': 1, 'componentType': 5126, 'count': 3, 'type': 'VEC2'},
+                         {'bufferView': 2, 'componentType': 5125, 'count': 3, 'type': 'SCALAR'}]}
+    text = json.dumps(doc).encode()
+    text += b' ' * (-len(text) % 4)
+    source, out = tmp_path / 'in.glb', tmp_path / 'out.glb'
+    source.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                       + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+    p.heavy_input(source, out, Path(os.environ['EB_LOD_TOOL']), True)
+    data = out.read_bytes()
+    made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+    assert sorted(made['meshes'][0]['primitives'][0]['attributes']) == ['POSITION', 'TEXCOORD_0']

@@ -526,7 +526,11 @@ if (root.listMeshes().some((m) => m.listPrimitives().some((p) => !p.getIndices()
 const json = (await io.writeJSON(doc)).json;
 const readsUv2 = (v) => v && typeof v === 'object' && (v.texCoord > 0 || Object.values(v).some(readsUv2));
 if (process.argv[3] !== 'textured' || !readsUv2(json.materials ?? [])) {
-  for (const m of root.listMeshes()) for (const p of m.listPrimitives()) p.setAttribute('TEXCOORD_1', null);
+  // Every UV after the first: a gap (TEXCOORD_2 without TEXCOORD_1) is invalid glTF and lod_v2.js refuses the file, so
+  // the heavy model got no reduced LOD0 (dev 2026-12-28, an uploaded chair with three UV sets).
+  for (const m of root.listMeshes()) for (const p of m.listPrimitives()) {
+    for (const s of p.listSemantics()) if (/^TEXCOORD_[1-9]/.test(s)) p.setAttribute(s, null);
+  }
 }
 await io.write(process.argv[2], doc);
 ''', str(source), str(prepared), 'textured' if textured else 'plain'], cwd=optimizer, check=True, capture_output=True)
