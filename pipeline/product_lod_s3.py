@@ -606,7 +606,8 @@ def heavy_level(source, made, level, triangles, optimizer, expect_mm, textured):
     prepared, shaped = (made.with_name(f'{made.stem}.{n}.glb') for n in ('in', 'shape'))
     heavy_input(source, prepared, optimizer, textured)   # also drops a UV2 no texture reads
     cmd = ['node', str(HERE / 'glb_force_lod0.mjs'), str(prepared), str(shaped), f'--target={int(triangles * share)}',
-           f'--max={int(triangles * share * 1.02)}', f'--errors-mm={errors}', f"--drop-mm={LEVELS[level]['drop_mm']}"]
+           f'--max={int(triangles * share * 1.02)}', f'--errors-mm={errors}', f"--drop-mm={LEVELS[level]['drop_mm']}",
+           '--copies-only']
     if expect_mm:
         cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
     if not textured:

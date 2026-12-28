@@ -621,6 +621,10 @@ def test_a_forced_model_carries_no_unused_data(tmp_path):
     used = {a for m in made['meshes'] for q in m['primitives'] for a in (*q['attributes'].values(), q['indices'])}
     assert used == set(range(len(made['accessors'])))
     assert len(data) < source.stat().st_size / 2
+    # LOD1 / LOD2 take only copies of a few materials: a model of different ones keeps what lod_v2.js made
+    refused = subprocess.run(['node', str(Path(p.__file__).parent / 'glb_force_lod0.mjs'), str(source), str(out),
+                              '--target=1000', '--max=5000', '--copies-only'], capture_output=True, text=True, timeout=60)
+    assert refused.returncode == 3 and 'not copies of a few materials' in refused.stderr
 
 
 @pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
