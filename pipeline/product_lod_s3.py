@@ -74,7 +74,7 @@ HEAVY_STEP = 'h1'
 # How a model over the limit is forced under it. Only adds copies where there was none, so the copies' names keep
 # HEAVY_STEP; it is part of the editor levels' version and of the index ('heavyStep'), and render-package-fast
 # modeling/util/product_lod_after_upload.py HEAVY_FORCE queues heavy models whose index has another value once more.
-HEAVY_FORCE = 'f1'
+HEAVY_FORCE = 'f2'
 HEAVY_FORCE_MM = (2, 3)      # larger error caps of lod_v2.js, one after the other, while the model stays over the limit
 HEAVY_DROP_MM = 15           # forced only: a loose part under this size (screw, washer) may go
 
@@ -82,7 +82,7 @@ HEAVY_DROP_MM = 15           # forced only: a loose part under this size (screw,
 # LOD1 / LOD2 of a heavy model that lod_v2.js leaves over EDITOR_KEEP_SHARE (2026-12-28, a chair of 249,978
 # triangles: 98% / 97% left, 28 copies of one material mixed triangle by triangle, so every primitive is crumbs):
 # share of the source's triangles and error caps (mm) for glb_force_lod0.mjs, which reduces the surface as one.
-HEAVY_LEVELS = {'LOD1': (0.35, '2,3,4,6'), 'LOD2': (0.196, '6,10,15')}
+HEAVY_LEVELS = {'LOD1': (0.35, '2,3,4,6'), 'LOD2': (0.24, '2.5,3,4,6,10')}   # 19.6% showed the black frame through the seat cords
 
 
 def uv2_report(glb, optimizer):
@@ -338,7 +338,12 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
     # A three.js JSON source also depends on its converter (only then: no GLB / glTF LOD is made again for it).
     legacy = [legacy_tool_version()] if PurePosixPath(key).suffix.lower() == '.json' else []
     version = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),
-                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP] + legacy).encode()).hexdigest()
+                                        tool_version, LEVELS, MODES, CODEC, UV2_STEP] + legacy
+                                       # a heavy model's LOD1 / LOD2 may be reduced by shape (heavy_level): its own
+                                       # name, so the stored ones are made again. Other models keep theirs.
+                                       + ([HEAVY_FORCE, HEAVY_LEVELS]
+                                          if (source_triangles(s3, source, key, revision) or 0) >= HEAVY_TRIANGLES else [])
+                                       ).encode()).hexdigest()
     # LOD0 has its own version (source + LOD0 tools), so a LOD1/LOD2 change reuses it: _make_levels then builds only
     # the other levels from the stored LOD0, which also keeps the lightmap UV2 they share.
     lod0 = hashlib.sha256(json.dumps([source, key, revision['ETag'], revision.get('VersionId'),

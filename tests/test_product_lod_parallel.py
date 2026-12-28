@@ -525,7 +525,7 @@ def test_a_heavy_model_with_a_broken_uv_is_forced_under_the_limit(monkeypatch, t
     forced = [c for c in shaped if '--max=199999' in c]
     assert len(forced) == 2
     # lod_v2.js left 98% at LOD1 / LOD2 as well: reduced by shape to their own targets
-    assert sorted(c[5] for c in shaped if c not in forced and '--by-material' in c) == ['--max=49975', '--max=89242']
+    assert sorted(c[5] for c in shaped if c not in forced and '--by-material' in c) == ['--max=61194', '--max=89242']
     assert ['--errors-mm=2,3' in c for c in forced] == ['--by-material' in c for c in forced]
     assert ['--by-material' in c for c in forced].count(True) == 1           # the editor model came without textures
     levels = [c for c in calls if c[1].endswith('lod_v2.js')]                # LOD1 / LOD2 are made from the joined LOD0
@@ -776,3 +776,14 @@ def test_a_heavy_level_replaces_the_file_only_when_the_model_is_the_tools_kind(m
     assert p.heavy_level(tmp_path / 'a.glb', made, 'LOD1', 250000, tmp_path, None, textured=False) == expected
     assert made.read_bytes() == (b'lod_v2' if code else b'shaped')
     assert '--target=87500' in calls[0] and '--by-material' in calls[0]
+
+
+def test_only_a_heavy_model_gets_new_level_names_and_lod0_keeps_its_name(monkeypatch, tmp_path):
+    def names(triangles, levels):
+        monkeypatch.setattr(p, 'HEAVY_LEVELS', levels)
+        out, _, _ = _prepare_heavy(monkeypatch, tmp_path, _HeavyS3(triangles))
+        return out['models']
+    other = {'LOD1': (0.3, '2'), 'LOD2': (0.1, '6')}
+    heavy, changed = names(249978, p.HEAVY_LEVELS), names(249978, other)
+    assert heavy['LOD0'] == changed['LOD0'] and heavy['LOD1'] != changed['LOD1'] and heavy['LOD2'] != changed['LOD2']
+    assert names(1000, p.HEAVY_LEVELS) == names(1000, other)
