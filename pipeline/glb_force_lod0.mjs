@@ -34,7 +34,7 @@ const [input, output, ...rest] = process.argv.slice(2);
 const opt = (k, d) => rest.find((a) => a.startsWith(`--${k}=`))?.split('=')[1] ?? d;
 const TARGET = Number(opt('target', 100000)), MAX = Number(opt('max', 200000));
 const ERRORS = opt('errors-mm', '0.5,1,2,3').split(',').map(Number);
-const WELD_MM = 0.05, DROP_MM = Number(opt('drop-mm', 15)), MIN_KEPT = 4;
+const WELD_MM = 0.05, DROP_MM = Number(opt('drop-mm', 15));
 const CREASE = Math.cos(Number(opt('crease', 40)) * Math.PI / 180);
 const expectMm = opt('expect-mm')?.split(',').map(Number).filter((x) => x > 0);
 const refuse = (why, code = 3) => { console.error(why); process.exit(code); };
@@ -205,9 +205,7 @@ for (const mesh of meshes) {
   const made = dress(m, r.tri), buffer = doc.getRoot().listBuffers()[0];
   m.prims.forEach((p, pi) => {
     let o = made[pi];
-    // A material left with a few triangles at most (a tiny part) stays as uploaded: Blender's UV2 step welds and drops
-    // such leftovers, and the level would lose a primitive.
-    if (o.I.length < 3 * MIN_KEPT) return;
+    if (!o.I.length) return p.setIndices(doc.createAccessor().setType('SCALAR').setBuffer(buffer).setArray(p.getIndices().getArray().slice(0, 3)));   // keep the material's place
     const set = (sem, type, a) => p.setAttribute(sem, doc.createAccessor().setType(type).setBuffer(buffer).setArray(Float32Array.from(a)));
     set('POSITION', 'VEC3', o.P); set('NORMAL', 'VEC3', o.N); set('TEXCOORD_0', 'VEC2', o.U); p.setAttribute('TANGENT', null);
     p.setIndices(doc.createAccessor().setType('SCALAR').setBuffer(buffer).setArray(o.P.length / 3 > 65535 ? Uint32Array.from(o.I) : Uint16Array.from(o.I)));
