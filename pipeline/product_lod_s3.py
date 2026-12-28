@@ -60,6 +60,17 @@ GEO_STEP = 'geo1'
 # than EDITOR_KEEP_SHARE of the triangles is not stored (the lightweight editor models are often near their floor).
 EDITOR_GEO_STEP = 'ed2'
 EDITOR_KEEP_SHARE = 0.75
+# A model of HEAVY_TRIANGLES or more gets a REDUCED LOD0 (2026-12-28), one copy for the renderer and one for the
+# editor: down to HEAVY_TARGET triangles, never more than error_mm off the shape, no part dropped. The catalog LOD0
+# above stays the uploaded mesh (LOD1 / LOD2 and the lightmap UV2 are made from it, and a scene bake reduces its heavy
+# meshes itself). A copy that keeps more than EDITOR_KEEP_SHARE is not stored and the uploaded model is used: a photo
+# scan whose triangles are scattered over many materials cannot lose more without mixing their textures.
+HEAVY_TRIANGLES = 200_000
+HEAVY_TARGET = 100_000
+HEAVY_LOD0 = {'mode': 'bake', 'error_mm': 1, 'normal_tol': 0.3, 'normal_gain': 300}
+# Part of the render copy's name. A change of how it is made needs a new value here AND in render-package-fast
+# common/util/blend_asset_source.py HEAVY_STEP.
+HEAVY_STEP = 'h1'
 
 
 def uv2_report(glb, optimizer):
@@ -362,7 +373,11 @@ def prepare_product(s3, target, product, url, optimizer, tool_version, scratch, 
         geometry, geometry_source = kept_editor_geometry(s3, target, product, url)
         if geometry_source is None:
             geometry = geometry_copies(s3, target, product, keys, version, optimizer, scratch)
-    write_index(s3, target, product, url, revision, version, keys, geometry, geometry_source)
+    if build:
+        count = heavy_render_copy(s3, target, url, build_from, source, key, revision, optimizer, scratch, expect_mm)
+    else:
+        count = stored_index(s3, target, product, url).get('triangles')
+    write_index(s3, target, product, url, revision, version, keys, geometry, geometry_source, count)
     return {'version': version, 'reused': [level for level in LEVELS if level not in missing], 'levels': reports,
             'models': {level: f's3://{target}/{name}' for level, name in keys.items()}, 'geometry': geometry}
 
@@ -376,7 +391,7 @@ def source_index_name(url):
 INDEX_SCHEMA = 1
 
 
-def write_index(s3, target, product, url, revision, version, keys, geometry, geometry_source=None):
+def write_index(s3, target, product, url, revision, version, keys, geometry, geometry_source=None, count=None):
     """modelings/<product>/LOD/index.json: the current LOD set of this product (or modeling), for readers that cannot
     compute the version (editor, viewers): the source it was made from and the public URL of every level.
     A reader uses it only while 'source' equals the product's current renderAsset; LOD1 / LOD2 carry no textures and
@@ -395,6 +410,10 @@ def write_index(s3, target, product, url, revision, version, keys, geometry, geo
         # then binds by material name (the same names, the same order)
         body['geometrySource'] = geometry_source
         body['bindBy'] = ['materialName', 'materialIndex']
+    if isinstance(count, int):
+        # Triangles of the source. Its presence tells the queue writer (render-package-fast has_index) that the
+        # reduced LOD0 of a heavy model was looked at.
+        body['triangles'] = count
     # The CDN keeps JSON 3 days (max-age=259200), so a reader looks up the index of its renderAsset URL:
     # by-source/<first 20 hex of sha256(renderAsset URL)>.json. index.json is the latest, for people.
     data = json.dumps(body, indent=1).encode()
@@ -406,16 +425,23 @@ def write_index(s3, target, product, url, revision, version, keys, geometry, geo
         print(f'Product LOD index not written: {product}: {exc}', flush=True)
 
 
-def kept_editor_geometry(s3, target, product, url):
-    """(geometry, geometrySource) of the current index when it was made from an editor model, else ({}, None).
-    A scene bake (no editorAsset in its sources) then keeps the editor levels the LOD server made."""
-    host = CDN_HOSTS.get(target)
+def stored_index(s3, target, product, url):
+    """The current index of this product and renderAsset, {} when there is none or it cannot be read."""
     try:
-        response = s3.get_object(Bucket=target, Key=f'modelings/{product}/LOD/by-source/{source_index_name(url)}.json')
+        response = s3.get_object(Bucket=target, Key=f'modelings/{product}/LOD/by-source/{source_index_name(url)}')
         with closing(response['Body']) as body:
             index = json.loads(body.read())
-    except Exception:   # noqa: BLE001 - no index yet, or unreadable: the render levels' copies are used
-        return {}, None
+    except Exception:   # noqa: BLE001 - no index yet, or unreadable
+        return {}
+    return index if isinstance(index, dict) else {}
+
+
+def kept_editor_geometry(s3, target, product, url):
+    """(geometry, geometrySource) of the current index when it was made from an editor model, else ({}, None): the
+    render levels' copies are used. A scene bake (no editorAsset in its sources) then keeps the editor levels the LOD
+    server made."""
+    host = CDN_HOSTS.get(target)
+    index = stored_index(s3, target, product, url)
     source = index.get('geometrySource')
     if not (isinstance(source, str) and source and host):
         return {}, None
@@ -423,6 +449,119 @@ def kept_editor_geometry(s3, target, product, url):
     geometry = {level: f's3://{target}/{u[len(prefix):]}' for level, u in (index.get('geometry') or {}).items()
                 if isinstance(u, str) and u.startswith(prefix)}
     return geometry, source
+
+
+def triangle_count(doc):
+    """Triangles of a glTF JSON, every mesh once."""
+    total = 0
+    for mesh in doc.get('meshes', []):
+        for prim in mesh.get('primitives', []):
+            if prim.get('mode', 4) == 4:
+                accessor = prim['indices'] if prim.get('indices') is not None else prim['attributes']['POSITION']
+                total += doc['accessors'][accessor]['count'] // 3
+    return total
+
+
+def source_triangles(s3, bucket, key, revision):
+    """triangle_count of a stored GLB / glTF, None when it cannot be read (a three.js JSON too)."""
+    if PurePosixPath(key).suffix.lower() not in {'.glb', '.gltf'}:
+        return None
+    try:
+        return triangle_count(source_json(s3, bucket, key, revision))
+    except Exception:   # noqa: BLE001 - only decides whether the model is heavy: unknown keeps the uploaded one
+        return None
+
+
+def heavy_command(optimizer, source, made, triangles, expect_mm, codec):
+    """lod_v2.js for the reduced LOD0 of a heavy model."""
+    cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(source), str(made), f"--mode={HEAVY_LOD0['mode']}",
+           f'--ratio={HEAVY_TARGET / triangles:.4f}', f"--error-mm={HEAVY_LOD0['error_mm']}",
+           f"--normal-tol={HEAVY_LOD0['normal_tol']}", f"--normal-gain={HEAVY_LOD0['normal_gain']}", codec]
+    if expect_mm:
+        cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+    return cmd
+
+
+def render_copy_key(url, etag):
+    """S3 key of the reduced LOD0 the renderer loads instead of a registered renderAsset, or None. Computed from the
+    URL and the source's ETag: render-package-fast common/util/blend_asset_source.py heavy_lod0_url() has the same
+    rule. Never overwritten: the renderer names its own caches by the folder, so another source or HEAVY_STEP needs
+    another folder. PRODUCT0 / RENDER0: the renderer treats the texture transforms of /product/ and /modelings/
+    sources differently, by path."""
+    parts = urlsplit(url).path.split('/')
+    if (len(parts) not in (5, 6) or parts[1] not in ('modelings', 'product')
+            or parts[3 if parts[1] == 'modelings' else -2].lower() != 'render'
+            or PurePosixPath(parts[-1]).suffix.lower() not in {'.glb', '.gltf'}):
+        return None
+    kind = 'RENDER0' if parts[1] == 'modelings' else 'PRODUCT0'
+    folder = hashlib.sha256('/'.join(parts).encode()).hexdigest()[:20]
+    revision = hashlib.sha256(f'{etag.strip(chr(34))} {HEAVY_STEP}'.encode()).hexdigest()[:20]
+    return unquote(f'modelings/{parts[2]}/LOD/{kind}/{folder}/{revision}/{PurePosixPath(parts[-1]).stem}.glb')
+
+
+def heavy_input(source, prepared, optimizer, textured):
+    """The model lod_v2.js reduces: every primitive indexed (it needs indices), and without the second UV when no
+    texture reads it, because the borders of its islands may not be simplified (a UV2 of one island per face keeps
+    every triangle). textured=False: the editor model came without its textures; like its LOD1 / LOD2 it drops the
+    UV2, and the editor keeps its own model when a material reads one."""
+    subprocess.run(['node', '--input-type=module', '-e', '''
+import {createIO} from './src/io.js';
+import {weld} from '@gltf-transform/functions';
+const io = await createIO();
+const doc = await io.read(process.argv[1]);
+const root = doc.getRoot();
+if (root.listMeshes().some((m) => m.listPrimitives().some((p) => !p.getIndices()))) await doc.transform(weld());
+const json = (await io.writeJSON(doc)).json;
+const readsUv2 = (v) => v && typeof v === 'object' && (v.texCoord > 0 || Object.values(v).some(readsUv2));
+if (process.argv[3] !== 'textured' || !readsUv2(json.materials ?? [])) {
+  for (const m of root.listMeshes()) for (const p of m.listPrimitives()) p.setAttribute('TEXCOORD_1', null);
+}
+await io.write(process.argv[2], doc);
+''', str(source), str(prepared), 'textured' if textured else 'plain'], cwd=optimizer, check=True, capture_output=True)
+
+
+def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured):
+    """Write the reduced LOD0 of a heavy model to `made`; returns the report of lod_v2.js."""
+    prepared = made.with_name(f'{made.stem}.in.glb')
+    heavy_input(source, prepared, optimizer, textured)
+    cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(prepared), str(made), f"--mode={HEAVY_LOD0['mode']}",
+           f'--ratio={HEAVY_TARGET / triangles:.4f}', f"--error-mm={HEAVY_LOD0['error_mm']}",
+           f"--normal-tol={HEAVY_LOD0['normal_tol']}", f"--normal-gain={HEAVY_LOD0['normal_gain']}", codec]
+    if expect_mm:
+        cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+    subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
+    return json.loads(made.with_suffix('.json').read_text())
+
+
+def heavy_render_copy(s3, target, url, build_from, source, key, revision, optimizer, scratch, expect_mm):
+    """Store the reduced LOD0 of a heavy render model (textures embedded, names and material order kept, no meshopt:
+    Blender reads it). Returns the source's triangle count, None when it should be tried again the next time the
+    product is queued (S3 error). A model the tool cannot reduce counts as looked at; a tool killed for memory is
+    raised, prepare_all then runs the product alone. Without a copy the renderer loads the uploaded model."""
+    triangles = source_triangles(s3, source, key, revision)
+    if triangles is None:
+        return 0 if PurePosixPath(key).suffix.lower() == '.json' else None   # a three.js JSON is never heavy
+    name = render_copy_key(url, revision['ETag'])
+    if triangles < HEAVY_TRIANGLES or name is None or build_from != url:
+        return triangles
+    try:
+        if head(s3, target, name) is not None:
+            return triangles
+        with tempfile.TemporaryDirectory(prefix='product-lod-heavy-', dir=scratch) as tmp:
+            work = Path(tmp).resolve()
+            made = work / 'heavy0.glb'
+            info = reduce_heavy(stage_source(s3, source, key, revision, work, optimizer), made, triangles, optimizer,
+                                expect_mm, '--codec=none', textured=True)
+            print(f"Product LOD0 of a heavy model: {info['before']} -> {info['after']} triangles "
+                  f"({info['limit'] or 'target reached'})", flush=True)
+            if info['share'] <= EDITOR_KEEP_SHARE:
+                put_once(s3, target, name, made, HEAVY_STEP)
+        return triangles
+    except Exception as exc:   # noqa: BLE001 - optional
+        if out_of_memory(exc):
+            raise
+        print(f'Product LOD0 of a heavy model skipped: {describe(exc)}', flush=True)
+        return triangles if isinstance(exc, (subprocess.CalledProcessError, ValueError)) else None
 
 
 def strip_textures(doc):
@@ -481,15 +620,18 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
         revision = head(s3, bucket, key)
         if revision is None:
             return {}
+        triangles = source_triangles(s3, bucket, key, revision) or 0
+        heavy = triangles >= HEAVY_TRIANGLES   # only these get a new version: other models keep their stored levels
         version = hashlib.sha256(json.dumps([bucket, key, revision['ETag'], revision.get('VersionId'), tool_version,
-                                             LEVELS, EDITOR_KEEP_SHARE, EDITOR_GEO_STEP]).encode()).hexdigest()
+                                             LEVELS, EDITOR_KEEP_SHARE, EDITOR_GEO_STEP]
+                                            + ([HEAVY_LOD0, HEAVY_TARGET, HEAVY_STEP] if heavy else [])).encode()).hexdigest()
         marker = f'modelings/{product}/LOD/editor/{version}.json'
         if head(s3, target, marker) is not None:
             response = s3.get_object(Bucket=target, Key=marker)
             with closing(response['Body']) as body:
                 kept = json.loads(body.read()).get('levels') or {}
             return {level: f's3://{target}/{name}' for level, name in kept.items() if name}
-        kept = {}
+        kept, complete = {}, True
         env = {**os.environ, 'EB_LOD_TOOL': str(optimizer)}
         with tempfile.TemporaryDirectory(prefix='product-lod-editor-', dir=scratch) as tmp:
             work = Path(tmp).resolve()
@@ -498,18 +640,27 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
             subprocess.run(['node', str(HERE / 'glb_geo_only.mjs'), str(model), str(full), '--no-quantize'],
                            env=env, check=True, capture_output=True)
             for level, spec in LEVELS.items():
-                if spec is None:
+                if spec is None and not heavy:
                     continue   # LOD0 is the editor model itself
                 made, geo = work / f'{level.lower()}.glb', work / f'{level.lower()}.{EDITOR_GEO_STEP}.glb'
-                cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(full), str(made), '--mode=editor',
-                       f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
-                       f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
-                if spec.get('drop_mm'):
-                    cmd += [f"--drop-small-mm={spec['drop_mm']}", f"--drop-small-rel={spec['drop_rel']}"]
-                if expect_mm:
-                    cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
-                subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
-                share = json.loads(made.with_suffix('.json').read_text())['share']
+                if spec is None:
+                    try:
+                        share = reduce_heavy(full, made, triangles, optimizer, expect_mm, CODEC, textured=False)['share']
+                    except (subprocess.CalledProcessError, OSError, MemoryError) as exc:
+                        # The editor then shows its own model up close; LOD1 / LOD2 must not be lost with it.
+                        print(f'Product LOD editor LOD0 skipped: {product}: {describe(exc)}', flush=True)
+                        complete = not out_of_memory(exc)
+                        continue
+                else:
+                    cmd = ['node', str(optimizer / 'scripts/lod_v2.js'), str(full), str(made), '--mode=editor',
+                           f"--ratio={spec['ratio']}", f"--error-mm={spec['error_mm']}",
+                           f"--normal-tol={spec['normal_tol']}", f"--normal-gain={spec['normal_gain']}", CODEC]
+                    if spec.get('drop_mm'):
+                        cmd += [f"--drop-small-mm={spec['drop_mm']}", f"--drop-small-rel={spec['drop_rel']}"]
+                    if expect_mm:
+                        cmd.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
+                    subprocess.run(cmd, cwd=optimizer, check=True, capture_output=True)
+                    share = json.loads(made.with_suffix('.json').read_text())['share']
                 if share > EDITOR_KEEP_SHARE:
                     kept[level] = None   # hardly lighter than the editor model: not worth a download
                     continue
@@ -518,8 +669,9 @@ def editor_geometry(s3, target, product, editor_url, optimizer, tool_version, sc
                 name = f'modelings/{product}/LOD/{level}/{version}.{EDITOR_GEO_STEP}.glb'
                 put_once(s3, target, name, geo, version)
                 kept[level] = name
-        s3.put_object(Bucket=target, Key=marker, ContentType='application/json',
-                      Body=json.dumps({'source': editor_url, 'levels': kept}).encode())
+        if complete:
+            s3.put_object(Bucket=target, Key=marker, ContentType='application/json',
+                          Body=json.dumps({'source': editor_url, 'levels': kept}).encode())
         return {level: f's3://{target}/{name}' for level, name in kept.items() if name}
     except Exception as exc:   # noqa: BLE001 - optional: the render levels and the bake never depend on it
         detail = getattr(exc, 'stderr', None)
