@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export BLENDER_USER_CONFIG=/opt/scene-bake-blender/config
+exec /opt/blender/blender "$@"

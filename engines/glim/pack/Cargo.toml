@@ -1,0 +1,17 @@
+[package]
+name = "glim-pack"
+version = "0.1.0"
+edition = "2024"
+description = "GLIM UV 패커(upstream/src/pack.rs)만 담은 공유 라이브러리. Vulkan·셰이더 없이 Blender(ctypes)에서 UV2 배치에 쓴다"
+
+[lib]
+name = "glim_pack"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+glam = { version = "0.34", default-features = false, features = ["std"] }
+rayon = { version = "1.12", default-features = false }
+
+[profile.release]
+debug = false

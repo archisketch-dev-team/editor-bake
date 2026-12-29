@@ -1,0 +1,7 @@
+config/local.env
+__pycache__/
+*.blend1
+
+# GLIM (Rust) build output
+engines/glim/*/target/
+engines/glim/pack/target/
