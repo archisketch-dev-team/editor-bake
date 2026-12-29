@@ -450,9 +450,16 @@ class _HeavyS3(_EditorS3):
         return {'Body': io.BytesIO(json.dumps(doc).encode())}
 
 
-def _heavy_tools(share, calls, fail=None, forced=None):
+def _heavy_tools(share, calls, fail=None, forced=None, decimated=None, same=True):
     def run(cmd, **kwargs):
         calls.append(cmd)
+        if _script(cmd, 'glb_decimate.py'):
+            if decimated is None:
+                return subprocess.CompletedProcess(cmd, 0, b'')
+            Path(cmd[-2]).write_bytes(b'decimated')
+            return subprocess.CompletedProcess(cmd, 0, b'DECIMATED %d\n' % decimated)
+        if _script(cmd, 'heavy_check.py'):
+            return subprocess.CompletedProcess(cmd, 0, b'CHECK {"ok": %s}\n' % (b'true' if same else b'false'))
         if fail and cmd[1].endswith('lod_v2.js') and Path(cmd[3]).stem == fail[0]:
             raise subprocess.CalledProcessError(fail[1], cmd, stderr=b'no')
         if cmd[1].endswith('glb_force_lod0.mjs') and not forced:
@@ -470,10 +477,15 @@ def _heavy_tools(share, calls, fail=None, forced=None):
     return run
 
 
-def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None, forced=None, reducible=False):
+def _script(cmd, name):
+    return any(str(part).endswith(name) for part in cmd)
+
+
+def _prepare_heavy(monkeypatch, tmp_path, s3, share=0.4, fail=None, forced=None, reducible=False, **tools):
     calls = []
+    monkeypatch.setenv('EB_BLENDER', 'blender')
     monkeypatch.setattr(p, 'shape_reducible', lambda *a: reducible)
-    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls, fail, forced))
+    monkeypatch.setattr(p.subprocess, 'run', _heavy_tools(share, calls, fail, forced, **tools))
     monkeypatch.setattr(p, 'stage_source', lambda *a: tmp_path / 'source.glb')
     out = p.prepare_product(s3, 'archisketch-resources', 'P1', {'url': HEAVY_URL, 'editorAsset': HEAVY_EDITOR},
                             tmp_path, 'tool', tmp_path)
@@ -501,8 +513,19 @@ def test_a_heavy_model_gets_a_reduced_lod0_for_the_renderer_and_the_editor(monke
 def test_a_model_below_the_limit_keeps_its_uploaded_lod0(monkeypatch, tmp_path):
     s3 = _HeavyS3(p.HEAVY_TRIANGLES - 2)
     out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3)
-    assert not any('/RENDER0/' in k for k in s3.puts) and set(out['geometry']) == {'LOD1', 'LOD2'}
+    assert set(out['geometry']) == {'LOD1', 'LOD2'}              # the editor keeps its model under 200,000
     assert index['triangles'] == p.HEAVY_TRIANGLES - 2 and 'heavyStep' not in index
+    assert any('/RENDER0/' in k for k in s3.puts)                # the renderer's copy starts at 101,000
+    s3 = _HeavyS3(p.RENDER_HEAVY_TRIANGLES - 2)
+    _prepare_heavy(monkeypatch, tmp_path, s3)
+    assert not any('/RENDER0/' in k for k in s3.puts)
+
+
+def test_a_render_copy_that_draws_differently_is_not_stored(monkeypatch, tmp_path):
+    s3 = _HeavyS3(249978)
+    _, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, same=False)
+    assert any(_script(c, 'heavy_check.py') for c in calls)
+    assert not any('/RENDER0/' in k for k in s3.puts) and index['triangles'] == 249978      # not queued again
 
 
 def test_a_heavy_model_that_cannot_lose_triangles_keeps_the_uploaded_one(monkeypatch, tmp_path):
@@ -512,19 +535,22 @@ def test_a_heavy_model_that_cannot_lose_triangles_keeps_the_uploaded_one(monkeyp
     assert not any('/RENDER0/' in k for k in s3.puts) and out['geometry'] == {} and index['triangles'] == 249978
     tried = [c for c in calls if 'heavy0' in Path(c[3]).stem and 'mjs' not in c[1]]
     assert [next(a for a in c if a.startswith('--error-mm')) for c in tried] == ['--error-mm=1', '--error-mm=2',
-                                                                                 '--error-mm=3']
+                                                                                 '--error-mm=3', '--error-mm=8',
+                                                                                 '--error-mm=20', '--error-mm=50']
+    assert sum(_script(c, 'glb_decimate.py') for c in calls) == 1                  # the render copy only
 
 
 def test_a_heavy_model_with_a_broken_uv_is_forced_under_the_limit(monkeypatch, tmp_path):
     """prod 2026-12-28, a chair: one UV island per triangle, 2% removed. Reduced by shape, it is stored for the renderer
     and the editor although it keeps more than EDITOR_KEEP_SHARE."""
     s3 = _HeavyS3(249978)
-    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.98, forced=192870, reducible=True)
+    out, calls, index = _prepare_heavy(monkeypatch, tmp_path, s3, share=0.98, forced=192870, reducible=True,
+                                       decimated=99000)
     copy = p.render_copy_key(HEAVY_URL, '"e"')
     assert copy in s3.puts and 'LOD0' in out['geometry'] and index['heavyStep'] == p.HEAVY_FORCE
     shaped = [c for c in calls if c[1].endswith('glb_force_lod0.mjs')]
-    forced = [c for c in shaped if '--max=199999' in c]
-    assert len(forced) == 2
+    forced = [c for c in shaped if '--max=199999' in c or '--max=100999' in c]     # editor, renderer
+    assert len(forced) == 2 and sum(_script(c, 'glb_decimate.py') for c in calls) == 1
     # lod_v2.js left 98% at LOD1 / LOD2 as well: reduced by shape to their own targets
     assert sorted(c[5] for c in shaped if c not in forced and '--by-material' in c) == ['--max=61194', '--max=89242']
     assert ['--errors-mm=2,3' in c for c in forced] == ['--by-material' in c for c in forced]
@@ -810,3 +836,29 @@ def test_the_names_change_only_for_copies_of_a_few_materials(monkeypatch, change
     monkeypatch.setattr(p, 'source_json', lambda *a: doc)
     monkeypatch.setattr(p, 'triangle_count', lambda d: p.HEAVY_TRIANGLES)
     assert p.shape_reducible(None, 'b', 'k', {}) is expected
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_a_textured_material_without_uv_gets_one(tmp_path):
+    png = bytes.fromhex('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc0'
+                        '000003010100c9fe92ef0000000049454e44ae426082')
+    png += b'\0' * (-len(png) % 4)
+    blob = struct.pack('<9f3I', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2) + png
+    doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+           'images': [{'bufferView': 2, 'mimeType': 'image/png'}], 'textures': [{'source': 0}],
+           'materials': [{'name': 'seat', 'normalTexture': {'index': 0}}],
+           'meshes': [{'primitives': [{'attributes': {'POSITION': 0}, 'indices': 1, 'material': 0}]}],
+           'buffers': [{'byteLength': len(blob)}],
+           'bufferViews': [{'buffer': 0, 'byteOffset': 0, 'byteLength': 36}, {'buffer': 0, 'byteOffset': 36, 'byteLength': 12},
+                           {'buffer': 0, 'byteOffset': 48, 'byteLength': len(png)}],
+           'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0],
+                          'max': [1, 1, 0]}, {'bufferView': 1, 'componentType': 5125, 'count': 3, 'type': 'SCALAR'}]}
+    text = json.dumps(doc).encode()
+    text += b' ' * (-len(text) % 4)
+    source, out = tmp_path / 'in.glb', tmp_path / 'out.glb'
+    source.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                       + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+    p.heavy_input(source, out, Path(os.environ['EB_LOD_TOOL']), True)
+    data = out.read_bytes()
+    made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+    assert 'TEXCOORD_0' in made['meshes'][0]['primitives'][0]['attributes']

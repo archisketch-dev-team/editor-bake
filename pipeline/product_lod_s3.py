@@ -77,6 +77,12 @@ HEAVY_STEP = 'h1'
 HEAVY_FORCE = 'f1'
 HEAVY_FORCE_MM = (2, 3)      # larger error caps of lod_v2.js, one after the other, while the model stays over the limit
 HEAVY_DROP_MM = 15           # forced only: a loose part under this size (screw, washer) may go
+# The RENDER copy is held to a lower limit than the editor model (user decision 2026-12-29: no model needs more than
+# 100,000 triangles). Still over it, lod_v2.js gets larger error caps and Blender's decimate is the last resort, so
+# a copy is stored only when heavy_check.py draws it like the source. The margin lets a result just over the target
+# count. 2026-12-29, 31,000 prod models: about 1 in 20 copies drew differently and was not stored.
+RENDER_HEAVY_TRIANGLES = 101_000
+RENDER_HEAVY_FORCE_MM = (8, 20, 50)
 
 
 # LOD1 / LOD2 of a heavy model that lod_v2.js leaves over EDITOR_KEEP_SHARE (2026-12-28, a chair of 249,978
@@ -550,6 +556,14 @@ const doc = await io.read(process.argv[1]);
 const root = doc.getRoot();
 // Byte-identical images are stored once. Materials stay: a material is changed by its name and place.
 await doc.transform(dedup({propertyTypes: ['Texture']}));
+// A textured material on a primitive without UV is invalid glTF and lod_v2.js refuses the whole file (2026-12-29,
+// prod models of 564,000 and 580,000 triangles with a normal map). One UV for every vertex draws the same.
+const maps = (m) => m && ['BaseColor', 'Normal', 'Occlusion', 'Emissive', 'MetallicRoughness'].some((n) => m[`get${n}Texture`]());
+for (const mesh of root.listMeshes()) for (const p of mesh.listPrimitives()) {
+  if (p.getAttribute('TEXCOORD_0') || !maps(p.getMaterial())) continue;
+  p.setAttribute('TEXCOORD_0', doc.createAccessor().setType('VEC2').setBuffer(root.listBuffers()[0])
+    .setArray(new Float32Array(2 * p.getAttribute('POSITION').getCount())));
+}
 if (root.listMeshes().some((m) => m.listPrimitives().some((p) => !p.getIndices()))) await doc.transform(weld());
 const json = (await io.writeJSON(doc)).json;
 const readsUv2 = (v) => v && typeof v === 'object' && (v.texCoord > 0 || Object.values(v).some(readsUv2));
@@ -573,7 +587,7 @@ await io.write(process.argv[2], doc);
     return json.loads(unstacked.stdout.strip().splitlines()[-1])['removed']
 
 
-def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured):
+def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured, limit=HEAVY_TRIANGLES):
     """Write the reduced LOD0 of a heavy model to `made`; returns the report of the tool that made it ('forced' True
     for step 1).
 
@@ -582,7 +596,9 @@ def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured)
        249,978 -> 243,926), and where it does (the editor model of the same chair) it shrinks loose triangles and
        tears holes into the surface.
     2. Every other model: lod_v2.js within 1 mm, UV and normals kept, then with a larger error while it stays over
-       HEAVY_TRIANGLES. None gets it under the limit: the last result."""
+       `limit`. None gets it under the limit: the last result.
+    3. Render copy only (limit under HEAVY_TRIANGLES): still larger errors, then glb_decimate.py. The caller must
+       check how it draws."""
     prepared = made.with_name(f'{made.stem}.in.glb')
     removed = heavy_input(source, prepared, optimizer, textured)
 
@@ -595,24 +611,65 @@ def reduce_heavy(source, made, triangles, optimizer, expect_mm, codec, textured)
         return info
 
     by_shape = ['node', str(HERE / 'glb_force_lod0.mjs'), str(prepared), str(made), f'--target={HEAVY_TARGET}',
-                f'--max={HEAVY_TRIANGLES - 1}', f'--drop-mm={HEAVY_DROP_MM}']
+                f'--max={limit - 1}', f'--drop-mm={HEAVY_DROP_MM}']
     if expect_mm:
         by_shape.append('--expect-mm=' + ','.join(str(v) for v in expect_mm))
     if not textured:
         # The editor's copy may be rougher than the renderer's (user decision 2026-12-28): the chair 99,575 triangles
         # instead of 192,811, and half the download.
         by_shape += ['--by-material', '--errors-mm=2,3', '--crease=80']
+    render = limit < HEAVY_TRIANGLES
     try:
-        return {**run(by_shape), 'forced': True}
+        info = {**run(by_shape), 'forced': True}
+        return decimate_heavy(made, info, triangles) if render and info['after'] >= limit else info
     except subprocess.CalledProcessError as exc:
         if exc.returncode != 3:   # 3: not this kind of model. 4: loose triangles, nothing may reduce it
             raise
-    for error_mm in (HEAVY_LOD0['error_mm'], *HEAVY_FORCE_MM):
+    for error_mm in (HEAVY_LOD0['error_mm'], *HEAVY_FORCE_MM, *(RENDER_HEAVY_FORCE_MM if render else ())):
         left = max(triangles - removed, HEAVY_TARGET)   # 겹을 지운 뒤의 수로 목표 비율을 잡는다
-        info = run(heavy_command(optimizer, prepared, made, left, expect_mm, codec, error_mm))
-        if info['after'] < HEAVY_TRIANGLES:
-            break
-    return info
+        try:
+            info = run(heavy_command(optimizer, prepared, made, left, expect_mm, codec, error_mm))
+        except subprocess.CalledProcessError as exc:
+            if error_mm not in RENDER_HEAVY_FORCE_MM or out_of_memory(exc):
+                raise
+            break   # the last result stays
+        if info['after'] < limit:
+            return info
+    return decimate_heavy(made, info, triangles) if render else info
+
+
+def decimate_heavy(made, info, triangles):
+    """glb_decimate.py over lod_v2.js's result. `info` unchanged, `made` untouched, when Blender cannot do better."""
+    blender = os.environ.get('EB_BLENDER')
+    if not blender:
+        return info
+    forced = made.with_name(f'{made.stem}.decimated.glb')
+    try:
+        out = subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '--python',
+                              str(HERE / 'glb_decimate.py'), '--', str(made), str(forced), str(HEAVY_TARGET)],
+                             check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        if out_of_memory(exc):
+            raise
+        print(f'Product LOD0 of a heavy model, decimate failed: {describe(exc)}', flush=True)
+        return info
+    after = next((int(line.split()[1]) for line in out.stdout.splitlines() if line.startswith(b'DECIMATED ')), None)
+    if after is None or after >= info['after']:
+        return info
+    os.replace(forced, made)
+    return {**info, 'after': after, 'share': after / triangles, 'forced': True}
+
+
+def looks_like(source, made):
+    """heavy_check.py: {'ok': the copy draws like the source, ...worst view}. Without Blender nothing is checked, so
+    nothing passes."""
+    blender = os.environ.get('EB_BLENDER')
+    if not blender:
+        return {'ok': False, 'why': 'EB_BLENDER is not set'}
+    out = subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '--python',
+                          str(HERE / 'heavy_check.py'), '--', str(source), str(made)], check=True, capture_output=True)
+    line = next((line for line in out.stdout.splitlines() if line.startswith(b'CHECK ')), None)
+    return json.loads(line[6:]) if line else {'ok': False, 'why': 'no result'}
 
 
 def heavy_level(source, made, level, triangles, optimizer, expect_mm, textured):
@@ -641,9 +698,9 @@ def heavy_level(source, made, level, triangles, optimizer, expect_mm, textured):
     return info['after'] / triangles
 
 
-def worth_storing(info):
+def worth_storing(info, limit=HEAVY_TRIANGLES):
     """A reduced LOD0 that is clearly lighter, or that came under the limit."""
-    return info['share'] <= EDITOR_KEEP_SHARE or info['after'] < HEAVY_TRIANGLES
+    return info['share'] <= EDITOR_KEEP_SHARE or info['after'] < limit
 
 
 def heavy_render_copy(s3, target, url, build_from, source, key, revision, optimizer, scratch, expect_mm):
@@ -655,7 +712,7 @@ def heavy_render_copy(s3, target, url, build_from, source, key, revision, optimi
     if triangles is None:
         return 0 if PurePosixPath(key).suffix.lower() == '.json' else None   # a three.js JSON is never heavy
     name = render_copy_key(url, revision['ETag'])
-    if triangles < HEAVY_TRIANGLES or name is None or build_from != url:
+    if triangles < RENDER_HEAVY_TRIANGLES or name is None or build_from != url:
         return triangles
     try:
         if head(s3, target, name) is not None:
@@ -663,12 +720,18 @@ def heavy_render_copy(s3, target, url, build_from, source, key, revision, optimi
         with tempfile.TemporaryDirectory(prefix='product-lod-heavy-', dir=scratch) as tmp:
             work = Path(tmp).resolve()
             made = work / 'heavy0.glb'
-            info = reduce_heavy(stage_source(s3, source, key, revision, work, optimizer), made, triangles, optimizer,
-                                expect_mm, '--codec=none', textured=True)
+            model = stage_source(s3, source, key, revision, work, optimizer)
+            info = reduce_heavy(model, made, triangles, optimizer, expect_mm, '--codec=none', textured=True,
+                                limit=RENDER_HEAVY_TRIANGLES)
             print(f"Product LOD0 of a heavy model: {info['before']} -> {info['after']} triangles "
                   f"({info['limit'] or 'target reached'})", flush=True)
-            if worth_storing(info):
-                put_once(s3, target, name, made, HEAVY_STEP)
+            if worth_storing(info, RENDER_HEAVY_TRIANGLES):
+                seen = looks_like(model, made)
+                if seen['ok']:
+                    put_once(s3, target, name, made, HEAVY_STEP)
+                else:
+                    print(f'Product LOD0 of a heavy model not stored, it draws differently: {name} {seen}',
+                          flush=True)
         return triangles
     except Exception as exc:   # noqa: BLE001 - optional
         if out_of_memory(exc):
