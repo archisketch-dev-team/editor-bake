@@ -988,6 +988,8 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
             subprocess.run(['node', str(HERE / 'glb_unstack.mjs'), str(lod0), str(single)],
                            env={**os.environ, 'EB_LOD_TOOL': str(optimizer)}, check=True, capture_output=True)
         base = single if single.is_file() else lod0
+        # A primitive that was wholly a second layer is gone from `base`: LOD1 / LOD2 are checked against `base`.
+        reduced = uv2_report(base, optimizer)['primitives'] if base != lod0 else expected
         for level in missing:
             spec = LEVELS[level]
             if spec is None:
@@ -1023,7 +1025,7 @@ def _make_levels(s3, target, keys, cached, missing, source, key, revision, optim
         for level in missing:
             # Never publish a bake level without the lightmap UV channel (editor levels do not use it).
             if LEVELS[level] is None or LEVELS[level]['mode'] == 'bake':
-                check_lod_uv2(level_path(level), level, expected, optimizer)
+                check_lod_uv2(level_path(level), level, expected if LEVELS[level] is None else reduced, optimizer)
         for level in missing:
             put_once(s3, target, keys[level], level_path(level), version)
     return reports
