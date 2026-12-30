@@ -16,6 +16,7 @@ const tool = process.env.EB_LOD_TOOL;
 if (!tool) throw new Error('EB_LOD_TOOL is not set');
 const { createIO } = await import(pathToFileURL(path.join(tool, 'src/io.js')).href);
 const { prune, quantize } = await import(pathToFileURL(path.join(tool, 'node_modules/@gltf-transform/functions/dist/index.js')).href);
+const { EXTMeshoptCompression } = await import(pathToFileURL(path.join(tool, 'node_modules/@gltf-transform/extensions/dist/index.js')).href);
 
 const io = await createIO();
 const doc = await io.read(input);
@@ -42,6 +43,9 @@ const floatPositions = root.listMeshes().every((m) => m.listPrimitives().every((
 //   --no-quantize(제품 LOD1·LOD2 저장본): 같은 버전의 LOD0 파일 / 형상 판: 에디터 모델(editorAsset)
 root.setExtras({ ...root.getExtras(), archisketch: { texturesFrom: noQuantize ? 'LOD0' : 'editorAsset', bindBy: 'materialName' } });
 if (floatPositions && !noQuantize) await doc.transform(quantize({ quantizePosition: 14, quantizeNormal: 10, quantizeTexcoord: 12 }));
+// 에디터가 내려받는 형상 판은 meshopt 로 압축한다(바이트만 줄고 정점 값은 그대로). 압축 없이 두면 Draco 원본보다 컸다
+// (2026-12-30 운영 실측: LOD2 35종 25.0 MB, 원본 10.4 MB). 렌더 쪽 LOD1·2(--no-quantize)는 그대로 둔다.
+if (!noQuantize) doc.createExtension(EXTMeshoptCompression).setRequired(true);
 await io.write(output, doc);
 const n = root.listMeshes().reduce((s, m) => s + m.listPrimitives().length, 0);
 console.log(JSON.stringify({ materials: root.listMaterials().map((m) => m.getName()), primitives: n }));
