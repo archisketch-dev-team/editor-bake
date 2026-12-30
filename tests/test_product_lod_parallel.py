@@ -810,3 +810,26 @@ def test_the_names_change_only_for_copies_of_a_few_materials(monkeypatch, change
     monkeypatch.setattr(p, 'source_json', lambda *a: doc)
     monkeypatch.setattr(p, 'triangle_count', lambda d: p.HEAVY_TRIANGLES)
     assert p.shape_reducible(None, 'b', 'k', {}) is expected
+
+
+@pytest.mark.skipif(not os.environ.get('EB_LOD_TOOL') or not shutil.which('node'), reason='needs EB_LOD_TOOL and node')
+def test_the_editor_geometry_copy_is_meshopt_compressed(tmp_path):
+    blob = struct.pack('<9f3I', 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2)
+    doc = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+           'materials': [{'name': 'seat'}], 'meshes': [{'primitives': [{'attributes': {'POSITION': 0}, 'indices': 1,
+                                                                       'material': 0}]}],
+           'buffers': [{'byteLength': len(blob)}],
+           'bufferViews': [{'buffer': 0, 'byteOffset': 0, 'byteLength': 36}, {'buffer': 0, 'byteOffset': 36, 'byteLength': 12}],
+           'accessors': [{'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3', 'min': [0, 0, 0],
+                          'max': [1, 1, 0]}, {'bufferView': 1, 'componentType': 5125, 'count': 3, 'type': 'SCALAR'}]}
+    text = json.dumps(doc).encode()
+    text += b' ' * (-len(text) % 4)
+    source, out = tmp_path / 'in.glb', tmp_path / 'out.glb'
+    source.write_bytes(struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(blob)) + struct.pack('<I4s', len(text), b'JSON')
+                       + text + struct.pack('<I4s', len(blob), b'BIN\0') + blob)
+    script = str(Path(p.__file__).parent / 'glb_geo_only.mjs')
+    for extra, packed in ((), True), (('--no-quantize',), False):
+        subprocess.run(['node', script, str(source), str(out), *extra], check=True, capture_output=True, timeout=60)
+        data = out.read_bytes()
+        made = json.loads(data[20:20 + struct.unpack('<I', data[12:16])[0]])
+        assert ('EXT_meshopt_compression' in made.get('extensionsUsed', [])) is packed
